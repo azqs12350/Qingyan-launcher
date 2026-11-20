@@ -1,0 +1,50 @@
+{
+  "name": "starpage",
+  "productName": "星页",
+  "version": "1.0.0",
+  "description": "苹果毛玻璃风格的桌面记事本",
+  "main": "main.js",
+  "author": "StarPage",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --enable-logging",
+    "dist": "electron-builder --win portable",
+    "pack": "electron-builder --win portable --dir"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8",
+    "katex": "^0.19.0"
+  },
+  "build": {
+    "appId": "com.starpage.app",
+    "productName": "星页",
+    "copyright": "Copyright © 2026 StarPage",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "StarPage-${version}-portable.exe"
+    }
+  }
+}

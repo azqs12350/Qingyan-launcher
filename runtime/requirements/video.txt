@@ -1,0 +1,18 @@
+# 视频下载器（video）依赖，安装进 runtime/python/Lib/site-packages
+# Windows 平台，CPython 3.11.x
+# video/main.js 的 findPython 优先使用 runtime/python/python.exe
+
+# 下载核心（python -m yt_dlp）
+yt-dlp==2026.10.26
+
+# 网页/平台解析（playwright_web_scan.py、playwright_parser.py）
+playwright==1.65.2
+
+# Cookie 解密（scan_cookies.py / bili_downloader.py 的 win32crypt）
+pywin32==312
+
+# AES 解密（bili_downloader.py 的 Cryptodome）
+pycryptodomex==3.24.2
+
+# 独立版 GUI（bili_downloader.py）
+customtkinter==5.2.2

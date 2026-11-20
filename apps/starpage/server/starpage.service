@@ -1,0 +1,31 @@
+# 星页服务端 systemd 服务：开机自启 + 崩溃自动重启 + 关闭终端/宝塔不受影响
+#
+# 安装（root 执行，一次即可）：
+#   cp starpage.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now starpage
+#
+# 查看状态 / 实时日志：
+#   systemctl status starpage
+#   journalctl -u starpage -f
+#
+# 注意：ExecStart 里的路径必须与实际解压位置一致；先用 ./start.sh 跑一次，
+# 让 install-node.sh 把便携版 Node 下载到 server/node/ 之后，再启用本服务。
+
+[Unit]
+Description=StarPage sync server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/starpage/server
+ExecStart=/opt/starpage/server/node/bin/node server.js 8787
+Environment=PORT=8787
+# 无论退出码是什么都重新拉起，3 秒后重试
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

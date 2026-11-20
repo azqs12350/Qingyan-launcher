@@ -1,0 +1,5 @@
+# 系统优化工具依赖已并入项目共享运行时：
+#   runtime\requirements.lock
+#
+# 初始化或修复：runtime\init-runtime.cmd
+# 强制重装：    runtime\修复运行环境.cmd

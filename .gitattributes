@@ -1,0 +1,40 @@
+# 文本统一为 LF 换行（git 自动规范化）
+* text=auto eol=lf
+
+# 脚本文件保持 LF，在 Windows 上也用 LF 存储
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+*.sh    text eol=lf
+
+# 配置 / 源码
+*.js    text eol=lf
+*.mjs   text eol=lf
+*.cjs   text eol=lf
+*.ts    text eol=lf
+*.json  text eol=lf
+*.py    text eol=lf
+*.psm1  text eol=crlf
+*.vbs   text eol=crlf
+*.html  text eol=lf
+*.css   text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.toml  text eol=lf
+
+# 二进制不做换行规范化
+*.png   binary
+*.ico   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.exe   binary
+*.dll   binary
+*.zip   binary
+*.7z    binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.eot   binary

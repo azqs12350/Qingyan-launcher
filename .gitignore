@@ -1,0 +1,69 @@
+# ========== 构建产物 ==========
+dist/
+release/
+out/
+build/Release/
+build/Debug/
+
+# ========== Node.js ==========
+node_modules/
+.node/
+.electron-cache/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ========== Python ==========
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.venv/
+venv/
+
+# ========== runtime 运行时（init-runtime.ps1 会自动安装） ==========
+runtime/python/
+runtime/ms-playwright/
+
+# ========== 第三方二进制工具（体积大，按需下载） ==========
+extern/
+
+# ========== 运行时生成的日志 / 数据 ==========
+Monitor/logs/
+video/electron_crash.log
+video/launch_debug.log
+Clicker/data/config.json
+MemClean/data/last-result.json
+video/cookie_cache.json
+video/cookies_export.txt
+Cleaner/data/*.json
+
+# ========== 下载 / 缓存 ==========
+.trae-html-share-packages/
+video/downloads/
+video/.screenshots/
+video/.trae-html-share-packages/
+video/_pycdc/
+video/tools/ffmpeg*
+output/
+
+# ========== 系统 ==========
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.bak
+*.tmp
+
+# ========== IDE ==========
+.vscode/
+.idea/
+*.code-workspace
+.trae/
+
+# ========== 本地配置 ==========
+settings.local.json
+*.local.json

@@ -1,0 +1,37 @@
+# ---------- 依赖 ----------
+node_modules/
+# 服务器目录下的便携版 Node 运行时（约 93MB 二进制，安装脚本可重新下载）
+server/node/
+
+# ---------- 构建产物 ----------
+dist/
+build/*.exe
+*.exe
+# 服务器打包/发布压缩包
+*.zip
+
+# ---------- 日志与临时文件 ----------
+*.log
+npm-debug.log*
+yarn-error.log*
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+
+# ---------- 用户数据（笔记库与附件） ----------
+server/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# ---------- 本地配置与密钥 ----------
+.env
+.env.*
+config.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore

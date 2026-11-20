@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="midnight">
+<head>
+<meta charset="utf-8" />
+<link rel="icon" type="image/png" href="assets/icon-48.png" />
+<link rel="icon" type="image/x-icon" href="assets/icon.ico" />
+<title>闪电下载 · 视频下载器</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app" id="app">
+
+  <!-- 自绘标题栏 -->
+  <header class="titlebar">
+    <div class="titlebar-drag">
+      <div class="brand-mark">
+        <img src="assets/icon-48.png" alt="闪电" />
+      </div>
+      <div class="brand-text">
+        <strong>闪电下载</strong>
+        <span>B站 / 抖音</span>
+      </div>
+    </div>
+    <div class="titlebar-controls">
+      <span class="status-chip" id="statusYtdlp">检测中...</span>
+      <span class="status-chip" id="statusFfmpeg">检测中...</span>
+      <button class="ctrl-btn" id="btnMin" title="最小化">─</button>
+      <button class="ctrl-btn" id="btnMax" title="最大化">□</button>
+      <button class="ctrl-btn close" id="btnClose" title="关闭">×</button>
+    </div>
+  </header>
+
+  <!-- 主内容 -->
+  <main class="body">
+
+    <!-- Tab -->
+    <nav class="segmented" id="segmented">
+      <button class="seg-btn is-active" data-tab="bilibili">🎞️  B站</button>
+      <button class="seg-btn" data-tab="douyin">🎵  抖音</button>
+      <button class="seg-btn" data-tab="kuaishou">⚡  快手</button>
+      <button class="seg-btn" data-tab="xiaohongshu">📕  小红书</button>
+      <button class="seg-btn" data-tab="web">🌐  网页抓取</button>
+    </nav>
+
+    <!-- URL 卡片 -->
+    <section class="card url-card">
+      <div class="card-title">📥  视频链接（每行一个，支持批量）</div>
+      <textarea class="url-input" id="urlInput" placeholder="粘贴视频链接，每行一个（支持批量）"></textarea>
+    </section>
+
+    <!-- 设置卡片 -->
+    <section class="card settings-card">
+      <div class="settings-row">
+        <label>画质</label>
+        <select id="qualitySelect">
+          <option>最高画质（自动降级）</option>
+          <option>1080p</option>
+          <option>720p</option>
+          <option>480p</option>
+          <option>360p</option>
+          <option>最低画质</option>
+        </select>
+
+        <label class="ml">⚡ 多线程</label>
+        <select id="threadCount">
+          <option value="1">1 线程</option>
+          <option value="2">2 线程</option>
+          <option value="4">4 线程</option>
+          <option value="8" selected>8 线程（推荐）</option>
+          <option value="16">16 线程</option>
+          <option value="32">32 线程</option>
+        </select>
+
+        <label class="ml">保存到</label>
+        <input type="text" id="outDir" class="outdir-input" />
+        <button class="ghost-btn" id="btnPickDir">浏览…</button>
+        <button class="icon-btn" id="btnOpenDir" title="打开目录">📂</button>
+      </div>
+
+      <div class="settings-row mt">
+        <label class="check">
+          <input type="checkbox" id="subsOnly" checked />
+          <span class="box"></span>
+          <span class="txt">下载字幕（中文）</span>
+        </label>
+
+        <span style="flex:1"></span>
+
+        <button class="ghost-btn" id="btnTestCookie">🍪 导入Cookie</button>
+        <span class="cookie-status" id="cookieStatus"></span>
+      </div>
+
+      <div class="hint-line">💡 导入前请先关闭所有 Chrome 窗口，否则 Cookie 数据库会被锁定</div>
+    </section>
+
+    <!-- 进度 & 按钮 -->
+    <section class="card action-card">
+      <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+      <div class="action-row">
+        <span class="status-text" id="statusText">就绪</span>
+        <button class="ghost-btn" id="btnOpenDir2">📂 打开下载目录</button>
+        <button class="danger-btn" id="btnStop" disabled>■ 停止</button>
+        <button class="accent-btn" id="btnStart">▶ 开始下载</button>
+      </div>
+    </section>
+
+    <!-- 日志 -->
+    <section class="card log-card">
+      <div class="card-title">📋  运行日志</div>
+      <div class="log" id="logBox"></div>
+    </section>
+
+  </main>
+</div>
+
+<!-- Cookie 报告弹窗 -->
+<div class="modal-mask" id="modalMask" hidden>
+  <div class="modal" id="cookieModal">
+    <div class="modal-header">
+      <div class="modal-icon" id="modalIcon">✅</div>
+      <div>
+        <div class="modal-title">Cookie 导入报告</div>
+        <div class="modal-sub" id="modalSub">总计 0 · 成功 0 · 失败 0</div>
+      </div>
+      <button class="modal-close" id="modalClose">×</button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-footer">
+      <button class="accent-btn small" id="modalOk">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

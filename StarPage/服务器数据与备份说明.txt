@@ -1,0 +1,93 @@
+星页（StarPage）服务器数据位置与备份说明
+==========================================
+
+一、服务器上的笔记存在哪里
+--------------------------
+所有笔记都在服务端程序目录下的 data 文件夹里，跟 server.js 同级：
+
+  Linux（线上）：
+    /opt/starpage/server/data/
+
+  Windows（本机调试）：
+    E:\分析任务\StarPage\server\data\
+
+data 目录结构：
+
+  data/
+  ├─ users/                     每个账号一个 json 文件，笔记正文全在这里
+  │   ├─ xian.json
+  │   └─ 张三.json              （账号名会做 URL 编码，中文账号可能是 %E5%BC%A0%E4%B8%89.json）
+  └─ attachments/               图片附件，按账号分文件夹
+      ├─ xian/
+      │   └─ image_xxxx.png
+      └─ 张三/
+
+说明：
+- users\<账号>.json 里包含该账号的全部笔记（标题、正文、标签、置顶/收藏/归档、主题设置等），
+  以及 revision（版本号）。这是最核心的数据。
+- attachments\<账号>\ 里是粘贴/拖入的图片。图片在笔记正文里以相对路径引用，
+  所以备份时 users 和 attachments 必须一起备份，只备份其中一个会导致图片丢失或笔记内容缺图。
+- data 目录位置由 server.js 所在目录决定（代码里是 __dirname/data），
+  换服务器时只要把整个 data 目录放到新的 server.js 旁边即可。
+
+二、换服务器时到底要备份什么
+----------------------------
+必备份（缺一不可）：
+
+  1. 整个 data 目录
+     即 users/ + attachments/ 全部内容。
+
+  Linux 打包命令（在服务器上执行）：
+    tar -czf /root/starpage-data-$(date +%Y%m%d).tar.gz -C /opt/starpage/server data
+
+  2. 原服务器的 config 不需要备份；客户端里的账号由 data 里的账号文件决定。
+
+可选备份（方便回滚，不影响笔记本体）：
+
+  3. 服务端程序文件（4 个）
+     server.js  start.sh  install-node.sh  starpage.service
+
+  4. 客户端本机缓存（只在客户端电脑上，服务器数据丢失时可用于找回）
+     C:\Users\<用户名>\AppData\Roaming\StarPage\data\<账号>.json
+     C:\Users\<用户名>\AppData\Roaming\StarPage\attachments\<账号>\
+     C:\Users\<用户名>\AppData\Roaming\StarPage\config.json
+     （config.json 里存服务器地址、账号、revision，换 IP 后客户端会自动重写，可不备）
+
+不需要备份的：
+  - server/node/ 下的 Node 运行环境（新服务器上 start.sh 会自动重新安装）
+  - server/data/ 下的 *.tmp 临时文件（正常写入后会自动改名，残留的可以删）
+  - 客户端安装目录 / exe（重新打包或用原 exe 即可）
+
+三、备份与恢复步骤
+------------------
+备份（原服务器）：
+  1. 建议先停服务，保证文件不在写入中间态：
+       systemctl stop starpage
+       （若没做成服务，直接 Ctrl+C 结束 start.sh 的进程也可）
+  2. 打包：
+       tar -czf /root/starpage-data.tar.gz -C /opt/starpage/server data
+  3. 下载到本地：
+       用宝塔文件管理器把 /root/starpage-data.tar.gz 下载即可。
+  4. 重新启动：
+       systemctl start starpage
+
+恢复（新服务器）：
+  1. 先把服务端 4 个文件放到 /opt/starpage/server/ 并赋予执行权限：
+       chmod +x start.sh install-node.sh
+  2. 上传 starpage-data.tar.gz 到 /opt/starpage/server/，解压：
+       cd /opt/starpage/server
+       tar -xzf starpage-data.tar.gz
+     解压后会得到 /opt/starpage/server/data/（里面是 users 和 attachments）。
+  3. 确认权限（按实际运行用户调整，root 运行可跳过）：
+       chmod -R 755 /opt/starpage/server/data
+  4. 启动服务：./start.sh
+  5. 客户端「外观主题 → 服务器 → 切换」，把地址改成新服务器的 IP:8787，
+     账号填原来的账号，点「进入星页」，笔记与图片会自动拉回来。
+
+四、容易踩坑的三点
+------------------
+  1. 只拷了 users 没拷 attachments：笔记里的图片会全部显示不出来。
+  2. 直接把 data 覆盖到新服务器：如果新服务器上已有同名账号，会被旧数据覆盖，
+     覆盖前先确认新服务器 data/users 里没有需要保留的账号文件。
+  3. 换服务器后如果客户端显示「待同步」，先点一下右上角同步胶囊再检查；
+     确认服务器上 users\<账号>.json 的 updatedAt 是新的，就说明已经写进去了。
