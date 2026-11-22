@@ -3,6 +3,7 @@
 返回 JSON: {success, title, videoUrl, audioUrl, id, platform, error}
 """
 import sys, os, json, time, re
+import pw_launch
 
 def detect_platform(url):
     if 'douyin.com' in url or 'iesdouyin.com' in url:
@@ -49,32 +50,11 @@ def main():
         print(json.dumps({"success": False, "error": "playwright not installed"}))
         return
 
-    # 找 Chrome（优先 chromex.exe 便携版）
-    chrome_exe = None
-    for p in [
-        os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Bin\chromex.exe'),
-        os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Bin\chrome.exe'),
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    ]:
-        if os.path.exists(p):
-            chrome_exe = p
-            break
-
     result = {"success": False, "url": url, "platform": platform}
 
     with sync_playwright() as p:
         try:
-            launch_args = {
-                'headless': True,
-                'args': ['--no-sandbox', '--disable-blink-features=AutomationControlled'],
-            }
-            if chrome_exe:
-                launch_args['executable_path'] = chrome_exe
-                launch_args['channel'] = 'chrome'
-                print(f'[PW] Chrome: {chrome_exe}', file=sys.stderr)
-
-            browser = p.chromium.launch(**launch_args)
+            browser = pw_launch.launch(p)
             context = browser.new_context(
                 user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                 viewport={'width': 1280, 'height': 720},
@@ -250,4 +230,12 @@ def main():
     print(json.dumps(result, ensure_ascii=False))
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as _fatal:
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        print(json.dumps({"success": False, "error": "%s: %s" % (type(_fatal).__name__, _fatal)}, ensure_ascii=False))
+        sys.exit(0)

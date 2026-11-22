@@ -1,0 +1,13 @@
+node_modules/
+__pycache__/
+*.pyc
+*.log
+
+# 本地运行环境与下载产物
+runtime/
+tools/
+downloads/
+
+# 临时调试脚本
+_e2e_*.py
+_dbg_*.py

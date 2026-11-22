@@ -402,6 +402,16 @@ function normalizeUrl(raw) {
   }
 }
 
+// 每个链接单独一个文件夹：文件夹名 = 视频名（去掉扩展名），非法字符清洗
+function safeFolderName(s) {
+  const t = String(s || '')
+    .replace(/[\\/:*?"<>|\r\n\t]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 50);
+  return t.replace(/[. ]+$/, '').trim();
+}
+
 function buildYtDlpArgs({ url, quality, outDir, subs, cookiesFromBrowser, ffmpegPath }) {
   const args = ['-m', 'yt_dlp', '--no-warnings', '--newline'];
   if (ffmpegPath) args.push('--ffmpeg-location', path.dirname(ffmpegPath));
@@ -410,7 +420,7 @@ function buildYtDlpArgs({ url, quality, outDir, subs, cookiesFromBrowser, ffmpeg
 
   const fmt = 'bestvideo+bestaudio/best';
   args.push('-f', fmt);
-  args.push('-o', path.join(outDir, '%(title)s [%(id)s].%(ext)s'));
+  args.push('-o', path.join(outDir, '%(title)s [%(id)s]', '%(title)s [%(id)s].%(ext)s'));
   args.push(url);
   return args;
 }
@@ -428,6 +438,8 @@ ipcMain.handle('download:start', async (_e, job) => {
     ];
     const { urls, outDir, quality, subs, cookiesFromBrowser } = job;
     let idx = 0; let allDone = []; let stopped = false;
+    // 只有真的把 Cookie 传给了下载器才在总结里说“已使用 Cookie”
+    let cookieActuallyUsed = false;
 
     function processOne() {
       if (idx >= urls.length) {
@@ -436,7 +448,7 @@ ipcMain.handle('download:start', async (_e, job) => {
           fail: allDone.filter(x => !x.success).length,
           total: allDone.length,
           results: allDone,
-          cookieUsed: !!(job.cookiesTxt || cookiesFromBrowser),
+          cookieUsed: cookieActuallyUsed,
         });
         resolve(allDone); return;
       }
@@ -471,8 +483,10 @@ ipcMain.handle('download:start', async (_e, job) => {
       // ✅ 优先用我们自己导出的 cookies.txt（已解密），避免 yt-dlp 碰 v20 加密
       if (job.cookiesTxt && fs.existsSync(job.cookiesTxt)) {
         args.push('--cookies', job.cookiesTxt);
+        cookieActuallyUsed = true;
       } else if (cookiesFromBrowser) {
         args.push('--cookies-from-browser', cookiesFromBrowser);
+        cookieActuallyUsed = true;
       }
       // ⚡ 多线程加速：yt-dlp 并发分片下载（HLS/DASH）
       const threads = job.threadCount || 8;
@@ -484,7 +498,7 @@ ipcMain.handle('download:start', async (_e, job) => {
       }
       if (subs) args.push('--write-sub', '--write-auto-sub', '--sub-langs', 'zh-CN,zh-Hans,en');
       args.push('-f', q.fmt);
-      args.push('-o', path.join(outDir, '%(title)s [%(id)s].%(ext)s'));
+      args.push('-o', path.join(outDir, '%(title)s [%(id)s]', '%(title)s [%(id)s].%(ext)s'));
       args.push(normUrl);
 
       mainWindow.webContents.send('download:log', { url, text: `  尝试画质: ${q.label}` });
@@ -575,39 +589,96 @@ ipcMain.handle('download:start', async (_e, job) => {
       const args = [webScript, normUrl, outDir];
       if (job.cookiesTxt && fs.existsSync(job.cookiesTxt)) {
         args.push('--cookies', job.cookiesTxt);
+        cookieActuallyUsed = true;
+      }
+      const grabImages = !!job.images;
+      const imgMinW = Math.max(1, Math.min(20000, parseInt(job.imagesMinW, 10) || 340));
+      const imgMinH = Math.max(1, Math.min(20000, parseInt(job.imagesMinH, 10) || 185));
+      if (grabImages) {
+        args.push('--images', '--min-w', String(imgMinW), '--min-h', String(imgMinH));
+        mainWindow.webContents.send('download:log', { url: origUrl, text: `  🖼 图片过滤条件：宽 > ${imgMinW}px、高 > ${imgMinH}px`, kind: 'dim' });
       }
 
       let out = '';
       let errBuf = '';
       await new Promise((resolve) => {
         const proc = spawn(PYTHON, args, { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+        const scanTimeout = grabImages ? 300000 : 180000;
+        const killTimer = setTimeout(() => {
+          mainWindow.webContents.send('download:log', { url: origUrl, text: `  ⏱ 扫描超时（${scanTimeout / 1000}s），已中止`, kind: 'warn' });
+          try { proc.kill(); } catch {}
+        }, scanTimeout);
         proc.stdout.on('data', (d) => { out += d.toString(); });
         proc.stderr.on('data', (d) => {
           const t = d.toString();
           errBuf += t;
-          const line = t.trim();
-          if (line.startsWith('[WEB]')) {
-            mainWindow.webContents.send('download:log', { url: origUrl, text: '  ' + line.slice(5), kind: 'dim' });
+          for (const line of t.split(/\r?\n/)) {
+            const s = line.trim();
+            if (s.startsWith('[WEB]')) {
+              mainWindow.webContents.send('download:log', { url: origUrl, text: '  ' + s.slice(5), kind: 'dim' });
+            } else if (s.startsWith('[IMG]')) {
+              mainWindow.webContents.send('download:log', { url: origUrl, text: '  ' + s, kind: 'dim' });
+            } else if (s.startsWith('[PW]')) {
+              mainWindow.webContents.send('download:log', { url: origUrl, text: '  ' + s, kind: 'dim' });
+            }
           }
         });
-        proc.on('close', resolve);
+        proc.on('close', () => { clearTimeout(killTimer); resolve(); });
+        proc.on('error', () => { clearTimeout(killTimer); resolve(); });
       });
+
+      const explainScanFailure = () => {
+        const last = (errBuf.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ') || out.trim().slice(-200) || '').trim();
+        return last.slice(0, 300);
+      };
 
       let result;
       try { result = JSON.parse(out.trim().split('\n').pop()); } catch {
-        mainWindow.webContents.send('download:done', { url: origUrl, success: false, msg: `扫描失败: ${out.slice(0, 100)}` });
+        const detail = explainScanFailure() || '扫描进程没有返回结果';
+        mainWindow.webContents.send('download:done', { url: origUrl, success: false, msg: `扫描失败: ${detail}` });
+        allDone.push({ url: origUrl, success: false, reason: detail });
         processOne(); return;
       }
 
+      // 图片结果统一汇报（勾选了“下载图片”才存在）
+      const logImages = (r) => {
+        const im = r && r.images;
+        if (!im) return;
+        if (im.error) {
+          mainWindow.webContents.send('download:log', { url: origUrl, text: `  🖼 图片：${im.error}`, kind: 'warn' });
+          return;
+        }
+        if (im.downloaded > 0) {
+          const mb = (im.bytes / 1048576).toFixed(1);
+          mainWindow.webContents.send('download:log', { url: origUrl, text: `  🖼 图片：下载 ${im.downloaded} 张（${mb}MB），已过滤 ${im.filtered} 张（广告/图标/宽≤${imgMinW}或高≤${imgMinH}/重复）` });
+          mainWindow.webContents.send('download:log', { url: origUrl, text: `     保存到 ${im.dir}`, kind: 'dim' });
+        } else {
+          mainWindow.webContents.send('download:log', { url: origUrl, text: `  🖼 图片：页面共 ${im.found} 张，均被判为广告/图标/尺寸不足（需宽 > ${imgMinW}、高 > ${imgMinH}）/重复，未下载`, kind: 'dim' });
+        }
+      };
+
       if (!result.success || !result.videos || result.videos.length === 0) {
-        mainWindow.webContents.send('download:done', { url: origUrl, success: false, msg: '页面没找到可下载的视频' });
+        logImages(result);
+        const imgCount = (result.images && result.images.downloaded) || 0;
+        if (imgCount > 0) {
+          // 没有视频但图片抓到了：如实算完成，不让用户觉得白跑
+          mainWindow.webContents.send('download:done', { url: origUrl, success: true, msg: `未找到可下载的视频，已下载 ${imgCount} 张图片` });
+          allDone.push({ url: origUrl, success: true, reason: '仅图片' });
+          processOne(); return;
+        }
+        const detail = (result.error || '页面里没有找到可下载的视频').toString().slice(0, 300);
+        mainWindow.webContents.send('download:done', { url: origUrl, success: false, msg: `扫描失败: ${detail}` });
+        allDone.push({ url: origUrl, success: false, reason: detail });
         processOne(); return;
       }
+
+      logImages(result);
 
       // 过滤垃圾：跳过 0p 非 m3u8（通常是分片/空壳 URL）
       const videos = result.videos.filter(v => v.kind === 'm3u8' || v.resolution > 0 || v.url.includes('.mp4') || v.url.includes('.webm'));
       if (videos.length === 0) {
         mainWindow.webContents.send('download:done', { url: origUrl, success: false, msg: '扫描到的都是分片文件，没有完整视频' });
+        allDone.push({ url: origUrl, success: false, reason: '扫描到的都是分片文件' });
         processOne(); return;
       }
       mainWindow.webContents.send('download:log', { url: origUrl, text: `  ✅ 发现 ${videos.length} 个视频资源，开始批量下载...` });
@@ -615,15 +686,18 @@ ipcMain.handle('download:start', async (_e, job) => {
       let successCount = 0;
       // 用页面标题做基础名，清洗掉非法字符
       const rawBase = result.pageTitle || new URL(normUrl).hostname;
-      const safeBase = rawBase.replace(/[\\/:*?"<>|\r\n\t]/g, '').replace(/\s+/g, ' ').trim().slice(0, 50);
+      const safeBase = safeFolderName(rawBase) || 'page';
+      // 每个链接一个文件夹：文件夹名与视频名一致；图片脚本已保存在同一文件夹里
+      const pageDir = (result.images && result.images.dir) || path.join(outDir, safeBase);
+      fs.mkdirSync(pageDir, { recursive: true });
 
       for (let i = 0; i < videos.length; i++) {
         if (stopped) break;
         const v = videos[i];
         const ext = v.kind === 'm3u8' ? '.mp4' : (v.url.match(/\.(\w{2,5})(?:\?|$)/)?.[1] || 'mp4');
         const finalExt = (ext === 'mp4' || ext === '.mp4') ? '.mp4' : '.' + ext;
-        const fname = `${safeBase}-${i+1}${finalExt}`;
-        const fpath = path.join(outDir, fname);
+        const fname = videos.length === 1 ? `${safeBase}${finalExt}` : `${safeBase}-${i+1}${finalExt}`;
+        const fpath = path.join(pageDir, fname);
         mainWindow.webContents.send('download:log', { url: origUrl, text: `  📥 [${i+1}/${videos.length}] ${v.kind} ${v.resolution}p → ${fname}` });
 
         try {
@@ -659,8 +733,19 @@ ipcMain.handle('download:start', async (_e, job) => {
         }
       }
 
-      mainWindow.webContents.send('download:done', { url: origUrl, success: successCount > 0, msg: `批量完成 ${successCount}/${videos.length}` });
+      const allOk = successCount > 0 && successCount === videos.length;
+      mainWindow.webContents.send('download:done', {
+        url: origUrl,
+        success: allOk,
+        msg: allOk ? `批量完成 ${successCount}/${videos.length}` : `批量下载结束：成功 ${successCount}/${videos.length}`,
+      });
+      allDone.push({
+        url: origUrl,
+        success: allOk,
+        reason: allOk ? undefined : `成功 ${successCount}/${videos.length}`,
+      });
       processOne();
+
     }
 
     function tryPlaywrightParse(normUrl, origUrl) {
@@ -674,6 +759,7 @@ ipcMain.handle('download:start', async (_e, job) => {
       const pwArgs = [pwScript, normUrl, outDir];
       if (job.cookiesTxt && fs.existsSync(job.cookiesTxt)) {
         pwArgs.push('--cookies', job.cookiesTxt);
+        cookieActuallyUsed = true;
       }
 
       activeProcess = spawn(PYTHON, pwArgs, { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
@@ -723,8 +809,10 @@ ipcMain.handle('download:start', async (_e, job) => {
             const safeTitle = (pwResult.title || '').replace(/[\\/:*?"<>|\r\n\t]/g, '').replace(/\s+/g, ' ').trim().slice(0, 30);
             const videoPrefix = platform;
             const videoName = safeTitle ? `${videoPrefix}_${awemeId}_${safeTitle}.mp4` : `${videoPrefix}_${awemeId}.mp4`;
-            const finalPath = path.join(outDir, videoName);
-            const tempDir = path.join(outDir, `_dl_${awemeId}`);
+            const itemDir = path.join(outDir, videoName.replace(/\.[^.]+$/, ''));
+            fs.mkdirSync(itemDir, { recursive: true });
+            const finalPath = path.join(itemDir, videoName);
+            const tempDir = path.join(itemDir, `_dl_${awemeId}`);
             fs.mkdirSync(tempDir, { recursive: true });
 
             const videoTemp = path.join(tempDir, 'video.mp4');

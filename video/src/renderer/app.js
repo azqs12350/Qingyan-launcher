@@ -4,6 +4,53 @@ const $ = (sel) => document.querySelector(sel);
 const logBox = $('#logBox');
 const BROWSER = 'chrome';  // 固定 Chrome（Edge v20 加密无法解密，Firefox 不支持）
 
+// ---------- 图片过滤阈值：默认宽 >340、高 >185；内联可改，鼠标离开即生效 ----------
+const IMG_LIMIT_KEY = 'imgLimitWH';
+const IMG_LIMIT_DEFAULT = { w: 340, h: 185 };
+let imgLimitSaved = null;   // 上次已保存的阈值，用于避免重复提示
+
+function clampImgLimit(el, dft) {
+  if (!el) return dft;
+  let v = parseInt(el.value, 10);
+  if (!isFinite(v) || v < 1) v = dft;
+  if (v > 20000) v = 20000;
+  return v;
+}
+
+function readImgLimit() {
+  return { w: clampImgLimit($('#imgMinW'), IMG_LIMIT_DEFAULT.w),
+           h: clampImgLimit($('#imgMinH'), IMG_LIMIT_DEFAULT.h) };
+}
+
+// 鼠标离开输入框时立即落定：纠正非法值、记住选择，下一次开始下载时随任务带出
+function saveImgLimit(announce) {
+  const wEl = $('#imgMinW'), hEl = $('#imgMinH');
+  if (!wEl || !hEl) return IMG_LIMIT_DEFAULT;
+  const lim = readImgLimit();
+  if (wEl.value !== String(lim.w)) wEl.value = lim.w;
+  if (hEl.value !== String(lim.h)) hEl.value = lim.h;
+  const changed = !imgLimitSaved || imgLimitSaved.w !== lim.w || imgLimitSaved.h !== lim.h;
+  imgLimitSaved = lim;
+  try { localStorage.setItem(IMG_LIMIT_KEY, JSON.stringify(lim)); } catch (e) {}
+  if (announce && changed) log(`🖼 图片过滤已更新：只保留 宽 > ${lim.w}px、高 > ${lim.h}px（已保存，下次开始下载生效）`, 'dim');
+  return lim;
+}
+
+(function initImgLimit() {
+  const wEl = $('#imgMinW'), hEl = $('#imgMinH');
+  if (!wEl || !hEl) return;
+  try {
+    const saved = JSON.parse(localStorage.getItem(IMG_LIMIT_KEY) || 'null');
+    if (saved && saved.w >= 1) wEl.value = saved.w;
+    if (saved && saved.h >= 1) hEl.value = saved.h;
+  } catch (e) {}
+  imgLimitSaved = readImgLimit();
+  [wEl, hEl].forEach((el) => {
+    el.addEventListener('blur', () => saveImgLimit(true));
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter') el.blur(); });
+  });
+})();
+
 function log(text, kind) {
   const span = document.createElement('div');
   span.textContent = text;
@@ -351,11 +398,15 @@ $('#btnStart').onclick = async () => {
   log(`开始下载 ${urls.length} 个视频...`, 'ln');
 
   const threadCount = parseInt($('#threadCount').value) || 8;
+  const imgLim = readImgLimit();
   const job = {
     urls,
     outDir: $('#outDir').value,
     quality: $('#qualitySelect').value,
     subs: $('#subsOnly').checked,
+    images: $('#imgDownload') ? $('#imgDownload').checked : false,
+    imagesMinW: imgLim.w,
+    imagesMinH: imgLim.h,
     platform: CURRENT_PLATFORM,  // web/bilibili/douyin/kuaishou/xiaohongshu
     cookiesFromBrowser: cookieInfo.used ? browser : null,
     cookiesTxt: cookieInfo.used ? cookieInfo.cookiesTxt : null,
@@ -388,20 +439,31 @@ window.api.onAllDone((d) => {
   downloading = false;
   $('#btnStart').disabled = false;
   $('#btnStop').disabled = true;
-  $('#progressFill').style.width = '100%';
-  $('#statusText').textContent = `完成  |  成功 ${d.success}/${d.total}`;
 
-  const cookieUsed = d.cookieUsed === true;
-  if (cookieUsed) {
-    log('🟢 已使用 Cookie 登录下载', 'ok');
+  const total = d.total || 0;
+  const okCount = d.success || 0;
+  const failCount = Math.max(total - okCount, 0);
+  const results = Array.isArray(d.results) ? d.results : [];
+
+  $('#progressFill').style.width = total > 0 ? '100%' : '0%';
+
+  if (total === 0) {
+    // 一个任务都没跑成：不要报“全部下载完成”
+    $('#statusText').textContent = '失败  |  0 个任务完成';
+    log('\n❌ 下载失败：没有任何任务完成，失败原因见上方日志', 'fail');
+  } else if (okCount === total) {
+    $('#statusText').textContent = `完成  |  成功 ${okCount}/${total}`;
+    log(`\n全部下载完成！成功 ${okCount}/${total}`, 'ok');
   } else {
-    log('⚪ 未使用 Cookie（游客身份）', 'dim');
+    $('#statusText').textContent = `部分失败  |  成功 ${okCount}/${total}`;
+    log(`\n⚠️ 下载结束：成功 ${okCount}/${total}，失败 ${failCount}`, 'warn');
   }
 
-  log(`\n全部下载完成！成功 ${d.success}/${d.total}`, d.success === d.total ? 'ok' : 'warn');
+  if (okCount > 0) {
+    log(d.cookieUsed === true ? '🍪 本次下载已携带登录 Cookie' : '⚪ 本次下载未使用 Cookie（游客身份）', d.cookieUsed === true ? 'ok' : 'dim');
+  }
 
-  const premiumHit = d.results.filter(r => r.premiumLocked);
-  if (premiumHit.length > 0) {
+  if (results.some(r => r.premiumLocked)) {
     setTimeout(() => showPremiumDialog(), 100);
   }
 });

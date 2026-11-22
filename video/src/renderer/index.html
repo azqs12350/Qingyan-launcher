@@ -84,6 +84,20 @@
           <span class="txt">下载字幕（中文）</span>
         </label>
 
+        <label class="check" style="margin-left:18px" title="下载网页中的图片，自动过滤广告、图标和横幅">
+          <input type="checkbox" id="imgDownload" checked />
+          <span class="box"></span>
+          <span class="txt">下载图片</span>
+        </label>
+
+        <span class="img-limit" title="只保留宽度大于左值、高度大于右值的图片；鼠标离开输入框即生效，下次开始下载时应用">
+          <span class="lim-txt">宽 &gt;</span>
+          <input type="number" id="imgMinW" class="lim-input" value="340" min="1" max="20000" step="10" />
+          <span class="lim-txt">高 &gt;</span>
+          <input type="number" id="imgMinH" class="lim-input" value="185" min="1" max="20000" step="10" />
+          <span class="lim-unit">px</span>
+        </span>
+
         <span style="flex:1"></span>
 
         <button class="ghost-btn" id="btnTestCookie">🍪 导入Cookie</button>
