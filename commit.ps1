@@ -67,7 +67,7 @@ Write-Host "  [OK] git add -A 完成" -ForegroundColor Green
 
 $cached = Invoke-Git -ArgList @('diff', '--cached', '--name-only') -Capture
 if ([string]::IsNullOrWhiteSpace($cached)) { Write-Host "  没有暂存的文件（可能全部被 .gitignore 排除）"; exit 0 }
-$cachedFiles = ($cached -split "`n") | Where-Object { $_.Trim() -ne '' }.Count
+$cachedFiles = @($cached -split "`n" | Where-Object { $_.Trim() -ne '' }).Count
 Write-Host "  已暂存 $cachedFiles 个文件" -ForegroundColor Gray
 
 Write-Section "3. git commit"
