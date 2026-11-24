@@ -11,11 +11,9 @@ const APP_ID = 'com.qingyan.launcher';
 const THEMES = ['midnight', 'graphite', 'ocean', 'lavender', 'sakura', 'dawn', 'forest', 'neon'];
 const ICON_IDS = ['icon-01', 'icon-02', 'icon-03', 'icon-04', 'icon-05', 'icon-06', 'icon-07'];
 const DEFAULT_ICON = 'icon-01';
-const SEED_VERSION = 2;
 
 // 源码库：每个软件一个 ASCII 目录名，避免中文路径在命令行/打包链路上出问题
-const SOURCE_DIR_NAME = 'apps';
-const STARPAGE_SOURCE_DIR = 'starpage';
+const STARPAGE_SOURCE_DIR = 'StarPage';
 const CLEANER_SOURCE_DIR = 'Cleaner';
 const CLICKER_SOURCE_DIR = 'Clicker';
 const DEDUPE_SOURCE_DIR = 'Dedupe';
@@ -54,9 +52,8 @@ const externalRoot = () => (app.isPackaged ? path.dirname(app.getAppPath()) : ap
 const rootDir = () => app.getPath('userData');
 const appsDir = () => path.join(rootDir(), 'apps');
 const settingsFile = () => path.join(rootDir(), 'settings.json');
-// 源码库 / 清匣：Electron 能直接读 asar 里的 JS，继续用 asarRoot
-const sourcesDir = () => path.join(asarRoot(), SOURCE_DIR_NAME);
-const starpageSourceDir = () => path.join(sourcesDir(), STARPAGE_SOURCE_DIR);
+// 源码目录（Electron 源码直接加载，JS 可从 asar 里读取）
+const starpageSourceDir = () => path.join(asarRoot(), STARPAGE_SOURCE_DIR);
 const cleanerSourceDir = () => path.join(asarRoot(), CLEANER_SOURCE_DIR);
 // Python / PowerShell / 第三方 Electron 工具：源码被解包到 asar.unpacked，否则外部进程读不到
 const clickerSourceDir = () => path.join(unpackedRoot(), CLICKER_SOURCE_DIR);
@@ -333,57 +330,35 @@ async function addPrograms(filePaths) {
 
 /* -------------------------------------------------------------- 首次种子 */
 
-// 老版本记录的是 dist 里的 exe / bat，统一改成源码目录启动
-function isLegacyStarPage(item) {
-  const target = item.path.toLowerCase();
-  if (!target.includes('starpage') && !target.includes('星页')) return false;
-  return target.endsWith('星页.exe') || target.endsWith('starpage-1.0.0-portable.exe') || target.endsWith('启动.bat');
-}
-
 async function seedApps() {
-  const settings = readSettings();
-  const sourceDir = starpageSourceDir();
-  // 源码目录还没复制进来时保持原状，避免把条目改成指向不存在的路径
-  const hasSource = fs.existsSync(sourceDir);
-
-  if (hasSource) {
-    for (const item of loadApps()) {
-      if (item.launchType === 'source') continue;
-      if (!isLegacyStarPage(item)) continue;
-      patchApp(item.id, {
-        name: '星页',
-        path: sourceDir,
-        launchType: 'source',
-        note: item.note || '星页 · 本地笔记'
-      });
-      iconCache.delete(item.id);
-      await cacheIconForSource(item.id, sourceDir);
-    }
-  }
-
-  if (settings.seedVersion < SEED_VERSION && hasSource && loadApps().length === 0) {
-    const id = crypto.randomUUID().slice(0, 8);
-    saveApp({
-      id,
-      name: '星页',
-      path: sourceDir,
-      launchType: 'source',
-      args: '',
-      note: '星页 · 本地笔记',
-      favorite: true,
-      addedAt: new Date().toISOString(),
-      lastLaunchedAt: null
-    });
-    await cacheIconForSource(id, sourceDir);
-  }
-
+  await ensureStarPageApp();
   await ensureCleanerApp();
   await ensurePythonApps();
   await ensureMonitorApp();
   await ensureVideoApp();
   await ensureExternApps();
+}
 
-  if (settings.seedVersion !== SEED_VERSION && hasSource) saveSettings({ seedVersion: SEED_VERSION });
+// 把内置 StarPage（根目录 StarPage/）登记为「源码」条目，复用启动器已有的 Electron 运行时
+async function ensureStarPageApp() {
+  const dir = starpageSourceDir();
+  if (!fs.existsSync(path.join(dir, 'package.json'))) return;
+  const target = path.resolve(dir).toLowerCase();
+  if (loadApps().some((item) => path.resolve(item.path).toLowerCase() === target)) return;
+
+  const id = crypto.randomUUID().slice(0, 8);
+  saveApp({
+    id,
+    name: '星页',
+    path: dir,
+    launchType: 'source',
+    args: '',
+    note: '星页 · 本地笔记',
+    favorite: true,
+    addedAt: new Date().toISOString(),
+    lastLaunchedAt: null
+  });
+  await cacheIconForSource(id, dir);
 }
 
 // 把同级的清匣源码目录登记为「源码」条目，复用启动器已有的注册与启动链路

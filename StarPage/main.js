@@ -642,28 +642,29 @@ function createWindow() {
     mainWindow = null
   })
 
-  // 关闭到托盘：拦截 close，先把正文同步落盘再隐藏窗口
+  // 关闭到托盘：拦截 close，用 minimize + setSkipTaskbar 替代 hide
   mainWindow.on('close', (event) => {
     if (isQuitting || !settingsMirror.closeToTray) return
     event.preventDefault()
-    hideWindowSafely()
+    hideToTray()
   })
 
-  // minimize 事件不可取消：开启关闭到托盘后，最小化也一并收进托盘
-  mainWindow.on('minimize', () => {
+  // 系统级 minimize（用户点击任务栏/窗口最小化按钮）：closeToTray 开启时也直接收进托盘
+  mainWindow.on('minimize', (event) => {
+    if (_minimizeToTrayActive) {
+      _minimizeToTrayActive = false
+      return
+    }
     if (!settingsMirror.closeToTray || !mainWindow || mainWindow.isDestroyed()) return
-    // 必须先还原再隐藏：隐藏一个仍处于最小化状态的窗口后，托盘唤出时 show() 会因窗口已可见被跳过，
-    // 页面可见性永远停在 hidden，界面不再重绘、定时器被节流，表现为整个程序卡死。
-    // restore() 与 hide() 在同一个事件回调内同步执行，中间不会出帧，用户看不到窗口闪现。
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.hide()
+    event.preventDefault()
+    hideToTray()
   })
 
   // 隐藏后再次显示可能丢 DWM 材质，重新应用一次
   mainWindow.on('show', () => {
-    if (currentMaterial === 'none' || !mainWindow || mainWindow.isDestroyed()) return
+    if (!mainWindow || mainWindow.isDestroyed()) return
     try {
-      mainWindow.setBackgroundMaterial(currentMaterial)
+      if (currentMaterial !== 'none') mainWindow.setBackgroundMaterial(currentMaterial)
     } catch (err) {
       console.error('[material] 重新应用失败：', err)
     }
@@ -886,9 +887,28 @@ function showMainWindow() {
     createWindow()
     return
   }
+  const wasMinimized = mainWindow.isMinimized()
+  const wasHidden = !mainWindow.isVisible()
+
+  // closeToTray 用 minimize + setSkipTaskbar 替代 hide
   if (mainWindow.isMinimized()) mainWindow.restore()
+  if (settingsMirror.closeToTray) mainWindow.setSkipTaskbar(false)
   if (!mainWindow.isVisible()) mainWindow.show()
   mainWindow.focus()
+
+  // backgroundMaterial + 多层 backdrop-filter 的窗口在 minimize → restore 后，
+  // DWM 有时不会立即恢复合成，通过一次 1 像素 bounds 抖动强制重合成
+  if (wasMinimized) {
+    const bounds = mainWindow.getBounds()
+    setTimeout(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      mainWindow.setBounds({ ...bounds, x: bounds.x + 1 })
+      setTimeout(() => {
+        if (!mainWindow || mainWindow.isDestroyed()) return
+        mainWindow.setBounds(bounds)
+      }, 30)
+    }, 0)
+  }
 }
 
 function quickNote() {
@@ -897,13 +917,14 @@ function quickNote() {
   mainWindow.webContents.send('app:quick-note', { focus: settingsMirror.quickNoteFocus })
 }
 
-/** 隐藏前先把渲染侧的待保存内容落盘，避免丢最后一段输入 */
-function hideWindowSafely() {
+/** closeToTray：用系统级 minimize 替代 hide，彻底绕开 hide/show 让 Chromium compositor 死锁的问题 */
+let _minimizeToTrayActive = false
+function hideToTray() {
   if (!mainWindow || mainWindow.isDestroyed()) return
-  mainWindow.webContents.send('app:before-hide')
-  setTimeout(() => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide()
-  }, 60)
+  _minimizeToTrayActive = true
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.setSkipTaskbar(true)
+  mainWindow.minimize()
 }
 
 function quitApp() {
@@ -1027,11 +1048,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      if (!mainWindow.isVisible()) mainWindow.show()
-      mainWindow.focus()
-    }
+    if (mainWindow) showMainWindow()
   })
 
   app.whenReady().then(() => {
