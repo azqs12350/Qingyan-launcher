@@ -242,6 +242,8 @@ build.bat
 
 产物 `video\bin\video.exe`（约 3.2 MB，静态链接、无 DLL 依赖），启动器与 `启动下载器.bat` 都会直接拉起它。
 
+> `video\tools\` 里的 yt-dlp.exe 与 ffmpeg 体积大、不入库（由 `video\.gitignore` 排除），clone 后需自行补齐：yt-dlp 从 `https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe` 下载放到 `video\tools\yt-dlp.exe`；ffmpeg 放到 `video\tools\ffmpeg-*\bin\ffmpeg.exe`（`ffmpegExe()` 会递归查找）。
+
 - **界面等价**：五段平台切换（B站 / 抖音 / 快手 / 小红书 / 网页抓取）、批量链接输入、画质与线程下拉、保存目录与浏览、字幕/图片开关与图片尺寸阈值、Cookie 导入与状态、进度条与状态文本、打开目录/停止/开始、运行日志、Cookie 报告与大会员提示弹窗，位置与语义与原版一致。
 - **yt-dlp 走单文件**：`ytdlpExe()` 依次查找 `tools\yt-dlp.exe`、`tools\yt-dlp\yt-dlp.exe`、`yt-dlp.exe`，命中即用；版本探测直接 `yt-dlp.exe --version`（当前 2026.11.23）。B站仍走 yt-dlp（1080p60→360p 自动降级、`--concurrent-fragments`、字幕 `zh-CN,zh-Hans,en`）。
 - **Cookie 扫描改 C++**：不再调用 `scan_cookies.py`。`backend.cpp` 内直接读 Chrome/Chromium 的 `Cookies` 库（动态加载 `winsqlite3.dll`），`v10/v11` 走 DPAPI（`CryptUnprotectData`），`v20/v21` 走 BCrypt AES-GCM（nonce 12 / tag 16）；结果导出的字段与旧脚本 JSON 契约一致，并照旧写出 `video\cookies_export.txt`。
