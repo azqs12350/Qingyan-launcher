@@ -1,12 +1,14 @@
 # ---------- 依赖 ----------
-node_modules/
-# 服务器目录下的便携版 Node 运行时（约 93MB 二进制，安装脚本可重新下载）
+# 桌面端已重构为 C++ + WebView2，不再依赖 Node/Electron；
+# 旧 Electron 实现（node_modules、main.js、preload.js、package*.json）已移除。
 server/node/
 
 # ---------- 构建产物 ----------
 dist/
 build/*.exe
 *.exe
+# 原生版（C++ + WebView2）的编译输出
+bin/
 # 服务器打包/发布压缩包
 *.zip
 

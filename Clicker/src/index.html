@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>鼠标连点器</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div id="root">
+  <header class="titlebar" id="titlebar">
+    <div class="brand">
+      <div class="mark">连</div>
+      <div class="brand-text">
+        <div class="brand-name">连点器</div>
+        <div class="brand-sub">CLICKER</div>
+      </div>
+    </div>
+    <div class="win-controls">
+      <button class="win-dot min" id="btnMin" title="最小化"></button>
+      <button class="win-dot close" id="btnClose" title="关闭"></button>
+    </div>
+  </header>
+
+  <div class="hairline"></div>
+
+  <div class="body">
+    <nav class="nav">
+      <button class="nav-item active" data-page="0">鼠标连点</button>
+      <button class="nav-item" data-page="1">键盘映射</button>
+    </nav>
+
+    <main class="pages">
+      <!-- 鼠标连点 -->
+      <section class="page active" id="page-clicker">
+        <div class="page-header">
+          <h1>鼠标连点</h1>
+          <p>设置点击参数，F8 开始或停止，F9 紧急停止</p>
+        </div>
+
+        <div class="card">
+          <div class="card-title">点击设置</div>
+          <div class="row">
+            <span class="row-label">点击间隔</span>
+            <label class="field">
+              <input type="number" id="intervalInput" min="10" max="10000" step="10" />
+              <span class="suffix">ms</span>
+            </label>
+          </div>
+          <div class="row">
+            <span class="row-label">点击按钮</span>
+            <select id="buttonSelect" class="field select">
+              <option value="left">左键</option>
+              <option value="right">右键</option>
+              <option value="middle">中键</option>
+            </select>
+          </div>
+          <div class="row last">
+            <span class="row-label">最大点击次数</span>
+            <label class="field">
+              <input type="number" id="maxClicksInput" min="0" max="1000000" step="1" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">运行状态</div>
+          <div class="state-row">
+            <span class="state-dot" id="stateDot"></span>
+            <span class="status-value" id="statusValue">已停止</span>
+            <span class="count-value" id="countValue">已点击 0 次</span>
+          </div>
+        </div>
+
+        <div class="ctrl-row">
+          <button class="btn primary grow" id="btnStart">开始 (F8)</button>
+          <button class="btn danger" id="btnStop" disabled>停止 (F9)</button>
+        </div>
+
+        <p class="hint">按 F8 开始或停止连点，按 F9 紧急停止。</p>
+      </section>
+
+      <!-- 键盘映射 -->
+      <section class="page" id="page-keyboard">
+        <div class="page-header">
+          <h1>按键映射</h1>
+          <p>按下触发键即可自动执行一段按键序列</p>
+        </div>
+
+        <div class="card grow-card">
+          <div class="card-title">映射列表</div>
+          <div class="mapping-list-wrap">
+            <ul class="mapping-list" id="mappingList"></ul>
+            <div class="empty-tip" id="mappingEmpty">还没有映射，点击「新增」创建一条</div>
+          </div>
+          <div class="mapping-actions">
+            <button class="btn primary" id="btnAdd">新增</button>
+            <button class="btn" id="btnEdit">编辑</button>
+            <button class="btn danger" id="btnDelete">删除</button>
+            <button class="btn" id="btnTest">测试</button>
+          </div>
+        </div>
+
+        <p class="hint">新增映射后，按下触发键即依次执行按键序列；组合键用 + 连接（如 ctrl+c），每步间隔可单独设置。</p>
+      </section>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <span id="statusMessage">就绪</span>
+    <span class="status-meta">F8 开始 / F9 停止</span>
+  </footer>
+</div>
+
+<script src="bridge.js"></script>
+<script src="renderer.js"></script>
+</body>
+</html>

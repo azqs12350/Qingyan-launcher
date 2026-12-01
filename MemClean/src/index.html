@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'" />
+<title>内存清理</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="shell" id="shell">
+  <header class="titlebar" id="titlebar">
+    <span class="brand-mark">存</span>
+    <div class="brand-text">
+      <strong>内存清理</strong>
+      <em>MEMORY CLEANER</em>
+    </div>
+    <div class="win-controls">
+      <button class="dot dot-min" id="winMin" title="最小化到托盘"></button>
+      <button class="dot dot-close" id="winClose" title="关闭到托盘"></button>
+    </div>
+  </header>
+
+  <main class="content" id="content">
+    <div class="page-head">
+      <h1>一键清理运行内存</h1>
+      <p>修剪进程工作集 · 收回系统缓存与待机内存</p>
+    </div>
+
+    <!-- 内存概览 -->
+    <section class="card stat">
+      <div class="stat-top">
+        <div class="avail">
+          <span class="caption">当前可用内存</span>
+          <span class="value" id="availValue">--</span>
+        </div>
+        <div class="meta">
+          <span id="totalLabel">总内存 --</span>
+          <span id="loadLabel">占用 --</span>
+        </div>
+      </div>
+      <div class="bar memory-bar"><i id="memoryBar"></i></div>
+    </section>
+
+    <!-- 清理力度 -->
+    <section class="card depth">
+      <div class="depth-row">
+        <span class="row-label">清理力度</span>
+        <button class="depth-option" data-depth="light">轻度</button>
+        <button class="depth-option" data-depth="deep">深度</button>
+      </div>
+      <p class="hint" id="depthHint"></p>
+    </section>
+
+    <button class="primary" id="cleanBtn">立即清理</button>
+
+    <div class="progress">
+      <p class="hint" id="progressLabel">准备就绪，点击按钮开始</p>
+      <div class="bar step-bar"><i id="stepBar"></i></div>
+    </div>
+
+    <section class="card result" id="resultCard" hidden>
+      <h2 id="resultTitle">已释放 --</h2>
+      <p id="resultSub"></p>
+    </section>
+
+    <!-- 定时清理 -->
+    <section class="card schedule">
+      <div class="schedule-head">
+        <h3 class="row-title">定时清理</h3>
+        <span class="hint" id="scheduleStatus">已关闭</span>
+      </div>
+      <div class="schedule-row">
+        <span class="row-label">清理间隔</span>
+        <select id="intervalSelect"></select>
+        <label class="spin" id="customWrap" hidden>
+          <input type="number" id="customMinutes" min="5" max="1440" step="5" value="60" />
+          <span>分钟</span>
+        </label>
+      </div>
+      <p class="hint">由常驻托盘的进程按间隔执行，关闭窗口后仍然生效</p>
+    </section>
+
+    <!-- 清理项 -->
+    <section class="card list">
+      <h3 class="row-title">清理项</h3>
+      <div id="stepList"></div>
+    </section>
+
+    <!-- 未提权提示 -->
+    <section class="card admin" id="adminCard">
+      <p class="hint">系统级清理项需要管理员权限，当前会自动跳过。</p>
+      <button id="adminBtn">以管理员身份重启</button>
+    </section>
+  </main>
+
+  <footer class="footer" id="footer"></footer>
+</div>
+<script src="bridge.js"></script>
+<script src="renderer.js"></script>
+</body>
+</html>

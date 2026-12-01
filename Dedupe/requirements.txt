@@ -1,6 +1,0 @@
-# 重复检测依赖已并入项目共享运行时：
-#   runtime\requirements\dedupe.txt（清单）
-#   runtime\requirements.lock       （精确版本快照）
-#
-# 初始化或修复：runtime\init-runtime.cmd
-# 强制重装：    runtime\修复运行环境.cmd

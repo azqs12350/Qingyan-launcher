@@ -679,8 +679,13 @@ function renderTiles(list) {
 function renderSettings() {
   if (!state.info) return;
   dom.aboutVersion.textContent = `v${state.info.version}`;
-  dom.aboutRuntime.textContent = `Electron ${state.info.electron} · ${state.info.platform}`;
+  dom.aboutRuntime.textContent = runtimeLabel(state.info);
   dom.aboutData.textContent = state.info.appsDir;
+}
+
+function runtimeLabel(info) {
+  const runtime = info.runtime || (info.electron ? `Electron ${info.electron}` : '');
+  return `${runtime} · ${info.platform}`;
 }
 
 /* ----------------------------------------------------------------- 动作 */
@@ -738,6 +743,25 @@ function bindWindowControls() {
   window.qingyan.onWindowState(({ maximized }) => {
     dom.app.classList.toggle('is-maximized', Boolean(maximized));
   });
+}
+
+// 无边框窗口：条状区域按下时交给宿主走系统拖动，双击切换最大化
+function bindWindowDrag() {
+  const zones = [document.querySelector('.topbar'), document.querySelector('.brand')].filter(Boolean);
+  const interactive = 'button, input, kbd, a, .tools, .win-controls, .nav, .search';
+
+  for (const zone of zones) {
+    zone.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      if (event.target.closest(interactive)) return;
+      window.qingyan.beginWindowDrag();
+    });
+
+    zone.addEventListener('dblclick', (event) => {
+      if (event.target.closest(interactive)) return;
+      window.qingyan.toggleMaximize();
+    });
+  }
 }
 
 function bindNavigation() {
@@ -810,6 +834,26 @@ function bindActions() {
 }
 
 function bindDragAndDrop() {
+  // WebView2 宿主用原生 CDropTarget 接管拖放：路径由主进程提供，页面只负责视觉反馈
+  if (typeof window.qingyan.onDrop === 'function') {
+    window.qingyan.onDragState((dragStateValue) => {
+      dom.app.classList.toggle('is-dragover', dragStateValue === 'enter');
+    });
+
+    window.qingyan.onDrop(async (paths) => {
+      dom.app.classList.remove('is-dragover');
+      if (!paths.length) return;
+      const result = await window.qingyan.addPaths(paths);
+      state.apps = result.apps || [];
+      render();
+      setStatus(
+        result.added > 0 ? `已导入 ${result.added} 个程序映射` : '没有新增程序（可能已存在或格式不支持）',
+        result.added === 0
+      );
+    });
+    return;
+  }
+
   let depth = 0;
 
   window.addEventListener('dragenter', (event) => {
@@ -852,6 +896,7 @@ function bindDragAndDrop() {
 
 async function init() {
   bindWindowControls();
+  bindWindowDrag();
   bindNavigation();
   bindTheme();
   bindSearch();
@@ -870,7 +915,7 @@ async function init() {
   dom.version.textContent = `v${info.version}`;
   dom.dataPath.textContent = info.appsDir;
   dom.aboutVersion.textContent = `v${info.version}`;
-  dom.aboutRuntime.textContent = `Electron ${info.electron} · ${info.platform}`;
+  dom.aboutRuntime.textContent = runtimeLabel(info);
   dom.aboutData.textContent = info.appsDir;
 
   applyTheme(settings.theme);

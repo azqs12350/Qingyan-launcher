@@ -1,9 +1,0 @@
-# 连点器（Clicker）依赖，安装进 runtime/python/Lib/site-packages
-# Windows 平台，CPython 3.11.x
-
-pynput==1.8.1
-
-# GUI 框架
-PyQt5==5.15.11
-PyQt5-Qt5==5.15.2
-PyQt5-sip==12.17.1

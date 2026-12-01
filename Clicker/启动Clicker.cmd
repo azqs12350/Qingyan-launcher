@@ -1,16 +1,26 @@
 @echo off
-rem QingYan Clicker launcher
-rem Uses the shared Python runtime at ..\runtime
+rem Clicker launcher: starts the native C++ build (bin\Clicker.exe).
 rem Arguments: --dry-run  print resolved paths only, do not start anything
-rem User-facing messages live in launch.ps1 (UTF-8 with BOM), never here.
 setlocal
-chcp 936 >nul
 
-set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
-set "DRY="
-if /i "%~1"=="--dry-run" set "DRY=-DryRun"
+cd /d "%~dp0"
 
-"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0launch.ps1" %DRY%
-set "CODE=%ERRORLEVEL%"
+if /i "%~1"=="--dry-run" goto :dryrun
 
-endlocal & exit /b %CODE%
+if not exist "bin\Clicker.exe" goto :missing
+
+start "" "bin\Clicker.exe"
+exit /b 0
+
+:missing
+echo [ERROR] bin\Clicker.exe not found.
+echo         Build it first with build-clicker.cmd
+pause
+exit /b 1
+
+:dryrun
+echo [dry-run] APP_DIR=%CD%
+echo [dry-run] NATIVE=bin\Clicker.exe
+if exist "bin\Clicker.exe" echo [dry-run] native found
+if not exist "bin\Clicker.exe" echo [dry-run] native missing, run build-clicker.cmd
+exit /b 0

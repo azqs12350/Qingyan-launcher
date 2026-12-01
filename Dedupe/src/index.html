@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https://file.dedupe.local data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>重复检测</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="titlebar">
+    <div class="titles">
+      <div class="brandline">
+        <span class="brand">重复检测</span>
+        <span class="badge">C++ 原生</span>
+      </div>
+      <div class="sub">扫描重复图片、重复视频、重复文件与空文件夹</div>
+    </div>
+    <div class="win-actions">
+      <button class="win-btn" data-act="minimize" title="最小化">&#x2013;</button>
+      <button class="win-btn" data-act="maximize" title="最大化">&#x25A2;</button>
+      <button class="win-btn danger" data-act="close" title="关闭">&#x2715;</button>
+    </div>
+  </header>
+
+  <section class="panel control">
+    <div class="formats" id="formats">支持格式: 加载中…</div>
+
+    <div class="row folder-row">
+      <span class="label">选择文件夹</span>
+      <input id="dirInput" class="input" type="text" spellcheck="false" placeholder="点击「浏览」选择要扫描的文件夹">
+      <button id="browseBtn" class="btn">浏览</button>
+      <label class="chip"><input type="checkbox" id="multiCheck"> 多文件夹</label>
+    </div>
+
+    <div class="row">
+      <span class="label">相似度阈值</span>
+      <div class="slider-wrap">
+        <input id="threshold" type="range" min="0" max="10" step="1" value="5">
+        <span class="value" id="thresholdValue">5</span>
+      </div>
+      <span class="hint" id="thresholdHint">0 = 只找几乎完全相同</span>
+      <span class="grow"></span>
+      <label class="chip"><input type="checkbox" id="recursiveCheck" checked> 递归扫描子目录</label>
+      <button id="cancelBtn" class="btn danger hidden">取消扫描</button>
+    </div>
+
+    <div class="row scan-row">
+      <button class="btn primary" data-mode="image">图片扫描</button>
+      <button class="btn primary" data-mode="video">视频扫描</button>
+      <button class="btn primary" data-mode="empty_folder">空文件夹扫描</button>
+      <button class="btn primary" data-mode="file">重复文件扫描</button>
+    </div>
+
+    <div class="progress"><div class="progress-fill" id="progressFill"></div></div>
+    <div class="status" id="status">就绪</div>
+  </section>
+
+  <section class="panel results">
+    <div class="toolbar">
+      <div class="tabs">
+        <button class="tab active" data-pane="list">重复文件</button>
+        <button class="tab" data-pane="stats">统计信息</button>
+        <button class="tab" data-pane="log">分析日志</button>
+      </div>
+      <div class="toolbar-actions" id="listActions">
+        <button class="btn" id="selectAllBtn">全选</button>
+        <button class="btn" id="deselectAllBtn">全不选</button>
+        <button class="btn danger" id="deleteSelectedBtn">删除选中</button>
+        <span class="selected" id="selectedInfo">已选择: 0 个文件</span>
+      </div>
+      <div class="toolbar-actions hidden" id="logActions">
+        <button class="btn" id="logClearBtn">清空日志</button>
+        <button class="btn" id="logSaveBtn">保存日志</button>
+        <button class="btn" id="logRefreshBtn">刷新</button>
+      </div>
+    </div>
+
+    <div class="pane" id="paneList">
+      <div class="empty" id="listEmpty">选择文件夹后点击上方按钮开始扫描</div>
+      <div id="groupList" class="group-list"></div>
+      <div id="moreWrap" class="more-wrap"></div>
+    </div>
+
+    <div class="pane hidden" id="paneStats">
+      <pre class="mono" id="statsText">暂无统计数据</pre>
+    </div>
+
+    <div class="pane hidden" id="paneLog">
+      <pre class="mono log-text" id="logText"></pre>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+<div class="modal-mask hidden" id="modalMask">
+  <div class="modal" id="modal"></div>
+</div>
+
+<script src="bridge.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

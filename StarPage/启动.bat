@@ -1,5 +1,5 @@
 @echo off
-rem StarPage launcher
+rem StarPage launcher: starts the native C++ build (bin\StarPage.exe).
 rem Arguments: --dry-run  print resolved paths only, do not start anything
 setlocal
 
@@ -7,21 +7,20 @@ cd /d "%~dp0"
 
 if /i "%~1"=="--dry-run" goto :dryrun
 
-if not exist "node_modules\electron\dist\electron.exe" goto :noelectron
+if not exist "bin\StarPage.exe" goto :missing
 
-start "" "node_modules\electron\dist\electron.exe" .
+start "" "bin\StarPage.exe"
 exit /b 0
 
-:noelectron
-echo [ERROR] Electron not found. Please run "npm install" in this folder first.
+:missing
+echo [ERROR] bin\StarPage.exe not found.
+echo         Build it first with build-starpage.cmd
 pause
 exit /b 1
 
 :dryrun
 echo [dry-run] APP_DIR=%CD%
-echo [dry-run] ELECTRON=node_modules\electron\dist\electron.exe
-if exist "node_modules\electron\dist\electron.exe" echo [dry-run] electron found
-if exist "node_modules\electron\dist\electron.exe" goto :dryrun_end
-echo [dry-run] electron missing, run npm install first
-:dryrun_end
+echo [dry-run] NATIVE=bin\StarPage.exe
+if exist "bin\StarPage.exe" echo [dry-run] native found
+if not exist "bin\StarPage.exe" echo [dry-run] native missing, run build-starpage.cmd
 exit /b 0

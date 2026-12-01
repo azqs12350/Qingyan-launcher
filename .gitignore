@@ -1,3 +1,11 @@
+﻿
+# ========== 编译产物（可执行 / 中间文件） ==========
+*.exe
+*.o
+*.obj
+*.res
+*.log
+Dedupe/analysis_log.txt
 # ========== 构建产物 ==========
 dist/
 release/
@@ -37,7 +45,6 @@ video/electron_crash.log
 video/launch_debug.log
 Clicker/data/config.json
 MemClean/data/last-result.json
-video/cookie_cache.json
 video/cookies_export.txt
 Cleaner/data/*.json
 
@@ -46,7 +53,6 @@ Cleaner/data/*.json
 video/downloads/
 video/.screenshots/
 video/.trae-html-share-packages/
-video/_pycdc/
 video/tools/ffmpeg*
 output/
 
@@ -67,3 +73,9 @@ desktop.ini
 # ========== 本地配置 ==========
 settings.local.json
 *.local.json
+
+
+# ========== 构建产物（各子工具 bin） ==========
+bin/
+*/bin/
+Dedupe/WebView2/

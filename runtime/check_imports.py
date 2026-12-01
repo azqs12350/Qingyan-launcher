@@ -11,26 +11,11 @@ import sys
 REQUIRED_PYTHON = (3, 11)
 
 # 每个工具的关键导入模块，新增 Python 工具时在这里追加一组即可
+# 连点器（Clicker）、清匣（Cleaner）、重复检测（Dedupe）、系统优化（Optimize）、
+# 内存清理（MemClean）、监控器（Monitor）均已改为原生 C++，不再依赖 Python；
+# 视频下载器的 yt-dlp 与 Cookie 扫描也已本地化，只剩网页解析这一项。
 TOOL_MODULES = {
-    'Clicker': ['PyQt5.QtWidgets', 'pynput'],
-    'Dedupe': [
-        'tkinter',
-        'customtkinter',
-        'PIL',
-        'numpy',
-        'cv2',
-        'faiss',
-        'imagehash',
-        'scipy',
-        'skimage',
-        'imageio',
-        'rich',
-        'tifffile',
-        'watchdog',
-    ],
-    'MemClean': ['PyQt5.QtWidgets', 'PyQt5.QtNetwork'],
-    'Optimize': ['customtkinter', 'tkinter'],
-    'video': ['yt_dlp', 'playwright', 'win32crypt', 'Cryptodome'],
+    'video': ['playwright'],
 }
 
 

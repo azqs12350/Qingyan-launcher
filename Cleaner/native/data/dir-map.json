@@ -1,0 +1,3212 @@
+{
+  "version": 2,
+  "entries": {
+    "home": {
+      ".trae": {
+        "name": "Trae 编辑器数据",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Trae 编辑器的用户配置、扩展与本地缓存目录。"
+      },
+      ".trae-cn": {
+        "name": "Trae 国内版数据",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Trae 国内版的配置、扩展与本地缓存目录。"
+      },
+      ".vscode": {
+        "name": "VS Code 扩展与配置",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "VS Code 的扩展、用户设置与工作区缓存。",
+        "risk": "caution"
+      },
+      ".vscode-insiders": {
+        "name": "VS Code Insiders 数据",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "VS Code 预览版的扩展与用户配置。",
+        "risk": "caution"
+      },
+      ".cursor": {
+        "name": "Cursor 编辑器数据",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Cursor 编辑器的配置、扩展与缓存目录。"
+      },
+      ".windsurf": {
+        "name": "Windsurf 编辑器数据",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Windsurf 编辑器的配置与缓存目录。"
+      },
+      ".npm": {
+        "name": "npm 包缓存",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "npm 下载的包缓存，删除后会在下次安装时重新下载。"
+      },
+      ".yarn": {
+        "name": "Yarn 缓存",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Yarn 的全局缓存与运行时数据。"
+      },
+      ".pnpm-store": {
+        "name": "pnpm 全局存储",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "pnpm 的全局包存储，删除后依赖需要重新下载。"
+      },
+      ".bun": {
+        "name": "Bun 缓存与安装数据",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Bun 的安装缓存与运行时数据。"
+      },
+      ".node-gyp": {
+        "name": "Node 原生模块构建缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "node-gyp 编译原生模块时留下的头文件与构建缓存。"
+      },
+      ".gradle": {
+        "name": "Gradle 缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Gradle 的依赖缓存、守护进程与构建缓存。"
+      },
+      ".m2": {
+        "name": "Maven 本地仓库",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Maven 下载的依赖仓库，删除后构建时会重新拉取。"
+      },
+      ".ivy2": {
+        "name": "Ivy 依赖缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Ant/Ivy 使用的依赖与解析缓存。"
+      },
+      ".sbt": {
+        "name": "SBT 构建数据",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Scala SBT 的依赖缓存与构建配置。"
+      },
+      ".coursier": {
+        "name": "Coursier 依赖缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Scala/Java 依赖解析工具的本地缓存。"
+      },
+      ".nuget": {
+        "name": "NuGet 包缓存",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": ".NET 项目的全局包缓存与配置。"
+      },
+      ".conda": {
+        "name": "Conda 环境与包",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "包含 Conda 环境与已安装包，删除后需要重建环境。",
+        "description": "Conda 创建的虚拟环境与包缓存，删除会移除对应环境。",
+        "risk": "caution"
+      },
+      ".cargo": {
+        "name": "Cargo 缓存与工具",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "含 cargo 全局工具与配置，删除后已安装的 Rust 工具需要重装。",
+        "description": "Rust Cargo 下载的 crate 缓存与本地安装的命令行工具。",
+        "risk": "caution"
+      },
+      ".rustup": {
+        "name": "Rust 工具链",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "avoid",
+        "reason": "属于工具链本体，删除后相关命令将不可用，恢复需重新安装。",
+        "description": "rustup 安装的 Rust 工具链，删除后需要重新安装。",
+        "risk": "caution"
+      },
+      ".cache": {
+        "name": "通用缓存目录",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "各类开发工具共享的 XDG 缓存目录。"
+      },
+      ".local": {
+        "name": "用户级程序数据",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "caution",
+        "reason": "含 pipx、uv 等安装的共享工具与数据，删除后这些工具会失效。",
+        "description": "工具的本地安装目录、共享数据与状态文件，可能包含正在使用的程序。",
+        "risk": "caution"
+      },
+      ".android": {
+        "name": "Android SDK 缓存",
+        "category": "移动开发",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 AVD 模拟器与调试配置，删除后模拟器与调试设置会丢失。",
+        "description": "Android SDK 缓存、模拟器镜像与 AVD 数据。",
+        "risk": "caution"
+      },
+      ".gradle-cache": {
+        "name": "Gradle 附加缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "部分工具链使用的额外 Gradle 缓存目录。"
+      },
+      ".dart-tool": {
+        "name": "Dart 工具缓存",
+        "category": "移动开发",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Dart 分析器与构建工具生成的缓存。"
+      },
+      ".pub-cache": {
+        "name": "Dart / Flutter 包缓存",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "pub 下载的第三方包缓存，删除后需要重新拉取。"
+      },
+      ".ohpm": {
+        "name": "HarmonyOS 包缓存",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "ohpm 下载的鸿蒙三方包缓存。"
+      },
+      ".jupyter": {
+        "name": "Jupyter 配置",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "含 Jupyter 配置与运行记录，删除后需要重新配置。",
+        "description": "Jupyter 的运行时配置与内核数据。"
+      },
+      ".ipython": {
+        "name": "IPython 历史与配置",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "含 IPython 历史与配置，删除后历史记录会丢失。",
+        "description": "IPython 的命令历史、配置与启动脚本。"
+      },
+      ".matplotlib": {
+        "name": "Matplotlib 字体缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Matplotlib 生成的字体缓存，删除后会自动重建。"
+      },
+      ".keras": {
+        "name": "Keras 模型缓存",
+        "category": "AI 模型",
+        "type": "模型",
+        "advice": "caution",
+        "reason": "模型文件较大，删除后需要重新下载才能恢复相关功能。",
+        "description": "Keras 下载的预训练模型与数据集缓存。"
+      },
+      ".ollama": {
+        "name": "Ollama 模型",
+        "category": "AI 模型",
+        "type": "模型",
+        "advice": "caution",
+        "reason": "本地模型仓库，删除后需要重新下载模型。",
+        "description": "本地大模型文件与运行数据，通常占用空间较大。",
+        "risk": "caution"
+      },
+      ".claude": {
+        "name": "Claude CLI 数据",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含登录凭据与会话配置，删除后需要重新登录。",
+        "description": "Claude 命令行工具的配置与会话数据。",
+        "risk": "caution"
+      },
+      ".codex": {
+        "name": "Codex 工具数据",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含登录凭据与会话配置，删除后需要重新登录。",
+        "description": "Codex 命令行工具的配置与会话缓存。",
+        "risk": "caution"
+      },
+      ".terraform.d": {
+        "name": "Terraform 插件缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Terraform 下载的 provider 插件与缓存。"
+      },
+      ".pki": {
+        "name": "证书与密钥数据",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "浏览器与工具生成的证书、密钥文件，删除可能影响信任链。",
+        "risk": "sensitive"
+      },
+      ".ssh": {
+        "name": "SSH 密钥",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "SSH 私钥、公钥与 known_hosts，删除后可能无法登录远程服务器。",
+        "risk": "sensitive"
+      },
+      ".gnupg": {
+        "name": "GPG 密钥",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "GPG 密钥环与信任数据库，属于不可再生的敏感数据。",
+        "risk": "sensitive"
+      },
+      ".aws": {
+        "name": "AWS 凭据与配置",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "AWS 访问凭据、配置文件与 CLI 缓存。",
+        "risk": "sensitive"
+      },
+      ".azure": {
+        "name": "Azure 凭据与配置",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "Azure CLI 的登录凭据与配置数据。",
+        "risk": "sensitive"
+      },
+      ".kube": {
+        "name": "Kubernetes 配置",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "kubeconfig 集群配置与访问凭据。",
+        "risk": "sensitive"
+      },
+      ".docker": {
+        "name": "Docker 配置与凭据",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "Docker 客户端配置与镜像仓库登录凭据。",
+        "risk": "sensitive"
+      },
+      ".config": {
+        "name": "应用配置集合",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "大量开发工具的应用配置，删除会丢失个性化设置与登录状态。",
+        "risk": "sensitive"
+      },
+      ".ai_completion": {
+        "name": "AI 补全本地数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：config.json 仅含 deviceId，另有代码贡献统计数据库和随附的 ripgrep，推断为某 AI 补全/贡献统计组件，具体软件未能确认。",
+        "risk": "caution"
+      },
+      ".cc-switch": {
+        "name": "CC Switch 配置与备份",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "AI 工具切换配置，删除后需要重新配置供应商。",
+        "description": "Claude Code / Codex 服务商切换工具的设置、数据库、备份与技能同步数据。",
+        "risk": "caution"
+      },
+      ".chelper": {
+        "name": "未知助手目录（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：目录为空，名称无明确产品指向，无法判断所属软件。",
+        "risk": "caution"
+      },
+      ".copilot": {
+        "name": "GitHub Copilot CLI 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含账号授权与补全设置，删除后需要重新登录。",
+        "description": "GitHub Copilot 命令行工具的登录与配置目录，当前为空。",
+        "risk": "caution"
+      },
+      ".factory": {
+        "name": "Factory Droid 数据",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含账号授权与会话设置，删除后需要重新登录。",
+        "description": "Factory AI 编程代理 Droid 的会话、插件、证书与缓存数据。",
+        "risk": "caution"
+      },
+      ".gemini": {
+        "name": "Gemini CLI 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含账号授权与配置，删除后需要重新登录。",
+        "description": "Gemini 命令行工具的配置与登录数据，当前为空。",
+        "risk": "caution"
+      },
+      ".git": {
+        "name": "空 Git 仓库元数据",
+        "category": "版本控制",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "全局 Git 配置，删除后需要重新设置用户名、邮箱与凭据。",
+        "description": "主目录下由 git init 生成的空仓库元数据，无提交记录与远程地址。"
+      },
+      ".icube-remote-ssh": {
+        "name": "iCube Remote SSH 缓存（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含空的 server-cache 目录，名称指向远程 SSH 相关插件，具体软件未能确认。",
+        "risk": "caution"
+      },
+      ".lark-cli": {
+        "name": "飞书 CLI 配置",
+        "category": "协作工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "飞书/Lark 命令行工具的本地配置与授权数据，当前为空。",
+        "risk": "caution"
+      },
+      ".Ld9VirtualBox": {
+        "name": "LD9 虚拟化数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：目录为空，仅名称暗示与 LD9/虚拟化有关，无法确认具体软件。",
+        "risk": "caution"
+      },
+      ".mediakit-doubao": {
+        "name": "豆包媒体上传缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "豆包客户端的媒体上传缓存与锁文件，可安全重建。"
+      },
+      ".openclaw": {
+        "name": "OpenClaw 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：目录为空，名称可能对应 OpenClaw 智能体工具，但缺少可验证内容。",
+        "risk": "caution"
+      },
+      ".playwright-mcp": {
+        "name": "Playwright MCP 运行数据",
+        "category": "AI 工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Playwright MCP 浏览器自动化服务的运行数据，当前为空。"
+      },
+      ".rembg": {
+        "name": "rembg 抠图模型",
+        "category": "AI 模型",
+        "type": "模型",
+        "advice": "caution",
+        "reason": "模型文件较大，删除后需要重新下载才能恢复相关功能。",
+        "description": "rembg 背景移除工具下载的模型文件，删除后会按需重新下载。",
+        "risk": "caution"
+      },
+      ".scfdebug": {
+        "name": "SCF 调试器配置（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含空的 debugger_server_config_db.json，名称指向 SCF 云函数本地调试，具体工具未能确认。",
+        "risk": "caution"
+      },
+      ".workbuddy": {
+        "name": "WorkBuddy 配置目录",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含账号授权与工具配置，删除后需要重新登录。",
+        "description": "WorkBuddy 客户端的本地配置目录，当前为空。"
+      },
+      ".workbuddy-key-fallback": {
+        "name": "WorkBuddy 连接器密钥",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含密钥、凭据或敏感配置，删除后可能无法登录或访问资源。",
+        "description": "保存 WorkBuddy 连接器使用的 .key 密钥文件，删除会导致连接失效。",
+        "risk": "sensitive"
+      },
+      "ai_archive": {
+        "name": "个人测试归档（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含一个 test.txt，无法判断用途，可能是个人测试或临时归档。",
+        "risk": "caution"
+      },
+      "bin": {
+        "name": "Droid CLI 可执行文件",
+        "category": "AI 工具",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "含用户级安装的命令行工具，删除后相关命令将不可用。",
+        "description": "存放 droid.exe 的用户级命令目录，删除后 Droid 命令将不可用。",
+        "risk": "caution"
+      },
+      "Doubao": {
+        "name": "豆包会话与技能数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "豆包客户端按日期保存的聊天记录与技能数据，删除会丢失历史会话。",
+        "risk": "caution"
+      },
+      "Pixelorama": {
+        "name": "Pixelorama 编辑器配置",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Pixelorama 像素画编辑器的用户配置目录，当前为空。"
+      },
+      "Qt": {
+        "name": "Qt 安装目录",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "Qt 相关配置，删除后需要重新设置开发环境。",
+        "description": "Qt 6.5.3 与 6.6.2 的 msvc2019_64 安装，删除会导致依赖这些版本的工程无法构建。",
+        "risk": "caution"
+      },
+      "WorkBuddy": {
+        "name": "WorkBuddy 会话工作区",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "WorkBuddy 按时间保存的会话目录，内含生成的文档与临时文件。",
+        "risk": "caution"
+      },
+      ".agents": {
+        "name": "Agent Skills 目录",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含 AI Agent 的 skills 技能定义，删除后自定义技能会丢失。",
+        "description": "本机 AI Agent 共享的 skills 定义目录；含 skills 子目录。"
+      },
+      ".apifox-ai-agent-debugger": {
+        "name": "Apifox AI Agent 调试数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Apifox AI Agent 调试会话数据。",
+        "description": "Apifox AI Agent 调试器的 settings.json 与工作目录。"
+      },
+      ".cagent": {
+        "name": "Codex Agent CLI 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 Codex Agent CLI 的会话数据库与内存缓存。",
+        "description": "Codex Agent（cagent）的 session.db、tui_state.db、memory 与 url_cache。"
+      },
+      ".cline": {
+        "name": "Cline AI 编码助手数据",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含 Cline 的会话与设置，删除会丢失对话历史。",
+        "description": "Cline AI 编码助手的 data 目录。"
+      },
+      ".cline-chinese": {
+        "name": "Cline 中文版数据",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Cline 中文版的会话与设置。",
+        "description": "Cline 中文版的 data 目录；配置独立于国际版。"
+      },
+      ".codegraph": {
+        "name": "CodeGraph 代码图谱数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含代码图谱数据库与 telemetry，删除会丢失索引。",
+        "description": "CodeGraph 的 graph.db、projects 索引与多次 last-phase 快照。"
+      },
+      ".codely": {
+        "name": "Codely 日志目录",
+        "category": "AI 工具",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "Codely 的运行日志，可安全清理。",
+        "description": "Codely AI 工具的 logs 目录；仅日志。"
+      },
+      ".codex-session-delete": {
+        "name": "Codex 会话清理残留",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Codex 会话清理相关数据。",
+        "description": "Codex 会话删除工具留下的数据目录。"
+      },
+      ".context": {
+        "name": "MCP 上下文缓存",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "MCP 运行时上下文数据。",
+        "description": "MCP 相关的上下文与会话数据目录。"
+      },
+      ".continue": {
+        "name": "Continue.dev 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含 Continue.dev 的配置与会话，删除会丢失。",
+        "description": "Continue.dev 的 config.ts/config.yaml、sessions/skills 等目录。"
+      },
+      ".crawl4ai": {
+        "name": "Crawl4AI 爬取缓存",
+        "category": "AI 工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "网页爬取缓存，删除后重新爬取即可。",
+        "description": "Crawl4AI 的 html_content/markdown_content/cleaned_html/screenshots。"
+      },
+      ".cua-driver": {
+        "name": "CUA 驱动安装数据",
+        "category": "AI 工具",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "Computer Use 驱动安装包与 telemetry 记录。",
+        "description": "Computer Use Agent 驱动的安装记录与版本锁定文件。"
+      },
+      ".cua-driver-rs": {
+        "name": "CUA Rust 驱动检查文件",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "safe",
+        "reason": "仅含 version_check.json，可安全清理。",
+        "description": "CUA Rust 驱动的版本检查标记文件。"
+      },
+      ".cursor-local-assistant-v2": {
+        "name": "Cursor Local Assistant v2",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含 Cursor 本地助手的 config、history、rules。",
+        "description": "Cursor Local Assistant v2 的 config.yaml、history、rules 目录。"
+      },
+      ".dotnet": {
+        "name": ".NET SDK 数据",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": ".NET 运行时数据，删除后相关程序可能无法运行。",
+        "description": ".NET SDK 的用户级数据目录。"
+      },
+      ".dspy_cache": {
+        "name": "DSPy 编译缓存",
+        "category": "AI 工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "DSPy 编译产物缓存，可安全清理重建。",
+        "description": "DSPy LLM 框架的分块编译缓存。"
+      },
+      ".hermes": {
+        "name": "Hermes 脚本目录（home）",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Hermes AI 的脚本与 .env 配置。",
+        "description": "home 根下 Hermes AI 的 scripts 目录与 .env 配置。"
+      },
+      ".mimocode": {
+        "name": "MimoCode 配置（home）",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "MimoCode AI 工具的 home 根级配置目录。",
+        "description": "MimoCode 在 home 根下的配置。"
+      },
+      ".modelscope": {
+        "name": "ModelScope 凭据缓存",
+        "category": "AI 模型",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含 ModelScope 模型下载凭据，删除后需重新登录。",
+        "description": "ModelScope 凭据目录；仅含 credentials 子目录。"
+      },
+      ".omniroute": {
+        "name": "OmniRoute 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "MCP 路由服务的 storage.sqlite 与 call_logs。",
+        "description": "OmniRoute 服务的 SQLite 存储、db_backups、call_logs。"
+      },
+      ".opencode": {
+        "name": "OpenCode 配置（home）",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "OpenCode AI 工具的 home 根级配置。",
+        "description": "OpenCode 在 home 根下的配置目录。"
+      },
+      ".oracle_jre_usage": {
+        "name": "Oracle JRE 使用统计",
+        "category": "运行时",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "JRE 使用统计日志，可安全清理。",
+        "description": "Oracle JRE 向 Oracle 上报的使用统计数据。"
+      },
+      ".pi": {
+        "name": "Pi Agent 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Pi Agent 的 agent 数据目录。",
+        "description": "Pi AI Agent 的本地 agent 数据。"
+      },
+      ".redhat": {
+        "name": "Red Hat 匿名 ID",
+        "category": "开发者工具",
+        "type": "数据",
+        "advice": "safe",
+        "reason": "仅含 anonymousId，清理后 Red Hat 工具会重新生成。",
+        "description": "Red Hat 开发工具的匿名遥测 ID；单文件 anonymousId。"
+      },
+      ".serena": {
+        "name": "Serena 调试器数据",
+        "category": "开发者工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Serena 调试器数据。",
+        "description": "Serena 调试器的本地数据目录。"
+      },
+      ".unity-mcp": {
+        "name": "Unity MCP 数据（home dot）",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity MCP 相关数据。",
+        "description": "home 根下 .unity-mcp 目录。"
+      },
+      ".vscode-shared": {
+        "name": "VS Code 共享存储",
+        "category": "编辑器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "VS Code 的 sharedStorage 扩展数据。",
+        "description": "VS Code 扩展的共享存储目录。"
+      },
+      "ansel": {
+        "name": "ansel 残留空目录",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "safe",
+        "reason": "目录为空，可安全清理。",
+        "description": "空目录，名称指向 NVIDIA Ansel 截图工具残留。"
+      },
+      "cc-mcp": {
+        "name": "CC MCP 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "CC MCP 服务数据。",
+        "description": "CC MCP 相关数据目录。"
+      },
+      "dir": {
+        "name": "dir 临时工具目录",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "safe",
+        "reason": "含 README 与 .msc 脚本的临时/工具目录。",
+        "description": "含 ._____temp、README.md 与 .msc 脚本；疑似个人临时工具目录。"
+      },
+      "docs": {
+        "name": "docs 个人项目目录",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 compose 子目录，疑似个人项目目录。",
+        "description": "含 compose 子目录；疑似个人项目文件目录。"
+      },
+      "hermes": {
+        "name": "Hermes 目录（home 根）",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "home 根下的 Hermes 目录，与 .hermes 区分。",
+        "description": "home 根下的 Hermes 目录。"
+      },
+      "milvus": {
+        "name": "Milvus 向量库本地运行数据",
+        "category": "AI 模型",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "含 docker-compose.yml 与 volumes，删除会丢失向量库数据。",
+        "description": "Milvus 向量数据库本地 docker-compose 运行目录。"
+      },
+      "mimo_patch": {
+        "name": "MimoCode 补丁目录",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含多份 fix_*.txt 补丁文件。",
+        "description": "MimoCode 补丁文件集合；含 fix_status.txt、fix_turnind.txt 等。"
+      },
+      "mimo-desktop": {
+        "name": "MimoCode 桌面版（home）",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Mimo Desktop Electron 应用的 home 根级目录。",
+        "description": "Mimo Desktop 在 home 根下的目录。"
+      },
+      "unity-mcp": {
+        "name": "Unity MCP 数据（home 根）",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity MCP 的 home 根级数据目录。",
+        "description": "home 根下的 unity-mcp 目录。"
+      },
+      "OneDrive": {
+        "name": "OneDrive 同步目录",
+        "category": "云服务",
+        "type": "数据",
+        "advice": "avoid",
+        "reason": "用户 OneDrive 同步目录，含个人文件，禁止清理。",
+        "description": "OneDrive 云盘同步目录；属于个人用户数据，禁止清理。"
+      }
+    },
+    "appdata-local": {
+      "aha_doctor": {
+        "name": "AHA Doctor 诊断数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "诊断与修复数据，含配置，删除后相关工具需重新初始化。",
+        "description": "含 Trae CN、SOLO CN、豆包子目录，疑似字节系工具的诊断与修复数据；含配置。",
+        "risk": "caution"
+      },
+      "AMD": {
+        "name": "AMD 软件数据",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "AMD 显卡驱动与控制面板的用户配置和缓存。"
+      },
+      "AMD_Common": {
+        "name": "AMD 公共组件",
+        "category": "系统组件",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "系统组件数据，删除可能导致相关系统功能异常。",
+        "description": "AMD 驱动共享组件与更新缓存。"
+      },
+      "bt-client-updater": {
+        "name": "BT 客户端更新器",
+        "category": "下载工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "bt-client 的更新安装包缓存，含 installer.exe。"
+      },
+      "CEF": {
+        "name": "CEF 共享用户数据",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Chromium Embedded Framework 的共享 User Data，含内嵌浏览器的配置与缓存；含配置。"
+      },
+      "Claude": {
+        "name": "Claude 桌面端数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "Claude 桌面应用的本地配置、会话缓存与更新组件；含配置。"
+      },
+      "Claude-3p": {
+        "name": "Claude 第三方组件数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "Claude 桌面端的第三方运行组件与缓存。"
+      },
+      "com.ayangweb.BongoCat": {
+        "name": "BongoCat 桌面宠物数据",
+        "category": "桌面工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "BongoCat 桌面宠物的配置、模型与缓存；含配置。"
+      },
+      "com.ccswitch.desktop": {
+        "name": "CC Switch 桌面端数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "CC Switch 桌面端的配置与运行数据；含配置。"
+      },
+      "com.hsslive": {
+        "name": "BilldDesk 远程桌面数据",
+        "category": "远程控制",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "BilldDesk 远程桌面客户端的用户数据与缓存；含配置。"
+      },
+      "Comms": {
+        "name": "Windows 通信存储",
+        "category": "系统组件",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "系统组件数据，删除可能导致相关系统功能异常。",
+        "description": "Windows 通信与 Unistore 系统数据库，属于系统组件，不建议清理。"
+      },
+      "ConnectedDevicesPlatform": {
+        "name": "Windows 连接设备平台",
+        "category": "系统组件",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "系统组件数据，删除可能导致相关系统功能异常。",
+        "description": "Windows 跨设备连接平台的证书与设置缓存，属于系统数据。"
+      },
+      "CrashDumps": {
+        "name": "应用崩溃转储",
+        "category": "缓存",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "崩溃转储与错误日志，删除后不影响程序运行。",
+        "description": "应用崩溃生成的转储文件；可安全清理。"
+      },
+      "cua-driver": {
+        "name": "Computer Use 驱动运行时",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "Computer Use Agent 驱动运行时的 PID 与临时数据；可安全清理。"
+      },
+      "D3DSCache": {
+        "name": "Direct3D 着色器缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Direct3D 着色器编译缓存；可安全清理，系统会自动重建。"
+      },
+      "DesktopTool": {
+        "name": "桌面工具数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：含 IconCache、dde_whitelist.json 与多份 debug 日志，疑似桌面助手类工具，具体软件未能确认。",
+        "risk": "caution"
+      },
+      "Doubao": {
+        "name": "豆包桌面端数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "豆包桌面客户端的本地配置、缓存与运行数据；含配置。"
+      },
+      "DoubaoLinkRouter": {
+        "name": "豆包链接路由组件",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "豆包链接路由组件的可执行文件、遥测目录与锁文件。"
+      },
+      "DriverMaster": {
+        "name": "驱动大师数据",
+        "category": "系统组件",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "驱动安装缓存，删除后修复驱动时可能需要重新下载。",
+        "description": "驱动大师的驱动数据、日志与用户配置；含配置。"
+      },
+      "eas-cli": {
+        "name": "Expo EAS CLI 缓存",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Expo EAS 命令行工具的版本与登录缓存；含配置。"
+      },
+      "easyclaw": {
+        "name": "EasyClaw 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "EasyClaw 智能体工具的 ai 数据与启动日志；含配置。"
+      },
+      "EBWebView": {
+        "name": "Edge WebView2 用户数据",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "内嵌 WebView2 的共享用户数据，含缓存、崩溃记录与扩展配置；含配置。"
+      },
+      "Everything": {
+        "name": "Everything 搜索工具数据",
+        "category": "桌面工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "搜索索引与设置，删除后需要重新建立索引。",
+        "description": "Everything 文件搜索工具的索引与设置缓存；含配置。"
+      },
+      "Factory": {
+        "name": "Factory Droid 桌面数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "Factory AI 桌面端与 CLI 的配置、会话和缓存；含配置。"
+      },
+      "fastpdf": {
+        "name": "FastPDF 配置与缓存",
+        "category": "办公软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "FastPDF 的配置、水印与提示设置；含配置。"
+      },
+      "fastpdf_duba": {
+        "name": "FastPDF 豆包渠道配置",
+        "category": "办公软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "FastPDF 豆包渠道的界面配置与缓存；含配置。"
+      },
+      "fastpdf_sogou": {
+        "name": "FastPDF 搜狗渠道配置",
+        "category": "办公软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "FastPDF 搜狗渠道的界面配置与缓存；含配置。"
+      },
+      "GitHub CLI": {
+        "name": "GitHub CLI 配置",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "GitHub CLI 的登录凭据、配置与缓存；含配置。"
+      },
+      "Google": {
+        "name": "Google 应用聚合目录",
+        "category": "聚合目录",
+        "type": "应用",
+        "advice": "caution",
+        "reason": "应用数据聚合目录，删除可能影响其中已安装的程序。",
+        "description": "Chrome、Google 更新器等 Google 应用的聚合目录，不逐个展开。"
+      },
+      "io.github.clash-verge-rev.clash-verge-rev": {
+        "name": "Clash Verge Rev 数据",
+        "category": "网络工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Clash Verge Rev 代理客户端的配置、订阅与运行缓存；含配置。"
+      },
+      "kfastpic": {
+        "name": "快看图数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含数字命名子目录，疑似图片工具缓存，具体软件未能确认。",
+        "risk": "caution"
+      },
+      "kingsoft": {
+        "name": "金山 / WPS 数据",
+        "category": "办公软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "WPS Office 等金山软件的本地数据与缓存；含配置。"
+      },
+      "kotlin": {
+        "name": "Kotlin 编译器缓存",
+        "category": "开发者工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Kotlin 编译守护进程与编译缓存；可安全清理。"
+      },
+      "ksgsdk": {
+        "name": "KSG SDK 日志（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 log 目录，名称指向 KSG SDK，具体归属未能确认。",
+        "risk": "caution"
+      },
+      "main.kts.compiled.cache": {
+        "name": "Kotlin 脚本编译缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Kotlin 脚本（.main.kts）编译缓存；可安全清理。"
+      },
+      "Microsoft": {
+        "name": "Microsoft 应用聚合目录",
+        "category": "聚合目录",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "系统组件数据，删除可能导致相关系统功能异常。",
+        "description": "Edge、Office、系统组件等 Microsoft 应用数据的聚合目录，不逐个展开。"
+      },
+      "ms-playwright": {
+        "name": "Playwright 浏览器",
+        "category": "开发者工具",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "含 Playwright 下载的浏览器本体，删除后需要重新安装。",
+        "description": "Playwright 下载的浏览器内核；可安全清理后重新安装。"
+      },
+      "ms-playwright-mcp": {
+        "name": "Playwright MCP 浏览器",
+        "category": "AI 工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Playwright MCP 使用的浏览器与运行数据。"
+      },
+      "ngrok": {
+        "name": "ngrok 内网穿透配置",
+        "category": "网络工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "ngrok 隧道工具的配置与日志；含配置。"
+      },
+      "npm-cache": {
+        "name": "npm 缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "npm 包下载缓存；可安全清理。"
+      },
+      "Package Cache": {
+        "name": "Visual Studio 安装包缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "caution",
+        "reason": "安装包缓存，删除后修复或卸载部分程序时可能需要重新下载。",
+        "description": "Visual Studio 安装器的安装包缓存；可安全清理。"
+      },
+      "Packages": {
+        "name": "AppX 应用包目录",
+        "category": "聚合目录",
+        "type": "系统",
+        "advice": "avoid",
+        "reason": "Windows 商店应用的数据与安装载体，删除可能导致应用损坏或无法更新。",
+        "description": "Windows 商店应用（AppX）的安装包聚合目录，不逐个子包展开。"
+      },
+      "PeerDistRepub": {
+        "name": "Windows 分支缓存",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Windows BranchCache 对等分发缓存，属于系统缓存。"
+      },
+      "pip": {
+        "name": "pip 缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Python pip 下载的包缓存；可安全清理。"
+      },
+      "PlaceholderTileLogoFolder": {
+        "name": "开始菜单占位磁贴缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Windows 开始菜单磁贴图标占位缓存；可安全清理。"
+      },
+      "Programs": {
+        "name": "用户级程序目录",
+        "category": "聚合目录",
+        "type": "应用",
+        "advice": "avoid",
+        "reason": "用户级程序安装目录，删除会直接移除已安装的程序。",
+        "description": "用户级安装的应用程序聚合目录，不逐个展开。"
+      },
+      "Publishers": {
+        "name": "应用发布者证书缓存",
+        "category": "系统组件",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "系统组件数据，删除可能导致相关系统功能异常。",
+        "description": "Windows 应用发布者证书与信任缓存，属于系统数据。"
+      },
+      "Python": {
+        "name": "Python 用户安装",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "可能包含用户级 Python 运行时，删除后依赖它的工具无法运行。",
+        "description": "用户级 Python 解释器与包安装目录；含配置。"
+      },
+      "QuarkUpdater": {
+        "name": "夸克浏览器更新器",
+        "category": "浏览器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "夸克浏览器更新组件的安装包与更新缓存。"
+      },
+      "rustdesk": {
+        "name": "RustDesk 远程控制数据",
+        "category": "远程控制",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "RustDesk 远程桌面客户端的配置、日志与缓存；含配置。"
+      },
+      "SquirrelTemp": {
+        "name": "Squirrel 安装临时文件",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Squirrel 安装器临时文件；可安全清理。"
+      },
+      "Steam": {
+        "name": "Steam 客户端数据",
+        "category": "游戏平台",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Steam 客户端数据，删除后需重新登录并重建库索引。",
+        "description": "Steam 客户端的配置、下载缓存与日志；含配置。"
+      },
+      "Tailscale": {
+        "name": "Tailscale 配置",
+        "category": "网络工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Tailscale 组网客户端的节点配置与状态；含配置。"
+      },
+      "Temp": {
+        "name": "应用临时文件",
+        "category": "聚合目录",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "临时文件与安装残留，删除后不影响已安装程序。",
+        "description": "用户级应用临时文件聚合目录，含安装与运行残留；临时文件通常可安全清理，正在运行的程序可能占用其中文件。"
+      },
+      "Tencent": {
+        "name": "腾讯应用聚合目录",
+        "category": "聚合目录",
+        "type": "应用",
+        "advice": "caution",
+        "reason": "应用数据聚合目录，删除可能影响其中已安装的程序。",
+        "description": "QQ、微信、腾讯会议等腾讯应用数据的聚合目录，不逐个展开。"
+      },
+      "ToDesk": {
+        "name": "ToDesk 远程控制数据",
+        "category": "远程控制",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "ToDesk 远程桌面客户端的配置、日志与缓存；含配置。"
+      },
+      "uv": {
+        "name": "uv Python 包缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "uv 包管理器下载的 Python 包与工具缓存；可安全清理。"
+      },
+      "WorkBuddy": {
+        "name": "WorkBuddy 桌面端数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "WorkBuddy 桌面端的配置、缓存与运行数据；含配置。"
+      },
+      "ziniaobrowser": {
+        "name": "紫鸟浏览器运行数据",
+        "category": "浏览器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "紫鸟浏览器的环境组件与运行数据；含配置。"
+      },
+      "微信开发者工具": {
+        "name": "微信开发者工具数据",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "微信开发者工具的 User Data、缓存与项目配置；含配置。"
+      },
+      "EpicGamesLauncher": {
+        "name": "Epic Games 启动器",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含登录状态与下载记录，删除后需要重新登录并重新配置。",
+        "description": "Epic Games 启动器的登录状态、下载缓存与游戏安装记录。"
+      },
+      "Battle.net": {
+        "name": "战网客户端",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含登录状态与游戏安装记录，删除后需要重新登录。",
+        "description": "战网客户端的安装、下载与缓存数据。"
+      },
+      "Blizzard Entertainment": {
+        "name": "暴雪游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏缓存与更新数据，删除后需要重新下载。",
+        "description": "暴雪游戏在本机的缓存与更新数据。"
+      },
+      "Riot Games": {
+        "name": "Riot 客户端与游戏数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含 Riot 登录状态与游戏配置，删除后需要重新登录并重设游戏。",
+        "description": "Riot 客户端及英雄联盟、无畏契约的本地客户端数据。"
+      },
+      "VALORANT": {
+        "name": "无畏契约本地数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含画面、按键设置与日志，删除后需要重新配置。",
+        "description": "《无畏契约》的本地设置、日志与缓存。"
+      },
+      "miHoYo": {
+        "name": "米哈游游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏缓存与更新数据，删除后需要重新下载资源。",
+        "description": "米哈游启动器与旗下游戏的本地缓存数据。"
+      },
+      "HoYoPlay": {
+        "name": "米哈游 HoYoPlay 启动器",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含登录状态与游戏路径，删除后需要重新登录。",
+        "description": "米哈游 HoYoPlay 启动器的登录与游戏路径配置。"
+      },
+      "Roblox": {
+        "name": "Roblox 客户端数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含客户端版本与缓存，删除后需要重新下载并重新登录。",
+        "description": "Roblox 客户端版本、日志与缓存数据。"
+      },
+      "Electronic Arts": {
+        "name": "EA app 数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含账号登录与安装记录，删除后需要重新登录。",
+        "description": "EA app 的账号登录、下载与游戏安装记录。"
+      },
+      "Origin": {
+        "name": "Origin 客户端数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含旧版登录与下载配置，删除后需要重新登录。",
+        "description": "旧版 Origin 客户端的登录与下载配置。"
+      },
+      "GOG.com": {
+        "name": "GOG Galaxy 数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含登录状态与云存档配置，删除后需要重新登录。",
+        "description": "GOG Galaxy 的登录状态、云存档与下载配置。"
+      },
+      "Ubisoft Game Launcher": {
+        "name": "育碧 Connect 数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含育碧账号登录与游戏配置，删除后需要重新登录。",
+        "description": "育碧 Connect 的登录状态与游戏安装配置。"
+      },
+      "Ubisoft": {
+        "name": "育碧游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏本地设置与缓存，删除后需要重新配置。",
+        "description": "育碧游戏的本地设置与缓存。"
+      },
+      "Larian Studios": {
+        "name": "拉瑞安游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "avoid",
+        "reason": "含《博德之门 3》本地存档与设置，删除会丢失存档。",
+        "description": "《博德之门 3》等拉瑞安游戏的本地存档与设置。"
+      },
+      "Rockstar Games": {
+        "name": "Rockstar 游戏数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含启动器缓存与设置，删除后可能需要重新登录。",
+        "description": "Rockstar 启动器与 Social Club 的本地缓存和设置。"
+      },
+      "Bethesda.net Launcher": {
+        "name": "Bethesda 启动器数据",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含登录状态与安装记录，删除后需要重新登录。",
+        "description": "Bethesda 启动器的登录与游戏安装配置。"
+      },
+      "CD Projekt Red": {
+        "name": "CDPR 游戏设置",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏设置与缓存，删除后需要重新配置。",
+        "description": "《赛博朋克 2077》等 CDPR 游戏的本地设置与缓存。"
+      },
+      "TheLostVillage": {
+        "name": "山门与幻境存档与配置",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏存档、配置与日志，删除会丢失当前进度与设置。",
+        "description": "《山门与幻境》(The Lost Village) 的存档、UE 配置与运行日志；含 Saved\\SaveGames、Saved\\Config、Saved\\Logs。",
+        "risk": "caution"
+      },
+      "UnrealEngine": {
+        "name": "Unreal Engine 引擎缓存",
+        "category": "游戏",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "引擎公共缓存，删除后首次启动相关游戏会稍慢或需重建。",
+        "description": "Unreal Engine 4.26 的引擎公共 Saved 目录，存放 PSO 缓存与编译产物。"
+      },
+      "Mount and Blade II Bannerlord": {
+        "name": "骑砍2 日志与缓存",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏日志，删除仅丢失日志，不影响存档（存档在 Documents）。",
+        "description": "《骑马与砍杀2：霸主》在 Local 下的 logs 目录，仅含日志与运行缓存；存档与配置在 Documents 下。",
+        "risk": "caution"
+      },
+      "ZERO_Sievert": {
+        "name": "ZERO Sievert 存档",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含角色/世界存档与设置，删除会丢失游戏进度。",
+        "description": "《ZERO Sievert》的角色存档、世界存档、设置与 Mod 状态文件（installed_mods.json、mods_enabled.json）。",
+        "risk": "caution"
+      },
+      "rail": {
+        "name": "WeGame 平台数据",
+        "category": "游戏平台",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "WeGame 启动器与游戏平台数据，删除可能需要重新登录。",
+        "description": "WeGame 平台的本地缓存、运行数据与启动器组件；含配置。"
+      },
+      "WeGame": {
+        "name": "WeGame 客户端数据",
+        "category": "游戏平台",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "WeGame 客户端的本地数据，删除可能需要重新登录。",
+        "description": "WeGame 客户端的更新缓存、账号状态与临时数据；含配置。"
+      },
+      "RailCrashReport": {
+        "name": "WeGame 崩溃报告",
+        "category": "游戏平台",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "崩溃转储与错误日志，删除后不影响程序运行。",
+        "description": "WeGame 平台崩溃时生成的转储文件与日志；可安全清理。"
+      },
+      "360Safe": {
+        "name": "360 安全卫士 Local 数据",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "360 安全卫士的 Local 下数据（StartupUwp）。",
+        "description": "360 安全卫士的 StartupUwp 子目录；与 Roaming 下 360Safe 互补。"
+      },
+      "Adobe": {
+        "name": "Adobe Local 缓存",
+        "category": "办公软件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "Adobe 软件 Local 下的 Color 缓存，可安全清理重建。",
+        "description": "Adobe 系列 Local 下的 Color 缓存目录。"
+      },
+      "apifox-updater": {
+        "name": "Apifox 安装器缓存",
+        "category": "开发者工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "仅含 installer.exe，可安全清理。",
+        "description": "Apifox 安装器残留的 installer.exe。"
+      },
+      "ApplicationHistory": {
+        "name": "Windows 应用历史",
+        "category": "系统组件",
+        "type": "数据",
+        "advice": "safe",
+        "reason": "Windows 应用启动历史，可安全清理。",
+        "description": "Windows Application History 目录；当前为空。"
+      },
+      "audacity": {
+        "name": "Audacity Local 数据",
+        "category": "多媒体",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 CrashDumps 与 SessionData，删除会丢失崩溃记录与会话。",
+        "description": "Audacity 的 crashreports 与 SessionData。"
+      },
+      "Backup": {
+        "name": "备份目录（Local）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "仅含 lastCompatBackupTime.txt，疑似兼容性备份标记。",
+        "description": "Local 下 Backup；内含 lastCompatBackupTime.txt。"
+      },
+      "cache": {
+        "name": "通用缓存（Local）",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "qtshadercache 等子缓存，可安全清理重建。",
+        "description": "Local 下通用 cache；含 qtshadercache-x86_64。"
+      },
+      "claude-cli-nodejs": {
+        "name": "Claude CLI Node.js 缓存",
+        "category": "AI 工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "Claude CLI 打包的 Node.js 运行时缓存。",
+        "description": "Claude CLI Node.js 版本的 Cache 子目录。"
+      },
+      "CloudDriveDesktopWidget": {
+        "name": "云盘桌面组件",
+        "category": "云服务",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "桌面云盘小组件的 widget-prefs.json、ut_queue.db。",
+        "description": "CloudDriveDesktopWidget；含 widget-prefs.json、ut_queue.db。"
+      },
+      "com.bigpizzav3.codexplusplus.manager": {
+        "name": "Codex++ Manager Local 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Codex++ Manager 的 EBWebView 运行数据。",
+        "description": "Codex++ Manager 的 EBWebView 目录。"
+      },
+      "com.nousresearch.hermes.setup": {
+        "name": "Nous Hermes 安装 Local 数据",
+        "category": "AI 工具",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "Nous Hermes setup 的 EBWebView 运行数据。",
+        "description": "Nous Hermes setup 的 EBWebView 目录。"
+      },
+      "dev.argus.taskmanager": {
+        "name": "Argus 任务管理器 Local",
+        "category": "开发者工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Argus 任务管理器的 history 与 logs。",
+        "description": "dev.argus.taskmanager；含 history/logs 子目录。"
+      },
+      "docker-secrets-engine": {
+        "name": "Docker 密钥引擎 Local",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "Docker secrets engine 的 Local 组件，含敏感凭据。",
+        "description": "Local 下 docker-secrets-engine；含 1password-cli/sdk internal_disabled 标记。"
+      },
+      "electron": {
+        "name": "Electron Local 缓存",
+        "category": "运行时",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "Electron 运行时 Cache，可安全清理重建。",
+        "description": "Local 下 Electron 的 Cache 目录。"
+      },
+      "electron-builder": {
+        "name": "electron-builder Local 缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "electron-builder 的 Cache，可安全清理。",
+        "description": "Local 下 electron-builder 的 Cache。"
+      },
+      "fastmcp": {
+        "name": "FastMCP Local 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "FastMCP 服务的 version_cache.json。",
+        "description": "FastMCP；含 version_cache.json。"
+      },
+      "flutter_webview_windows": {
+        "name": "Flutter WebView Windows",
+        "category": "运行时",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "Flutter WebView Windows 运行时缓存。",
+        "description": "Flutter WebView Windows 目录；当前为空。"
+      },
+      "GuardGoddess": {
+        "name": "GuardGoddess 游戏保护",
+        "category": "游戏平台",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "GuardGoddess 游戏保护的 User Data 目录。",
+        "description": "GuardGoddess；含 User Data 子目录。"
+      },
+      "hermes": {
+        "name": "Hermes Local 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Nous Hermes 的 Local 数据目录。",
+        "description": "Local 下的 Hermes 目录。"
+      },
+      "Microsoft SDKs": {
+        "name": "Microsoft SDKs 本地缓存",
+        "category": "开发者工具",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "Microsoft SDKs 安装目录，删除可能影响 SDK 编译。",
+        "description": "Microsoft SDKs 本地缓存目录。"
+      },
+      "mimocode-sox": {
+        "name": "MimoCode Sox 工具",
+        "category": "AI 工具",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "MimoCode 附带的 sox.exe 音频工具。",
+        "description": "MimoCode 附带的 sox.exe 目录。"
+      },
+      "mimo-desktop-updater": {
+        "name": "Mimo Desktop 安装器",
+        "category": "AI 工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "仅含 installer.exe，可安全清理。",
+        "description": "Mimo Desktop updater；含 installer.exe。"
+      },
+      "mineradio-updater": {
+        "name": "MineRadio 安装器",
+        "category": "多媒体",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "仅含 installer.exe，可安全清理。",
+        "description": "MineRadio updater；含 installer.exe。"
+      },
+      "node": {
+        "name": "Node.js corepack",
+        "category": "运行时",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "Node.js corepack 运行时数据。",
+        "description": "Local 下 node；含 corepack 子目录。"
+      },
+      "node-gyp": {
+        "name": "node-gyp Local 缓存",
+        "category": "构建工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "node-gyp Local 下的 Cache，可安全清理重建。",
+        "description": "Local 下 node-gyp 的 Cache；与 home\\.node-gyp 互补。"
+      },
+      "Notepad++": {
+        "name": "Notepad++ Local 数据",
+        "category": "编辑器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Notepad++ Local 下的数据。",
+        "description": "Notepad++ Local 目录；Roaming 已有配置聚合。"
+      },
+      "NuGet": {
+        "name": "NuGet Local 缓存",
+        "category": "包管理器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "NuGet 包下载与迁移缓存，可安全清理重建。",
+        "description": "Local 下 NuGet\\Migrations/v3-cache。"
+      },
+      "NVIDIA": {
+        "name": "NVIDIA DX/GLCache",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "NVIDIA DirectX/OpenGL 着色器缓存，可安全清理重建。",
+        "description": "NVIDIA\\DXCache 与 GLCache。"
+      },
+      "NVIDIA Corporation": {
+        "name": "NVIDIA App / FrameView",
+        "category": "系统组件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "NVIDIA App、FrameViewSDK、Overlay 与驱动更新数据。",
+        "description": "NVIDIA Corporation\\NVIDIA App、FrameViewSDK、NVIDIA Overlay、NvDriverUpdateCheck。"
+      },
+      "obsidian-updater": {
+        "name": "Obsidian 安装器",
+        "category": "桌面工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "仅含 installer.exe，可安全清理。",
+        "description": "Obsidian updater；含 installer.exe。"
+      },
+      "Ollama": {
+        "name": "Ollama 更新器数据（Local）",
+        "category": "AI 模型",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "Ollama 更新器 updates_v2 与日志，可安全清理。",
+        "description": "Local 下 Ollama\\updates_v2；home\\.ollama 已有模型条目，此处为更新器与 db.sqlite。"
+      },
+      "OpenAI": {
+        "name": "OpenAI Local 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "OpenAI 相关客户端的本地数据。",
+        "description": "Local 下 OpenAI 目录。"
+      },
+      "PackageManagement": {
+        "name": "PowerShell PackageManagement",
+        "category": "开发者工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "PowerShell 模块包管理 ProviderAssemblies 缓存。",
+        "description": "PowerShell PackageManagement\\ProviderAssemblies 缓存。"
+      },
+      "pc_update_helper": {
+        "name": "PC 更新辅助程序",
+        "category": "桌面工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "pc_update_helper 的 targets 目录。",
+        "description": "pc_update_helper\\targets。"
+      },
+      "Processor Data": {
+        "name": "处理器数据缓存",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "系统 Processor Data 缓存，可安全清理。",
+        "description": "Processor Data；含 retifux.dll。"
+      },
+      "puccinialin": {
+        "name": "PucciniaLin 游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "PucciniaLin 相关游戏数据；当前为空。",
+        "description": "PucciniaLin 空目录。"
+      },
+      "Quark": {
+        "name": "夸克浏览器 Local 数据",
+        "category": "浏览器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "夸克浏览器的 User Data 目录。",
+        "description": "Local 下 Quark\\User Data。"
+      },
+      "RawEngine": {
+        "name": "RawEngine 引擎数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "RawEngine 引擎的 profiles 数据。",
+        "description": "RawEngine\\profiles。"
+      },
+      "rtk": {
+        "name": "RTK 数据（Local）",
+        "category": "开发者工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "RTK 相关的 history.db 数据。",
+        "description": "Local 下 rtk\\tee；含 history.db。"
+      },
+      "SafeNet Sentinel": {
+        "name": "SafeNet Sentinel 加密狗",
+        "category": "安全软件",
+        "type": "运行时",
+        "advice": "avoid",
+        "reason": "SafeNet Sentinel LDK 加密狗驱动数据，删除后加密狗程序无法运行。",
+        "description": "SafeNet Sentinel\\Sentinel LDK 加密狗驱动目录。"
+      },
+      "Sentry": {
+        "name": "Sentry 崩溃转储（Local）",
+        "category": "日志",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "Sentry 崩溃报告存储，可安全清理。",
+        "description": "Local 下 Sentry 崩溃转储；含 hex 子目录。"
+      },
+      "Steam++": {
+        "name": "Steam++ Local 数据",
+        "category": "游戏平台",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Steam++ 增强工具的 Plugins/Settings 与 db 数据。",
+        "description": "Steam++\\Plugins、Settings；含 application.dbf、dbf-shm、dbf-wal 数据库。"
+      },
+      "tdappdesktop": {
+        "name": "tdappdesktop PDF 数据",
+        "category": "办公软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "tdappdesktop 的 pdf 子目录。",
+        "description": "tdappdesktop\\pdf。"
+      },
+      "ToastNotificationManagerCompat": {
+        "name": "Toast 通知数据",
+        "category": "系统组件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Windows Toast 推送通知的 Apps 目录。",
+        "description": "ToastNotificationManagerCompat\\Apps。"
+      },
+      "Tuanjie": {
+        "name": "团结引擎 Local 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "团结引擎（原 Unity 中国版）Local 下的数据。",
+        "description": "Local 下 Tuanjie 目录。"
+      },
+      "Tuanjie Cowork": {
+        "name": "团结协作 Local 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "团结协作工具的 Local 数据。",
+        "description": "Local 下 Tuanjie Cowork。"
+      },
+      "tuanjiehub-updater": {
+        "name": "团结 Hub 安装器",
+        "category": "游戏/引擎",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "团结 Hub 安装器残留。",
+        "description": "tuanjiehub-updater 目录。"
+      },
+      "TuringShield": {
+        "name": "TuringShield 安全数据",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "TuringShield 安全组件的哈希命名子目录。",
+        "description": "TuringShield 哈希目录下含 GUID 命名文件。"
+      },
+      "UniSDK": {
+        "name": "Unity UniSDK 崩溃数据",
+        "category": "游戏/引擎",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "Unity UniSDK CrashDump，可安全清理。",
+        "description": "UniSDK\\CrashDump。"
+      },
+      "Unity": {
+        "name": "Unity Local 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity 引擎 Local 下的数据。",
+        "description": "Local 下 Unity；与 appdata-locallow\\Unity 互补。"
+      },
+      "unityhub-updater": {
+        "name": "Unity Hub 安装器",
+        "category": "游戏/引擎",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "Unity Hub 安装器残留。",
+        "description": "unityhub-updater 目录。"
+      },
+      "UnityMCP": {
+        "name": "Unity MCP Local 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity MCP Local 下的数据。",
+        "description": "Local 下 UnityMCP。"
+      },
+      "VirtualStore": {
+        "name": "VirtualStore 虚拟化存储",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "UAC 虚拟化存储，可安全清理。",
+        "description": "Windows VirtualStore；当前为空。"
+      },
+      "windows.netpower.dllrepair_QihuIntermodal": {
+        "name": "QQ 修复组件",
+        "category": "系统组件",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "QQ netpower.dll 修复组件，删除可能影响 QQ 登录修复。",
+        "description": "QQ netpower.dll repair_QihuIntermodal\\Stores。"
+      },
+      "YLH": {
+        "name": "YLH 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "数字哈希命名子目录，无法判断具体归属。",
+        "description": "YLH 哈希命名目录；名称缩写，待确认归属。"
+      },
+      "ZeroTier": {
+        "name": "ZeroTier Local 数据",
+        "category": "网络工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "ZeroTier Local 下的 authtoken.secret 敏感凭据。",
+        "description": "Local 下 ZeroTier；含 authtoken.secret。"
+      },
+      "ziniaobrowser-updater": {
+        "name": "紫鸟浏览器安装器",
+        "category": "浏览器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "仅含 installer.exe 与 pending，可安全清理。",
+        "description": "ziniaobrowser-updater\\pending；含 installer.exe。"
+      }
+    },
+    "appdata-locallow": {
+      "360WD": {
+        "name": "360 文档卫士数据",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "安全软件数据，删除可能丢失防护记录与设置。",
+        "description": "360 文档卫士的低权限数据与日志；含配置。"
+      },
+      "AMD": {
+        "name": "AMD 低权限数据",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "AMD 驱动在低权限环境下的缓存与日志。"
+      },
+      "Microsoft": {
+        "name": "Microsoft 低权限数据聚合",
+        "category": "聚合目录",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "系统组件数据，删除可能导致相关系统功能异常。",
+        "description": "Microsoft 应用在 LocalLow 下的低权限数据聚合，不逐个展开。"
+      },
+      "miHoYo": {
+        "name": "米哈游游戏日志",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏日志与本地设置，删除会重置部分画面与音频设置。",
+        "description": "米哈游旗下游戏的日志与本地设置（原神、星穹铁道、绝区零等）。"
+      },
+      "Cognosphere": {
+        "name": "星穹铁道国际服数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含游戏日志与本地设置，删除会重置部分设置。",
+        "description": "《崩坏：星穹铁道》国际服的日志与本地设置。"
+      },
+      "elo": {
+        "name": "修仙家族模拟器存档",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含角色存档与 Mod 配置，删除会丢失游戏进度。",
+        "description": "《修仙家族模拟器》的存档、cmMods 模组、预览图与配置目录；键名 elo 为发行商标识。",
+        "risk": "caution"
+      },
+      "LLS": {
+        "name": "生存日志存档（LLS）",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 Saves 存档与 Player.log，删除会丢失游戏进度。",
+        "description": "《生存日志》Unity 游戏的 Saves 存档、Player.log 与 Sentry 崩溃数据；键名 LLS 为开发商标识。",
+        "risk": "caution"
+      },
+      "Nexon": {
+        "name": "Nexon 游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含冒险岛怀旧服等 Nexon 游戏的本地资源与日志。",
+        "description": "Nexon 旗下游戏（含冒险岛怀旧服）的资源缓存、Player.log 与 Vuplex.WebView 缓存。"
+      },
+      "XiaMenLeiYun": {
+        "name": "厦门雷云游戏数据（造化仙缘）",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含造化仙缘（Zaohua）的游戏存档，删除会丢失进度。",
+        "description": "厦门雷云开发的《造化仙缘》Zaohua 存档、日志与 Unity 引擎数据；含 LocalLow\\XiaMenLeiYun\\Zaohua\\Save 存档槽。",
+        "risk": "caution"
+      },
+      "x": {
+        "name": "Climber Animals Together 数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "safe",
+        "reason": "仅含 Player.log，无实质存档与配置，可安全清理。",
+        "description": "Climber Animals Together 小体量 Unity 游戏的运行日志；目录名仅为 x，无存档数据。"
+      },
+      "BoldFish": {
+        "name": "BoldFish 游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "BoldFish 相关游戏数据；当前为空。",
+        "description": "BoldFish 空目录。"
+      },
+      "DefaultCompany": {
+        "name": "Unity DefaultCompany 存档",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity 游戏未设置 Company 时的默认存档位置。",
+        "description": "Unity DefaultCompany 目录；Unity 项目未配置 Company 时自动使用。"
+      },
+      "HowkeyDeerStudio": {
+        "name": "HowkeyDeerStudio 游戏数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "HowkeyDeerStudio 相关游戏数据；当前为空。",
+        "description": "HowkeyDeerStudio 空目录。"
+      },
+      "MSLiveSticker": {
+        "name": "MSLiveSticker 数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "微软直播贴纸数据。",
+        "description": "MSLiveSticker 目录。"
+      },
+      "MSLiveStickerWhiteList": {
+        "name": "MSLiveSticker 白名单",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "MSLiveSticker 白名单配置。",
+        "description": "MSLiveStickerWhiteList 目录。"
+      },
+      "NVIDIA": {
+        "name": "NVIDIA Low Integrity 缓存",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "NVIDIA LocalLow 下的 DXCache，可安全清理重建。",
+        "description": "LocalLow 下 NVIDIA\\DXCache。"
+      },
+      "Oracle": {
+        "name": "Oracle Java 数据（LocalLow）",
+        "category": "运行时",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Oracle Java LocalLow 下数据。",
+        "description": "LocalLow 下 Oracle\\Java。"
+      },
+      "Sun": {
+        "name": "Sun Java 数据",
+        "category": "运行时",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Sun Java LocalLow 下数据。",
+        "description": "LocalLow 下 Sun\\Java。"
+      },
+      "Temp": {
+        "name": "LocalLow 临时文件",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "LocalLow 下的临时文件目录，可安全清理。",
+        "description": "LocalLow\\Temp；含 Microsoft 子目录。"
+      },
+      "Tuanjie": {
+        "name": "团结引擎 LocalLow 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "团结引擎 LocalLow 下的数据。",
+        "description": "LocalLow 下 Tuanjie。"
+      },
+      "Unity": {
+        "name": "Unity LocalLow 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity 引擎 LocalLow 下的数据；与 appdata-local\\Unity 互补。",
+        "description": "LocalLow 下 Unity 目录。"
+      }
+    },
+    "appdata-roaming": {
+      "@cfmind": {
+        "name": "CFMind / EasyClaw 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "CFMind 旗下 EasyClaw 的配置数据；含配置。"
+      },
+      "@genie": {
+        "name": "Genie / WorkBuddy 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Genie 平台的 WorkBuddy Desktop 配置数据；含配置。"
+      },
+      "@onekeyhq": {
+        "name": "OneKey 钱包数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：目录为空，名称指向 OneKey 钱包，但缺少可验证内容。",
+        "risk": "caution"
+      },
+      "360Login": {
+        "name": "360 登录组件数据",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "360 安全软件的登录组件与账号缓存；含配置。"
+      },
+      "360Quarant": {
+        "name": "360 隔离区",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "隔离区文件，删除后无法再还原被隔离的文件。",
+        "description": "360 安全软件隔离的疑似风险文件，清理前需确认。",
+        "risk": "caution"
+      },
+      "360Safe": {
+        "name": "360 安全卫士数据",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "360 安全卫士的配置、日志与扫描缓存；含配置。"
+      },
+      "Adobe": {
+        "name": "Adobe 应用数据",
+        "category": "办公软件",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Adobe 系列应用的配置、缓存与日志；含配置。"
+      },
+      "AiLoginServer": {
+        "name": "360 AI 登录服务",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "含 360 基础 DLL、AiDownloader 与登录服务，属于 360 AI 组件数据；含配置。"
+      },
+      "aqt": {
+        "name": "aqtinstall 缓存",
+        "category": "开发者工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "Qt 安装器下载缓存，删除后需要重新下载组件。",
+        "description": "aqtinstall 安装 Qt 时的临时与下载缓存；可安全清理。"
+      },
+      "BoosterX": {
+        "name": "BoosterX 优化工具数据",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "BoosterX 系统优化工具的配置与日志；含配置。"
+      },
+      "bt-client": {
+        "name": "BT 客户端数据",
+        "category": "下载工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "Chromium 内核 BT 下载客户端的配置、缓存与下载记录；含配置。"
+      },
+      "CleanTrash": {
+        "name": "CleanTrash 配置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "CleanTrash 清理工具的数据文件；含配置。"
+      },
+      "com.ayangweb.BongoCat": {
+        "name": "BongoCat 桌面配置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "BongoCat 桌面宠物的配置与状态数据；含配置。"
+      },
+      "com.ccswitch.desktop": {
+        "name": "CC Switch 桌面配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "CC Switch 桌面端的设置与运行数据；含配置。"
+      },
+      "cos-nodejs-sdk-v5-nodejs": {
+        "name": "腾讯云 COS SDK 配置",
+        "category": "开发者工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Node.js COS SDK 的临时配置与缓存；含配置。"
+      },
+      "Daum": {
+        "name": "PotPlayer 配置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "PotPlayer 播放器的设置与播放记录；含配置。"
+      },
+      "Doubao": {
+        "name": "豆包配置数据",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含登录状态与偏好设置，删除后需要重新登录。",
+        "description": "豆包客户端的账号与偏好配置；含配置。"
+      },
+      "downloader": {
+        "name": "通用下载器数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 downloader.log 与 downloading.ini，无法判断具体下载软件。",
+        "risk": "caution"
+      },
+      "Everything": {
+        "name": "Everything 设置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Everything 搜索工具的设置与索引配置；含配置。"
+      },
+      "Factory": {
+        "name": "Factory Droid 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Factory AI CLI 的登录、设置与会话配置；含配置。"
+      },
+      "Google": {
+        "name": "Google 应用配置聚合",
+        "category": "聚合目录",
+        "type": "应用",
+        "advice": "caution",
+        "reason": "应用数据聚合目录，删除可能影响其中已安装的程序。",
+        "description": "Chrome、Google 更新器等应用配置的聚合目录，不逐个展开。"
+      },
+      "greencore": {
+        "name": "GreenCore 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 softmgr 子目录，疑似软件管理器组件，具体归属未能确认。",
+        "risk": "caution"
+      },
+      "GreenCore7z": {
+        "name": "GreenCore 7-Zip 组件（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含版本号目录，疑似 GreenCore 附带的 7-Zip 组件。",
+        "risk": "caution"
+      },
+      "io.github.clash-verge-rev.clash-verge-rev": {
+        "name": "Clash Verge Rev 配置",
+        "category": "网络工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Clash Verge Rev 的配置、订阅与日志；含配置。"
+      },
+      "isgpet": {
+        "name": "isgpet 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：含 prefs、数据库与 isgpet.log，缺少产品标识，无法确认软件。",
+        "risk": "caution"
+      },
+      "kdesk": {
+        "name": "KDesktop 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 data 与 log 目录，名称无明确产品指向。",
+        "risk": "caution"
+      },
+      "kingsoft": {
+        "name": "金山 / WPS 配置",
+        "category": "办公软件",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "WPS Office 等金山软件的配置与模板数据；含配置。"
+      },
+      "lddownloader": {
+        "name": "雷电模拟器下载缓存",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "雷电模拟器下载器的缓存目录；可安全清理。"
+      },
+      "ldtmp": {
+        "name": "雷电模拟器临时文件",
+        "category": "缓存",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "雷电模拟器运行产生的临时文件；可安全清理。"
+      },
+      "LibreOffice": {
+        "name": "LibreOffice 配置",
+        "category": "办公软件",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "LibreOffice 的用户配置、扩展与最近文档记录；含配置。"
+      },
+      "LibreSprite": {
+        "name": "LibreSprite 配置",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "LibreSprite 像素画编辑器的用户配置与调色板；含配置。"
+      },
+      "lockhomepage": {
+        "name": "主页锁定工具配置",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "浏览器主页锁定工具的配置，可能属于捆绑软件，清理前请确认。",
+        "risk": "caution"
+      },
+      "Ludashi": {
+        "name": "鲁大师数据",
+        "category": "系统组件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "硬件检测记录与设置，删除后需要重新扫描。",
+        "description": "鲁大师硬件检测与优化工具的配置、日志和缓存；含配置。"
+      },
+      "luna_pc": {
+        "name": "Luna PC 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 TTNetCache 子目录，缺少产品标识，无法确认软件。",
+        "risk": "caution"
+      },
+      "Microsoft": {
+        "name": "Microsoft 应用配置聚合",
+        "category": "聚合目录",
+        "type": "系统",
+        "advice": "caution",
+        "reason": "系统组件数据，删除可能导致相关系统功能异常。",
+        "description": "Microsoft 应用在 Roaming 下的配置聚合目录，不逐个展开。"
+      },
+      "misc": {
+        "name": "软件安装弹窗配置（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：含 instpopup、traffic_config.ini 与 SmartShow.set，疑似软件管家推广组件，具体归属未确认。",
+        "risk": "caution"
+      },
+      "mphelper": {
+        "name": "微信小程序助手组件",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "微信开发者工具附带的小程序助手组件与用户数据；含配置。"
+      },
+      "mssdk": {
+        "name": "MSSDK 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 ml 子目录，名称过于通用，无法确认所属软件。",
+        "risk": "caution"
+      },
+      "ngrok": {
+        "name": "ngrok 配置",
+        "category": "网络工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "ngrok 内网穿透工具的账号与隧道配置；含配置。"
+      },
+      "npm": {
+        "name": "npm 全局配置",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "npm 全局配置与缓存，删除后需要重新设置代理与源。",
+        "description": "npm 的全局配置与缓存索引；含配置。"
+      },
+      "pixelorama": {
+        "name": "Pixelorama 配置",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Pixelorama 的用户配置与最近项目记录；含配置。"
+      },
+      "PotPlayerMini64": {
+        "name": "PotPlayer 配置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "PotPlayer 的设置、书签与播放记录；含配置。"
+      },
+      "Promotion": {
+        "name": "推广组件数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 data 目录，名称指向推广组件，缺少产品标识。",
+        "risk": "caution"
+      },
+      "qgsentry": {
+        "name": "QQ 游戏安全组件",
+        "category": "游戏平台",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "QQ 游戏大厅的安全组件与浏览器数据；含配置。"
+      },
+      "QQ": {
+        "name": "QQ 配置数据",
+        "category": "协作工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含聊天记录与账号数据，删除后本地聊天记录无法恢复。",
+        "description": "QQ 客户端的账号配置、聊天缓存与文件索引；含配置。"
+      },
+      "QQEX": {
+        "name": "QQ 扩展组件",
+        "category": "协作工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含聊天记录与账号数据，删除后本地聊天记录无法恢复。",
+        "description": "QQ 客户端的扩展组件与插件数据。"
+      },
+      "RustDesk": {
+        "name": "RustDesk 配置",
+        "category": "远程控制",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "RustDesk 的节点、密钥与连接配置；含配置。"
+      },
+      "secoresdk": {
+        "name": "360 安全浏览器 SDK",
+        "category": "浏览器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "360 安全浏览器的安全 SDK 与组件缓存；含配置。"
+      },
+      "SogouPy": {
+        "name": "搜狗输入法组件",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "搜狗输入法的组件、词库与配置；含配置。"
+      },
+      "StarPage": {
+        "name": "星页应用数据",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "星页的设置，删除后会恢复默认配置。",
+        "description": "清砚启动器内星页应用的本地数据；含配置。"
+      },
+      "SysCleanPro": {
+        "name": "SysCleanPro 清理工具数据",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "系统清理工具的配置与日志；含配置。"
+      },
+      "SystemBeautify": {
+        "name": "系统美化工具数据",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "系统美化工具的配置与资源缓存；含配置。"
+      },
+      "tdcoresk": {
+        "name": "TDCore 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 config 目录，名称无明确产品指向。",
+        "risk": "caution"
+      },
+      "Temp": {
+        "name": "Roaming 临时文件",
+        "category": "聚合目录",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "临时文件与安装残留，删除后不影响已安装程序。",
+        "description": "应用在 Roaming 下产生的临时文件聚合目录；临时文件通常可安全清理，正在运行的程序可能占用其中文件。"
+      },
+      "Tencent": {
+        "name": "腾讯应用配置聚合",
+        "category": "聚合目录",
+        "type": "应用",
+        "advice": "caution",
+        "reason": "应用数据聚合目录，删除可能影响其中已安装的程序。",
+        "description": "QQ、微信、腾讯会议等应用配置的聚合目录，不逐个展开。"
+      },
+      "Trae CN": {
+        "name": "Trae 国内版配置",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "Trae 国内版的账号、设置与插件配置；含配置。"
+      },
+      "TRAE SOLO CN": {
+        "name": "Trae SOLO 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含登录状态与工作区设置，删除后需重新登录并配置。",
+        "description": "Trae SOLO 智能体模式的配置与会话数据；含配置。"
+      },
+      "utForpc": {
+        "name": "UT 桌面工具数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：含数字编号目录与 storage，缺少产品标识，无法确认软件。",
+        "risk": "caution"
+      },
+      "Visual Studio Setup": {
+        "name": "Visual Studio 安装器缓存",
+        "category": "开发者工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "description": "Visual Studio 安装器的版本与组件缓存；可安全清理。"
+      },
+      "wallpaper": {
+        "name": "壁纸工具数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：目录为空，名称过于通用，无法确认具体壁纸软件。",
+        "risk": "caution"
+      },
+      "WebView": {
+        "name": "WebView 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "用途尚未确认，可能含个人数据，删除前请自行确认内容。",
+        "description": "判据：仅含 aiwork 子目录，疑似某 WebView 容器数据，具体软件未确认。",
+        "risk": "caution"
+      },
+      "WMPF": {
+        "name": "微信小程序框架数据",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含个人设置与登录状态，删除后需要重新配置或重新登录。",
+        "description": "微信小程序运行框架的缓存、日志与运行时；含配置。"
+      },
+      "ziniaobrowser": {
+        "name": "紫鸟浏览器配置",
+        "category": "浏览器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "紫鸟浏览器的实例、缓存与用户配置；含配置。"
+      },
+      "ziniaobrowserdatas": {
+        "name": "紫鸟浏览器数据",
+        "category": "浏览器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含本地数据或历史记录，删除后无法恢复，请先确认是否还需要。",
+        "description": "紫鸟浏览器的浏览器实例数据与本地存储；含配置。"
+      },
+      "ziniaobrowser-kernel": {
+        "name": "紫鸟浏览器内核",
+        "category": "浏览器",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "浏览器内核文件，删除后浏览器需要重新下载内核。",
+        "description": "紫鸟浏览器内核目录，当前为空。"
+      },
+      "微信开发者工具": {
+        "name": "微信开发者工具配置",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含登录状态与项目配置，删除后需重新登录。",
+        "description": "微信开发者工具的缓存、账号与项目配置；含配置。"
+      },
+      "清匣": {
+        "name": "清匣应用配置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "清匣自身的设置，删除后会恢复默认配置。",
+        "description": "清匣（本清理工具）的主题与本地设置；含配置。"
+      },
+      "清砚": {
+        "name": "清砚启动器配置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "清砚启动器的设置，删除后会恢复默认主题与应用库配置。",
+        "description": "清砚启动器的应用库、主题与设置数据；含配置。"
+      },
+      ".minecraft": {
+        "name": "Minecraft Java 版数据",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "avoid",
+        "reason": "含世界存档、模组与配置，删除会丢失本地存档。",
+        "description": "Minecraft Java 版的世界存档、模组、资源包与配置。"
+      },
+      "Battle.net": {
+        "name": "战网配置",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含登录状态与下载设置，删除后需要重新登录。",
+        "description": "战网客户端的登录状态、下载与通知设置。"
+      },
+      "GOG.com": {
+        "name": "GOG Galaxy 配置",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含登录状态与云存档设置，删除后需要重新登录。",
+        "description": "GOG Galaxy 的登录状态与云存档设置。"
+      },
+      "Rockstar Games": {
+        "name": "Rockstar Social Club 配置",
+        "category": "游戏",
+        "type": "游戏",
+        "advice": "caution",
+        "reason": "含 Social Club 登录状态与设置，删除后需要重新登录。",
+        "description": "Social Club 登录状态与 Rockstar 游戏设置。"
+      },
+      "GSQ": {
+        "name": "了不起的修仙模拟器残留存档",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 Amazing Cultivation Simulator 的存档，删除会丢失仅剩的存档文件。",
+        "description": "《了不起的修仙模拟器》已卸载但 Roaming\\GSQ 下残留的 Amazing Cultivation Simulator\\saves 存档目录。",
+        "risk": "caution"
+      },
+      "Netease": {
+        "name": "网易游戏平台数据",
+        "category": "游戏平台",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含网易游戏平台（Pharos 等）的账号与运行数据。",
+        "description": "网易游戏平台在 Roaming 下的 Pharos 子目录与平台级配置数据。"
+      },
+      "360browser": {
+        "name": "360 浏览器配置",
+        "category": "浏览器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "360 浏览器 Roaming 下数据（bkinfo）。",
+        "description": "360browser\\bkinfo。"
+      },
+      "360DesktopLite": {
+        "name": "360 桌面轻版数据",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "360 Desktop Lite 的 DTFence 子目录。",
+        "description": "360DesktopLite\\DTFence。"
+      },
+      "360Preview": {
+        "name": "360 预览组件",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "360 预览组件 imgs 子目录。",
+        "description": "360Preview\\imgs。"
+      },
+      "360SoftMgr": {
+        "name": "360 软件管家组件",
+        "category": "安全软件",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "360 软件管家 NewIdView.exe 组件。",
+        "description": "360SoftMgr\\NewIdView.exe。"
+      },
+      "apifox": {
+        "name": "Apifox 配置（Roaming）",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Apifox Roaming 下配置。",
+        "description": "Roaming 下 Apifox 配置目录。"
+      },
+      "audacity": {
+        "name": "Audacity Roaming 配置",
+        "category": "多媒体",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Audacity Roaming 下配置。",
+        "description": "Roaming 下 Audacity 配置。"
+      },
+      "baidu": {
+        "name": "百度系列 Roaming 数据",
+        "category": "云服务",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "百度相关 Roaming 目录。",
+        "description": "Roaming 下 baidu。"
+      },
+      "baidunetdisk": {
+        "name": "百度网盘 Local 数据",
+        "category": "云服务",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "百度网盘 Local 下运行时数据。",
+        "description": "Local 下 baidunetdisk。"
+      },
+      "BaiduYunGuanjia": {
+        "name": "百度云管家数据",
+        "category": "云服务",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "百度云管家相关 Roaming 数据。",
+        "description": "BaiduYunGuanjia。"
+      },
+      "BaiduYunKernel": {
+        "name": "百度云内核数据",
+        "category": "云服务",
+        "type": "运行时",
+        "advice": "caution",
+        "reason": "百度云内核 Config/Data。",
+        "description": "BaiduYunKernel\\Config、Data。"
+      },
+      "BtLog": {
+        "name": "BtLog 日志目录",
+        "category": "日志",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "BtLog 日志，可安全清理。",
+        "description": "BtLog；空目录。"
+      },
+      "CC": {
+        "name": "CC 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "仅含 logs 子目录，名称指向 CC，具体归属不明。",
+        "description": "CC\\logs。"
+      },
+      "Code": {
+        "name": "VS Code 完整数据",
+        "category": "编辑器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 VS Code 的 User 设置、扩展、缓存与日志，删除会丢失全部编辑器配置。",
+        "description": "VS Code 完整 Roaming 目录；含 User、Cache、GPUCache、logs、Dictionaries、Local Storage 等。"
+      },
+      "Codex++": {
+        "name": "Codex++ 配置",
+        "category": "AI 工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Codex++ Roaming 下 user_scripts 配置。",
+        "description": "Codex++\\user_scripts。"
+      },
+      "ContextMenuManager": {
+        "name": "右键菜单管理器配置",
+        "category": "桌面工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "右键菜单管理器 Config。",
+        "description": "ContextMenuManager\\Config。"
+      },
+      "Cursor": {
+        "name": "Cursor Roaming 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Cursor Roaming 下完整数据。",
+        "description": "Roaming 下 Cursor 完整目录（Electron 结构）。"
+      },
+      "datatemp": {
+        "name": "aria2c 下载残留（datatemp）",
+        "category": "下载工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "含 aria2c.exe、aria2.session、dht.dat 等下载残留，可安全清理。",
+        "description": "datatemp；含 aria2.conf、aria2.session、aria2c.exe、dht.dat。"
+      },
+      "dev.argus.taskmanager": {
+        "name": "Argus 任务管理器 Roaming",
+        "category": "开发者工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Argus 任务管理器的 preferences/settings。",
+        "description": "dev.argus.taskmanager；含 preferences.json、settings.json。"
+      },
+      "docker-secrets-engine": {
+        "name": "Docker 密钥引擎 Roaming",
+        "category": "敏感配置",
+        "type": "配置",
+        "advice": "avoid",
+        "reason": "含 1password-cli/sdk internal_disabled 敏感标记。",
+        "description": "Roaming 下 docker-secrets-engine；与 Local 互补。"
+      },
+      "Downloader_Por": {
+        "name": "下载器残留（Downloader_Por）",
+        "category": "下载工具",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "含 Lzx_aria2c.exe、aria2.session、dht.dat 等下载残留，可安全清理。",
+        "description": "Downloader_Por\\download；含 Lzx_aria2c.exe、aria2.conf、aria2.session、dht.dat、xldl.dll。"
+      },
+      "GSE Saves": {
+        "name": "GSE Saves 游戏存档",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "GSE Saves 游戏脚本存档 settings。",
+        "description": "GSE Saves\\settings。"
+      },
+      "HaCreator": {
+        "name": "HaCreator 配置",
+        "category": "游戏工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "HaCreator（冒险岛地图编辑器）Settings.json。",
+        "description": "HaCreator\\Settings.json。"
+      },
+      "HaRepacker": {
+        "name": "HaRepacker 配置",
+        "category": "游戏工具",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "HaRepacker（冒险岛角色编辑器）Settings.txt。",
+        "description": "HaRepacker\\ApplicationSettings.txt、Settings.txt、CustomKeys.txt。"
+      },
+      "Hermes": {
+        "name": "Hermes Roaming 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Hermes Electron 完整 Roaming 目录。",
+        "description": "Hermes Roaming Electron 结构；含 User、Cache、GPUCache、Local Storage 等。"
+      },
+      "LarkShell": {
+        "name": "LarkShell Roaming 数据",
+        "category": "协作工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "LarkShell Roaming 下 sdk_storage。",
+        "description": "LarkShell\\sdk_storage。"
+      },
+      "LosslessCut": {
+        "name": "LosslessCut Roaming 数据",
+        "category": "多媒体",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "LosslessCut Electron 完整 Roaming 目录；含 app.log。",
+        "description": "LosslessCut Roaming Electron 结构。"
+      },
+      "lx-music-desktop": {
+        "name": "洛雪音乐配置",
+        "category": "多媒体",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "lx-music-desktop LxDatas 配置与日志。",
+        "description": "lx-music-desktop\\Dictionaries、logs、LxDatas、Partitions。"
+      },
+      "mh": {
+        "name": "mh 相关 Roaming（待确认）",
+        "category": "游戏",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "mh 缩写，具体游戏归属待确认。",
+        "description": "mh 目录；Roaming 下。"
+      },
+      "mimo-desktop": {
+        "name": "Mimo Desktop Roaming 数据",
+        "category": "AI 工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Mimo Desktop Electron Roaming 完整目录。",
+        "description": "Roaming 下 mimo-desktop Electron 结构。"
+      },
+      "Mineradio": {
+        "name": "MineRadio Roaming 数据",
+        "category": "多媒体",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "MineRadio Electron Roaming 完整目录。",
+        "description": "Mineradio Roaming Electron 结构；含 .cookie。"
+      },
+      "Notepad++": {
+        "name": "Notepad++ Roaming 配置",
+        "category": "编辑器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Notepad++ 的 backup/plugins/themes/config.xml 等完整配置。",
+        "description": "Roaming 下 Notepad++；含 backup、plugins、themes、config.xml、session.xml 等。"
+      },
+      "NuGet": {
+        "name": "NuGet Roaming 配置",
+        "category": "包管理器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "NuGet.Config 用户配置。",
+        "description": "Roaming 下 NuGet；含 NuGet.Config。"
+      },
+      "NVIDIA": {
+        "name": "NVIDIA Roaming ComputeCache",
+        "category": "系统组件",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "NVIDIA Roaming 下 ComputeCache，可安全清理。",
+        "description": "Roaming 下 NVIDIA\\ComputeCache。"
+      },
+      "obsidian": {
+        "name": "Obsidian Roaming 数据",
+        "category": "桌面工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Obsidian 笔记软件 Roaming 数据。",
+        "description": "Roaming 下 Obsidian 目录。"
+      },
+      "PLogs": {
+        "name": "PLogs 日志目录",
+        "category": "日志",
+        "type": "日志",
+        "advice": "safe",
+        "reason": "PLogs 日志，可安全清理。",
+        "description": "PLogs\\20261118。"
+      },
+      "Quark": {
+        "name": "夸克浏览器 Roaming 缓存",
+        "category": "浏览器",
+        "type": "缓存",
+        "advice": "safe",
+        "reason": "夸克浏览器 Roaming 下 Cache，可安全清理重建。",
+        "description": "Roaming 下 Quark\\Cache。"
+      },
+      "rtk": {
+        "name": "RTK Roaming 数据",
+        "category": "开发者工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "RTK Roaming 下 filters.toml 配置。",
+        "description": "Roaming 下 rtk\\filters.toml。"
+      },
+      "SodaMusic": {
+        "name": "苏打音乐 Roaming 数据",
+        "category": "多媒体",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "苏打音乐 Roaming 目录。",
+        "description": "Roaming 下 SodaMusic。"
+      },
+      "Sun": {
+        "name": "Sun Java Roaming 数据",
+        "category": "运行时",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Sun Java Roaming 下数据。",
+        "description": "Roaming 下 Sun\\Java。"
+      },
+      "TDM": {
+        "name": "TDM 数据（用途待确认）",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "TDM 缩写，具体归属不明。",
+        "description": "TDM\\tdm_tmp。"
+      },
+      "The Quark Authors": {
+        "name": "夸克作者数据目录",
+        "category": "浏览器",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "夸克浏览器 Roaming 下另一个子目录。",
+        "description": "Roaming 下 The Quark Authors。"
+      },
+      "tokscale": {
+        "name": "tokscale 数据",
+        "category": "待确认",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 wiki.db，疑似 Wiki 工具数据。",
+        "description": "tokscale\\cache、wiki.db。"
+      },
+      "TuanjieHub": {
+        "name": "团结 Hub Roaming 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "团结 Hub Roaming 目录。",
+        "description": "Roaming 下 TuanjieHub。"
+      },
+      "TuanjieWebGLHost": {
+        "name": "团结 WebGL Host",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "团结 WebGL 宿主 Roaming 目录。",
+        "description": "Roaming 下 TuanjieWebGLHost。"
+      },
+      "Ultralytics": {
+        "name": "Ultralytics YOLO 配置",
+        "category": "AI 模型",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "Ultralytics YOLO 的 settings.json 与 persistent_cache.json。",
+        "description": "Ultralytics；含 persistent_cache.json、settings.json。"
+      },
+      "Unity": {
+        "name": "Unity Roaming 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity Roaming 下的数据。",
+        "description": "Roaming 下 Unity。"
+      },
+      "UnityHub": {
+        "name": "Unity Hub Roaming 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity Hub Roaming 完整目录。",
+        "description": "Roaming 下 UnityHub。"
+      },
+      "UnityHubWebGLHost": {
+        "name": "Unity Hub WebGL Host",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity Hub WebGL Host Roaming 目录。",
+        "description": "Roaming 下 UnityHubWebGLHost。"
+      },
+      "UnityMCP": {
+        "name": "Unity MCP Roaming 数据",
+        "category": "游戏/引擎",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "Unity MCP Roaming 目录。",
+        "description": "Roaming 下 UnityMCP。"
+      },
+      "uv": {
+        "name": "uv Roaming 配置",
+        "category": "包管理器",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "uv 包管理器 Roaming 下 credentials/python/tools。",
+        "description": "Roaming 下 uv\\credentials、python、tools。"
+      },
+      "清砚·视频下载器": {
+        "name": "清砚·视频下载器 Roaming",
+        "category": "桌面工具",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "清砚·视频下载器 Electron Roaming 目录。",
+        "description": "清砚·视频下载器 Electron Roaming 完整目录。"
+      }
+    }
+  },
+  "protected": {
+    "AppData": "系统应用数据目录，禁止清理",
+    "Desktop": "桌面，个人文件，禁止清理",
+    "Documents": "文档，个人文件，禁止清理",
+    "Downloads": "下载，个人文件，禁止清理",
+    "Pictures": "图片，个人文件，禁止清理",
+    "Videos": "视频，个人文件，禁止清理",
+    "Music": "音乐，个人文件，禁止清理",
+    "Saved Games": "保存的游戏数据，禁止清理",
+    "Searches": "系统搜索记录，禁止清理",
+    "Links": "系统快捷方式，禁止清理",
+    "Favorites": "系统收藏夹，禁止清理",
+    "Contacts": "系统联系人，禁止清理",
+    "3D Objects": "系统 3D 对象目录，禁止清理",
+    "WPS Cloud Files": "WPS 云文档本地缓存与个人文件，禁止清理"
+  }
+}

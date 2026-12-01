@@ -1,7 +1,7 @@
 ﻿# 清砚 · 共享 Python 运行时初始化 / 修复
 #
 # 设计：项目内 runtime\python 是一份完整 CPython 3.11.8（含 Tcl/Tk），
-# 连点器（Clicker）、重复检测（Dedupe）、视频下载器（video）等工具共用同一个解释器和 Lib\site-packages。
+# 连点器（Clicker）已改为原生 C++，不再需要 Python；重复检测（Dedupe）、视频下载器（video）等工具共用同一个解释器和 Lib\site-packages。
 # 所有路径均由脚本自身位置推导，换盘符、换目录、换电脑后仍可用。
 #
 # 用法：
@@ -148,15 +148,14 @@ if (-not (Test-Pip $Py)) {
 
 # ------------------------------------------------------- 3. 快速模式 / 自检
 $ready = (Test-Path $ReadyFile) -and
-  (Test-Path (Join-Path $PyDir 'Lib\site-packages\PyQt5')) -and
-  (Test-Path (Join-Path $PyDir 'Lib\site-packages\cv2'))
+  (Test-Path (Join-Path $PyDir 'Lib\site-packages\playwright'))
 
 if ($Fast -and $ready -and -not $rebuilt) {
   Write-Step "Python $version 已就绪"
   exit 0
 }
 
-Write-Step "自检关键导入（Clicker / Dedupe）"
+Write-Step "自检关键导入（video / playwright）"
 & $Py $CheckScript
 $checkCode = $LASTEXITCODE
 
@@ -171,8 +170,6 @@ if ($Force -or $checkCode -ne 0) {
     $pipArgs += @('-r', $LockFile)
   } else {
     $pipArgs += @(
-      '-r', (Join-Path $ReqDir 'clicker.txt'),
-      '-r', (Join-Path $ReqDir 'dedupe.txt'),
       '-r', (Join-Path $ReqDir 'video.txt')
     )
   }
