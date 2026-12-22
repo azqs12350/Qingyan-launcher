@@ -23,7 +23,6 @@ bool writeTextFile(const std::wstring& path, const std::string& content);
 
 std::vector<std::wstring> listSubDirectories(const std::wstring& dir);
 std::vector<std::wstring> listFiles(const std::wstring& dir);  // 仅一层
-std::vector<std::wstring> listFilesRecursive(const std::wstring& dir);
 size_t fileSize(const std::wstring& path);
 
 std::wstring fileName(const std::wstring& path);
@@ -44,16 +43,25 @@ void appendLogF(const std::wstring& dir, const std::string& name, const char* fo
 std::string base64Encode(const std::vector<unsigned char>& bytes);
 bool readFileBytes(const std::wstring& path, std::vector<unsigned char>* out);
 
-bool writePng(const std::wstring& path, const std::vector<unsigned char>& rgba, int width, int height);
+// 图标统一走 WIC：解码 PNG/JPG/ICO 后等比缩小再编码成 PNG。
+// 大图（1024px 原画）直接 base64 传输会让每次 launcher:list 付出十几 MB 代价，
+// 所以缓存到磁盘时一律压到 128px。
+bool scaleImageToPng(const std::wstring& source, const std::wstring& outPath, int size);
 bool extractIconPng(const std::wstring& source, const std::wstring& outPath, int size);
+
+// 把一张图片（PNG/JPG/ICO）打包成多尺寸 ICO（16/24/32/48/64/128/256）。
+// 每帧是 32bpp BGRA + AND 掩码，窗口大图标和托盘小图标都能各取所需，避免单尺寸缩放发糊。
+bool writeIcoFromImage(const std::wstring& source, const std::wstring& outPath);
 
 // Shell 集成
 bool shellOpen(const std::wstring& target, std::wstring* error);
 bool shellOpenUrl(const std::wstring& url, std::wstring* error);
 bool shellReveal(const std::wstring& path);
-bool shellRunElevatedHidden(const std::wstring& file, const std::wstring& args, const std::wstring& cwd);
-HANDLE shellExecute(const std::wstring& file, const std::wstring& args, const std::wstring& cwd,
-                    std::wstring* error);
+
+// 开机启动：写/删 HKCU\Software\Microsoft\Windows\CurrentVersion\Run 下的同名值。
+// command 是完整命令行（exe 路径 + 参数），启用时原样写入，不依赖启动文件夹的 .lnk。
+bool setAutoStart(bool enabled, const std::wstring& command, std::wstring* error);
+bool isAutoStartEnabled();
 
 // 子进程
 HANDLE spawnProcess(const std::wstring& exe, const std::wstring& arguments, const std::wstring& cwd,

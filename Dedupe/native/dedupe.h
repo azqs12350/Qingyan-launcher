@@ -24,10 +24,13 @@ extern const wchar_t* const kFileHost;  // 缩略图虚拟主机：https://file.
 
 struct Config {
   std::wstring lastDirectory;
-  int threshold = 5;      // 相似度阈值 0-10
-  bool recursive = true;  // 递归扫描子目录
-  int batchSize = 50;     // 分批显示条数
-  std::wstring geometry;  // 窗口位置尺寸 "1140x774+358+131"
+  int imageThreshold = 5;  // 图片相似度阈值：允许的汉明距离位数 0-15
+  int videoThreshold = 3;  // 视频相似度阈值：平均每帧允许的距离位数 0-10
+  bool useRecycleBin = true;  // 删除是否走回收站（关掉才是永久删除）
+  bool recursive = true;      // 递归扫描子目录
+  int minFileSize = 0;        // 忽略小于该字节数的文件，0 = 不过滤
+  int batchSize = 50;         // 分批显示条数
+  std::wstring geometry;      // 窗口位置尺寸 "1140x774+358+131"
   std::vector<std::wstring> imageExtensions;  // 带点、小写
   std::vector<std::wstring> videoExtensions;
 };
@@ -63,7 +66,8 @@ class Engine {
  public:
   Engine(std::wstring appRoot, ConfigStore* config);
 
-  // args: { mode: "image"|"video"|"file"|"empty_folder", dirs: [..], recursive, threshold }
+  // args: { mode: "image"|"video"|"file"|"empty_folder", dirs: [..], recursive,
+  //         threshold: 图片阈值, videoThreshold: 视频阈值 }
   Json scan(const Json& args, const std::function<void(const ScanProgress&)>& progress,
             std::atomic<bool>* cancel);
 

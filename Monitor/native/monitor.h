@@ -47,7 +47,14 @@ class Collector {
   explicit Collector(const std::wstring& logDir);
   ~Collector();
 
-  void initialize();
+  // begin 只做「探测 + 打开计数器 + 采一帧」，不阻塞（窗口先出来）；
+  // finishPriming 由窗口在 350ms 后调用，补齐需要两帧才能成立的速率/利用率。
+  void begin();
+  void finishPriming();
+
+  // 睡眠/唤醒后重置：盘与 GPU 查询重开，差值基线清零，避免跨睡眠的均值
+  void onResume();
+
   // tick 从 1 开始；skipDisk / skipGpu 与旧版一致（磁盘每 5 秒、GPU 错开 5 秒）
   void sample(int tick, bool skipDisk, bool skipGpu);
 
@@ -71,9 +78,17 @@ class Collector {
   void readMemory();
   void readDisk(bool collect = true);
   void readNetwork();
+  // 取一次数组计数器：缓冲区复用，实例数变化时才扩容，避免每帧重复分配
+  bool fetchItems(void* counter, std::vector<BYTE>& buf, void** items, DWORD* count);
+  // 清理 30 天前的 perf_*.txt；启动与跨天各跑一次
+  void purgeOldLogs();
+  // 追加一条记录：一次打开完成「按需写表头 + 正文」，不再先 stat 再二次开文件
+  bool appendRecord(const std::wstring& path, const std::wstring& header,
+                    const std::wstring& line);
 
   std::wstring logDir_;
   Metrics metrics_;
+  std::wstring purgeDay_;
 
   // CPU 差值基线
   ULONGLONG prevCpuTotal_ = 0;
@@ -82,13 +97,21 @@ class Collector {
 
   // 磁盘 / GPU 计数器查询
   void* diskQuery_ = nullptr;  // PDH_HQUERY
-  void* diskPct_ = nullptr;    // PDH_HCOUNTER
+  void* diskPct_ = nullptr;    // 备用：% Disk Time
+  void* diskIdle_ = nullptr;   // 主用：% Idle Time（多队列 SSD 上不会超过 100）
   void* diskRead_ = nullptr;
   void* diskWrite_ = nullptr;
 
   void* gpuQuery_ = nullptr;
   void* gpuEngine_ = nullptr;
   void* gpuAdapterMem_ = nullptr;
+  void* gpuAdapterLimit_ = nullptr;
+  int gpuFailCount_ = 0;
+
+  // PDH 数组缓冲区（复用，避免每帧 std::vector 分配）
+  std::vector<BYTE> gpuEngineBuf_;
+  std::vector<BYTE> gpuMemBuf_;
+  std::vector<BYTE> gpuLimitBuf_;
 
   // 网络差值基线
   unsigned long long prevRx_ = 0;

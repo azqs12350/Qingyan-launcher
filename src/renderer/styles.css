@@ -14,7 +14,9 @@
   --text-3: rgba(255, 255, 255, 0.44);
   --line: rgba(255, 255, 255, 0.08);
   --fill: rgba(255, 255, 255, 0.055);
-  --radius-window: 18px;
+  /* 窗口圆角必须和系统(DWM)圆角一致(约 8px)。DWM 的亚克力背板只按它自己的
+     圆角裁剪，比 8px 更大的 CSS 圆角会在四角夹出一条露出背板的月牙边。 */
+  --radius-window: 8px;
   --ease: cubic-bezier(0.22, 0.85, 0.25, 1);
 
   /* 主题变量：默认「夜幕」 */
@@ -1246,6 +1248,48 @@ svg {
   display: flex;
   gap: 8px;
   padding-top: 12px;
+}
+
+/* 开关：开机启动等布尔项，走 44×24 的胶囊滑块 */
+.switch {
+  position: relative;
+  width: 44px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  cursor: pointer;
+  transition: background 0.18s ease, border-color 0.18s ease;
+}
+
+.switch .switch-knob {
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  margin-top: -9px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: left 0.18s ease, background 0.18s ease;
+}
+
+.switch[aria-checked="true"] {
+  background: rgba(var(--accent), 0.42);
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.switch[aria-checked="true"] .switch-knob {
+  left: 23px;
+  background: #fff;
+}
+
+.switch:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .card-text {

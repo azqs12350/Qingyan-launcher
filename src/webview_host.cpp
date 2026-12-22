@@ -319,6 +319,13 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
     HRESULT mapHr = webview3->SetVirtualHostNameToFolderMapping(
         kVirtualHost, rendererDir_.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
     if (FAILED(mapHr)) logFailure("SetVirtualHostNameToFolderMapping", mapHr);
+    // 图标目录同样映射成 https 源：页面按 URL 取图，Chromium 自己缓存，
+    // 不必每次 launcher:list 都把 PNG 转 base64 塞进消息体
+    for (const auto& extra : extraHosts_) {
+      HRESULT extraHr = webview3->SetVirtualHostNameToFolderMapping(
+          extra.first.c_str(), extra.second.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+      if (FAILED(extraHr)) logFailure("SetVirtualHostNameToFolderMapping(extra)", extraHr);
+    }
     webview3->Release();
   } else {
     appendLog(exeDir(), "webview2", "corewebview2_3 unavailable, virtual host skipped");

@@ -46,6 +46,7 @@
     resultCard: document.getElementById('resultCard'),
     resultTitle: document.getElementById('resultTitle'),
     resultSub: document.getElementById('resultSub'),
+    resultBreak: document.getElementById('resultBreak'),
     stepList: document.getElementById('stepList'),
     scheduleStatus: document.getElementById('scheduleStatus'),
     intervalSelect: document.getElementById('intervalSelect'),
@@ -105,6 +106,36 @@
 
   function depthText(depth) {
     return depth === 'deep' ? '深度' : '轻度';
+  }
+
+  // 分项度量：工作集交还量 / 待机缓存变化 / 文件缓存变化（未测到的项不显示）
+  function metricsText(data) {
+    const metrics = data && data.metrics;
+    if (!metrics) return '';
+    const parts = [];
+    const trimmed = Number(metrics.trimmed_bytes);
+    if (Number.isFinite(trimmed) && trimmed > 0) {
+      parts.push(`工作集 -${formatBytes(trimmed)}`);
+    }
+    const standbyBefore = Number(metrics.standby_before);
+    const standbyAfter = Number(metrics.standby_after);
+    if (Number.isFinite(standbyBefore) && Number.isFinite(standbyAfter) && standbyBefore >= 0 && standbyAfter >= 0) {
+      const freed = standbyBefore - standbyAfter;
+      parts.push(freed > 16 * 1024 * 1024 ? `待机 -${formatBytes(freed)}` : '待机未变');
+    }
+    const cacheBefore = Number(metrics.cache_before);
+    const cacheAfter = Number(metrics.cache_after);
+    if (Number.isFinite(cacheBefore) && Number.isFinite(cacheAfter) && cacheBefore > 0 && cacheAfter > 0) {
+      const freed = cacheBefore - cacheAfter;
+      parts.push(freed > 0 && freed >= cacheBefore * 0.01 ? `缓存 -${formatBytes(freed)}` : '缓存未变');
+    }
+    return parts.join(' · ');
+  }
+
+  function renderMetrics(data) {
+    const text = metricsText(data);
+    dom.resultBreak.textContent = text;
+    dom.resultBreak.hidden = !text;
   }
 
   /* ------------------------------------------------------------- 内存显示 */
@@ -282,6 +313,7 @@
     dom.resultSub.textContent = `${timeText(data.at)} · 清理前 ${formatBytes(data.before)} → ${formatBytes(
       data.after
     )} · 跳过 ${Number(counts.skipped) || 0} 项 · 失败 ${Number(counts.failed) || 0} 项`;
+    renderMetrics(data);
     dom.resultCard.hidden = false;
   }
 
@@ -365,6 +397,7 @@
     dom.resultSub.textContent = `${depthText(depth)}清理 · 清理前 ${formatBytes(
       result.before
     )} · 清理后 ${formatBytes(result.after)} · 用时 ${(Number(result.elapsed) || 0).toFixed(1)} 秒`;
+    renderMetrics(result);
     dom.resultCard.hidden = false;
 
     const finished = (Number(counts.done) || 0) + (Number(counts.partial) || 0);

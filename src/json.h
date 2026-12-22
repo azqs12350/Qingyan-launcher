@@ -124,7 +124,8 @@ class Json {
     Parser parser{text, 0};
     Json value = parser.parseValue();
     parser.skipSpace();
-    bool good = !parser.error && parser.pos <= text.size();
+    // 必须整段消费完：否则 "{...}garbage" 这种尾部损坏的配置会被当成合法
+    bool good = !parser.error && parser.pos == text.size();
     if (ok) *ok = good;
     if (!good) return Json();
     return value;

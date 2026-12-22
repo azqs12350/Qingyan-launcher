@@ -45,12 +45,17 @@ class Launcher {
   const std::wstring& rendererDir() const { return rendererDir_; }
   const std::wstring& dataDir() const { return dataDir_; }
   const std::wstring& appsDir() const { return appsDir_; }
+  const std::wstring& assetsDir() const { return assetsDir_; }
   const std::wstring& logDir() const { return logDir_; }
   const std::wstring& runtimeDir() const { return runtimeDir_; }
   const std::wstring& externDir() const { return externDir_; }
   const std::wstring& settingsPath() const { return settingsPath_; }
 
   void seedApps();
+  // 历史图标是 1024px 原画（单张 1 MB 以上），超过阈值的就地重压成 128px
+  void compactIcons(size_t maxBytes);
+  // 视频下载器的 Playwright 依赖 runtime\python，缺失时只记日志
+  void warnMissingVideoRuntime();
   Settings readSettings();
   bool saveSettings(const Settings& settings);
 
@@ -68,6 +73,9 @@ class Launcher {
 
   // 供托盘/主窗口使用
   std::wstring iconPngPath(const std::string& iconId) const;
+  // 把设置里选中的主图标重打包成 ICO，窗口与托盘固定从这里加载
+  bool syncMainIcon(const std::string& iconId);
+  std::wstring mainIconPath() const;
 
  private:
   void resolveRoots();
@@ -82,7 +90,7 @@ class Launcher {
 
   Json resolveApps();
   Json appToJson(const AppEntry& entry);
-  std::string iconDataUrl(const std::string& id);
+  std::string iconUrl(const std::string& id) const;
 
   int addPrograms(const std::vector<std::wstring>& paths);
   void cacheIcon(const std::string& id, const std::wstring& target);
@@ -90,22 +98,12 @@ class Launcher {
 
   Json launch(const std::string& id);
   Json launchFromSource(const AppEntry& entry);
-  Json launchFromPython(const AppEntry& entry);
-  Json launchFromPowerShell(const AppEntry& entry);
   Json runMemCleanSilent();
-
-  bool pythonRuntimeReady(const std::string& tool);
-  std::vector<std::string> pythonMissingDeps(const std::string& tool);
-  Json initPythonRuntime();
 
   std::vector<std::wstring> scanExternExes(const std::wstring& dir);
   AppEntry resolveExternName(const std::wstring& exePath);
-  void ensureSourceApp(const std::wstring& dir, const std::string& name, const std::string& note,
-                       bool favorite);
-  void ensurePythonApp(const std::wstring& dir, const std::string& name, const std::string& entry,
-                       const std::string& note);
-
-  Json choosePrograms();
+  // 文件选择框必须在 UI 线程上、且不持锁调用（模态期间会阻塞其他 IPC）
+  std::vector<std::wstring> pickPrograms(HWND owner);
 
   HWND owner_ = nullptr;
   std::function<void()> onIconChanged_;
@@ -120,7 +118,6 @@ class Launcher {
   std::wstring assetsDir_;
   std::wstring toolsDir_;
   std::wstring settingsPath_;
-  std::map<std::string, std::string> iconCache_;
 };
 
 }  // namespace qy

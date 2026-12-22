@@ -253,6 +253,8 @@ qy::Json messageResult(long long id, const qy::Json& result) {
 
 void runInWorker(HWND window, long long id, std::function<qy::Json()> task) {
   std::thread([window, id, task]() {
+    // 删除走 IFileOperation（回收站）需要这个线程有 COM 环境
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     qy::Json result;
     try {
       result = task();
@@ -263,6 +265,7 @@ void runInWorker(HWND window, long long id, std::function<qy::Json()> task) {
     }
     std::string text = messageResult(id, result).dump(0);
     PostMessageW(window, WM_APP_REPLY, 0, reinterpret_cast<LPARAM>(new std::string(text)));
+    CoUninitialize();
   }).detach();
 }
 
@@ -640,12 +643,14 @@ HWND createMainWindow(HINSTANCE instance) {
   if (!window) return nullptr;
 
   applyBackdrop(window);
-  HICON icon = static_cast<HICON>(LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1)));
+  HINSTANCE module = GetModuleHandleW(nullptr);
+  HICON icon = static_cast<HICON>(LoadIconW(module, MAKEINTRESOURCEW(1)));
   if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
-  if (icon) {
-    SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
-    SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
-  }
+  if (icon) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+  // 小图标单独按 16px 取，别让系统把 32px 硬缩，任务栏/Alt+Tab 更清楚
+  HICON smallIcon = static_cast<HICON>(
+      LoadImageW(module, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+  if (smallIcon) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
   return window;
 }
 

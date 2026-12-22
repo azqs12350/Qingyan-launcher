@@ -13,6 +13,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // 未公开接口与 COM 引用计数实现的兼容性告警
@@ -30,13 +31,17 @@ const UINT WM_APP_TRAY = WM_APP + 2;
 const UINT WM_APP_CLICK_STATUS = WM_APP + 3;
 const UINT WM_APP_PLAYER_DONE = WM_APP + 4;
 const UINT WM_APP_KEYDOWN = WM_APP + 5;
+const UINT WM_APP_WARN = WM_APP + 6;
 
 const UINT_PTR kAttachTimer = 1;
+const UINT_PTR kCaptureTimer = 3;
 const int kAttachTriesLimit = 60;
+const int kCaptureTimeoutMs = 30000;
 
 const UINT TRAY_UID = 1;
 const UINT ID_TRAY_SHOW = 1;
 const UINT ID_TRAY_QUIT = 2;
+const UINT ID_TRAY_TOGGLE = 3;
 
 const UINT kHotkeyToggle = 0x434B;  // F8
 const UINT kHotkeyStop = 0x434C;    // F9
@@ -44,7 +49,7 @@ const UINT kHotkeyStop = 0x434C;    // F9
 const int kMinWidth = 440;
 const int kMinHeight = 580;
 const int kDefaultWidth = 480;
-const int kDefaultHeight = 660;
+const int kDefaultHeight = 720;
 
 HINSTANCE g_instance = nullptr;
 HWND g_window = nullptr;
@@ -147,8 +152,19 @@ void addTrayIcon() {
   data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
   data.uCallbackMessage = WM_APP_TRAY;
   data.hIcon = g_trayIcon;
-  wcsncpy_s(data.szTip, L"鼠标连点器", _TRUNCATE);
+  wcsncpy_s(data.szTip, L"鼠标连点器 · 已停止", _TRUNCATE);
   g_trayAdded = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+}
+
+void updateTrayTip(const std::wstring& text) {
+  if (!g_trayAdded || !g_window) return;
+  NOTIFYICONDATAW data{};
+  data.cbSize = sizeof(data);
+  data.hWnd = g_window;
+  data.uID = TRAY_UID;
+  data.uFlags = NIF_TIP;
+  wcsncpy_s(data.szTip, text.c_str(), _TRUNCATE);
+  Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
 void removeTrayIcon() {
@@ -180,8 +196,11 @@ HWND findClickerWindow() {
   return result;
 }
 
-void showTrayMenu() {  HMENU menu = CreatePopupMenu();
+void showTrayMenu() {
+  HMENU menu = CreatePopupMenu();
   AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"显示窗口");
+  bool running = g_clicker && g_clicker->running();
+  AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, running ? L"停止连点 (F9)" : L"开始连点 (F8)");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"退出连点器");
 
@@ -261,6 +280,14 @@ void pushClickStatus(const std::string& state, long long count) {
   payload.set("state", state);
   payload.set("count", static_cast<double>(count));
   g_view->postEvent("clicker:status", payload);
+  // 托盘悬停提示跟着状态走，不用开窗也知道是否在跑
+  if (state == "running") {
+    updateTrayTip(L"鼠标连点器 · 运行中 · " + std::to_wstring(count) + L" 次");
+  } else if (state == "completed") {
+    updateTrayTip(L"鼠标连点器 · 已完成 · " + std::to_wstring(count) + L" 次");
+  } else {
+    updateTrayTip(L"鼠标连点器 · 已停止");
+  }
 }
 
 void pushCaptureKey(const std::string& name) {
@@ -274,7 +301,23 @@ void pushCaptureCancel() {
   if (g_view && g_window) g_view->postEvent("capture:cancel", qy::Json::object());
 }
 
+void pushInputWarning(const std::string& text) {
+  if (!g_view || !g_window) return;
+  qy::Json payload = qy::Json::object();
+  payload.set("text", text);
+  g_view->postEvent("input:warning", payload);
+}
+
 /* ------------------------------------------------------------ 连点 / 映射 */
+
+cl::ClickTarget clickTargetFromConfig(const qy::Json& config) {
+  cl::ClickTarget target;
+  target.fixed = config.strAt("click_mode", "cursor") == "fixed";
+  target.x = static_cast<int>(config.numAt("click_x", 0));
+  target.y = static_cast<int>(config.numAt("click_y", 0));
+  target.jitter = static_cast<int>(config.numAt("click_jitter", 0));
+  return target;
+}
 
 void startClickingFromConfig() {
   if (!g_app || !g_clicker) return;
@@ -282,11 +325,21 @@ void startClickingFromConfig() {
   int interval = static_cast<int>(config.numAt("click_interval", 100));
   std::string button = config.strAt("click_button", "left");
   long long maxClicks = static_cast<long long>(config.numAt("max_clicks", 0));
-  g_clicker->start(interval, button, maxClicks);
+  int hold = static_cast<int>(config.numAt("click_hold", 0));
+  cl::ClickTarget target = clickTargetFromConfig(config);
+  if (!g_clicker->start(interval, button, maxClicks, hold, target)) return;
+  qy::appendLogF(g_app->logsDir(), "clicker",
+                 "start interval=%dms button=%s max=%lld hold=%dms mode=%s jitter=%d",
+                 interval, button.c_str(), maxClicks, hold, target.fixed ? "fixed" : "cursor",
+                 target.jitter);
 }
 
 void stopClicking() {
-  if (g_clicker) g_clicker->stop();
+  if (!g_clicker) return;
+  long long count = g_clicker->count();
+  if (g_clicker->stop()) {
+    qy::appendLogF(g_app->logsDir(), "clicker", "stop count=%lld", count);
+  }
 }
 
 void toggleClicking() {
@@ -309,7 +362,109 @@ void executeMapping(const qy::Json& mapping) {
   g_player->execute(steps, interval, repeat);
 }
 
+/* 触发键 → 映射的索引：按键热路径不再每次都深拷贝整份配置 */
+std::unordered_map<std::string, qy::Json> g_triggerIndex;
+bool g_triggerIndexReady = false;
+
+void invalidateTriggerIndex() {
+  g_triggerIndexReady = false;
+  g_triggerIndex.clear();
+}
+
+void ensureTriggerIndex() {
+  if (g_triggerIndexReady || !g_app) return;
+  g_triggerIndex.clear();
+  qy::Json mappings = g_app->mappings();  // 只在配置变化后才拷这一次
+  for (const auto& mapping : mappings.items()) {
+    if (!mapping.boolAt("enabled", true)) continue;
+    const qy::Json* triggers = mapping.find("triggers");
+    if (!triggers || !triggers->isArray()) continue;
+    for (const auto& trigger : triggers->items()) {
+      if (!trigger.isString()) continue;
+      g_triggerIndex.emplace(trigger.str(), mapping);  // 同一触发键只保留第一条
+    }
+  }
+  g_triggerIndexReady = true;
+}
+
 /* ---------------------------------------------------------- 全局键盘钩子 */
+
+namespace {
+
+std::string trimAscii(const std::string& text) {
+  size_t start = 0;
+  size_t end = text.size();
+  while (start < end && std::isspace(static_cast<unsigned char>(text[start]))) ++start;
+  while (end > start && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+  return text.substr(start, end - start);
+}
+
+std::string lowerAscii(const std::string& text) {
+  std::string out = text;
+  for (auto& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return out;
+}
+
+// 前台窗口的进程名（去掉 .exe，已转小写）
+std::wstring foregroundProcessStem() {
+  HWND foreground = GetForegroundWindow();
+  if (!foreground) return std::wstring();
+  DWORD pid = 0;
+  GetWindowThreadProcessId(foreground, &pid);
+  if (!pid) return std::wstring();
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!process) return std::wstring();
+
+  wchar_t path[1024] = {0};
+  DWORD size = 1024;
+  std::wstring name;
+  if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+    std::wstring full(path);
+    size_t slash = full.find_last_of(L"\\/");
+    name = slash == std::wstring::npos ? full : full.substr(slash + 1);
+    size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos) name = name.substr(0, dot);
+  }
+  CloseHandle(process);
+  for (auto& ch : name) ch = static_cast<wchar_t>(towlower(ch));
+  return name;
+}
+
+// 配置里是逗号分隔的进程名，空表示不限制；进程名做子串匹配
+bool processFilterAllows() {
+  if (!g_app) return true;
+  std::string filter = g_app->processFilter();
+  if (trimAscii(filter).empty()) return true;
+  std::wstring current = foregroundProcessStem();
+  if (current.empty()) return false;  // 前台进程拿不到就别乱触发
+
+  size_t start = 0;
+  while (start <= filter.size()) {
+    size_t comma = filter.find(',', start);
+    size_t length = (comma == std::string::npos) ? std::string::npos : comma - start;
+    std::string piece = trimAscii(filter.substr(start, length));
+    if (!piece.empty()) {
+      std::wstring want = qy::toWide(lowerAscii(piece));
+      if (current.find(want) != std::wstring::npos) return true;
+    }
+    if (comma == std::string::npos) break;
+    start = comma + 1;
+  }
+  return false;
+}
+
+// 触发键是否要从系统输入里截下来（不让它透传给前台程序）
+bool shouldSwallowTrigger(int vk, int modifiers) {
+  if (!g_app || !g_app->swallowTriggers()) return false;
+  if (vk == VK_F8 || vk == VK_F9) return false;
+  if (!processFilterAllows()) return false;
+  std::string combo = cl::triggerFromVk(vk, modifiers);
+  if (combo.empty()) return false;
+  ensureTriggerIndex();
+  return g_triggerIndex.find(combo) != g_triggerIndex.end();
+}
+
+}  // namespace
 
 LRESULT CALLBACK keyboardProc(int code, WPARAM wParam, LPARAM lParam) {
   if (code == HC_ACTION && g_window) {
@@ -320,7 +475,17 @@ LRESULT CALLBACK keyboardProc(int code, WPARAM wParam, LPARAM lParam) {
       if (down) {
         // 按住不放会连续发 KEYDOWN，这里只把第一次当作触发
         if (g_pressedKeys.insert(info->vkCode).second) {
-          PostMessageW(g_window, WM_APP_KEYDOWN, info->vkCode, 0);
+          // 钩子回调跟窗口同一个线程，这里直接读按住集合就能拿到当时的修饰键状态
+          int mask = 0;
+          for (DWORD held : g_pressedKeys) {
+            if (held != info->vkCode) mask |= cl::modifierBitForVk(static_cast<int>(held));
+          }
+          PostMessageW(g_window, WM_APP_KEYDOWN, info->vkCode, mask);
+          // 配置了「拦截触发键」就把原键吃掉，前台程序收不到这个按键。
+          // 捕获热键时不拦截，否则用户没法录制
+          if (!g_capturing && shouldSwallowTrigger(static_cast<int>(info->vkCode), mask)) {
+            return 1;
+          }
         }
       } else if (up) {
         g_pressedKeys.erase(info->vkCode);
@@ -340,16 +505,24 @@ bool installKeyboardHook() {
   return false;
 }
 
-void handleKeyDown(DWORD vk) {
+void endCapture(bool cancelled) {
+  if (!g_capturing) return;
+  g_capturing = false;
+  if (g_window) KillTimer(g_window, kCaptureTimer);
+  if (cancelled) pushCaptureCancel();
+}
+
+void handleKeyDown(DWORD vk, int modifiers) {
   if (g_capturing) {
     if (vk == VK_ESCAPE) {
-      g_capturing = false;
-      pushCaptureCancel();
+      endCapture(true);
       return;
     }
-    std::string name = cl::keyNameFromVk(vk);
+    // 只按了修饰键：继续等真正的按键，避免把 Ctrl 本身绑成触发键
+    if (cl::isModifierVk(static_cast<int>(vk))) return;
+    std::string name = cl::triggerFromVk(static_cast<int>(vk), modifiers);
     if (!name.empty()) {
-      g_capturing = false;
+      endCapture(false);
       pushCaptureKey(name);
     }
     return;
@@ -358,6 +531,8 @@ void handleKeyDown(DWORD vk) {
   if (!g_app || !g_app->hotkeysEnabled()) return;
   // 页面弹出对话框时按键是给输入框用的，不触发热键与映射
   if (g_modalOpen) return;
+  // 进程白名单：只在前台是名单内程序时响应
+  if (!processFilterAllows()) return;
   if (vk == VK_F8) {
     toggleClicking();
     return;
@@ -368,20 +543,45 @@ void handleKeyDown(DWORD vk) {
     return;
   }
 
-  std::string name = cl::keyNameFromVk(vk);
-  if (name.empty()) return;
-  qy::Json mappings = g_app->mappings();
-  for (const auto& mapping : mappings.items()) {
-    if (!mapping.boolAt("enabled", true)) continue;
-    const qy::Json* triggers = mapping.find("triggers");
-    if (!triggers || !triggers->isArray()) continue;
-    for (const auto& trigger : triggers->items()) {
-      if (trigger.isString() && trigger.str() == name) {
-        executeMapping(mapping);
-        return;
-      }
-    }
+  // 触发键按「组合键」匹配：单键映射仍然只在没有按住修饰键时才触发
+  std::string combo = cl::triggerFromVk(static_cast<int>(vk), modifiers);
+  if (combo.empty()) return;
+  ensureTriggerIndex();
+  auto hit = g_triggerIndex.find(combo);
+  if (hit != g_triggerIndex.end()) executeMapping(hit->second);
+}
+
+/* --------------------------------------------------------------- 开机自启 */
+
+const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t* kRunValueName = L"Clicker";
+
+std::wstring currentExePath() {
+  wchar_t path[MAX_PATH] = {0};
+  DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+  return std::wstring(path, length);
+}
+
+// 把自启开关落到注册表；用引号包住路径，装在带空格的目录也能启动
+bool applyAutostart(bool enabled) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &key) !=
+      ERROR_SUCCESS) {
+    return false;
   }
+  bool ok = true;
+  if (enabled) {
+    const std::wstring command = L"\"" + currentExePath() + L"\"";
+    ok = RegSetValueExW(key, kRunValueName, 0, REG_SZ,
+                        reinterpret_cast<const BYTE*>(command.c_str()),
+                        static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) ==
+         ERROR_SUCCESS;
+  } else {
+    LONG status = RegDeleteValueW(key, kRunValueName);
+    ok = status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+  }
+  RegCloseKey(key);
+  return ok;
 }
 
 /* --------------------------------------------------------------- 请求分发 */
@@ -399,18 +599,56 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
     if (g_view) g_view->postReply(id, g_app->saveClickSettings(args));
     return;
   }
+  if (method == "cursor:pos") {
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    result.set("x", static_cast<double>(cursor.x));
+    result.set("y", static_cast<double>(cursor.y));
+    if (g_view) g_view->postReply(id, result);
+    return;
+  }
+  if (method == "settings:save") {
+    qy::Json saved = g_app->saveOptions(args);
+    // 自启开关一变就同步注册表，不等下次启动
+    if (args.has("autostart")) {
+      bool wanted = args.boolAt("autostart", false);
+      if (!applyAutostart(wanted)) {
+        qy::appendLog(g_app->logsDir(), "app", "autostart registry write failed");
+        // 注册表写不进去就把配置回滚，避免界面显示已开启但实际没生效
+        g_app->setAutostartFlag(!wanted);
+        saved = g_app->configSnapshot();
+        saved.set("autostart_error", true);
+      }
+    }
+    invalidateTriggerIndex();
+    if (g_view) g_view->postReply(id, saved);
+    return;
+  }
   if (method == "clicker:start") {
     g_app->saveClickSettings(args);
     qy::Json config = g_app->configSnapshot();
     bool started = g_clicker->start(static_cast<int>(config.numAt("click_interval", 100)),
                                     config.strAt("click_button", "left"),
-                                    static_cast<long long>(config.numAt("max_clicks", 0)));
+                                    static_cast<long long>(config.numAt("max_clicks", 0)),
+                                    static_cast<int>(config.numAt("click_hold", 0)),
+                                    clickTargetFromConfig(config));
+    if (started) {
+      qy::appendLogF(g_app->logsDir(), "clicker",
+                     "start interval=%dms button=%s max=%lld hold=%dms",
+                     static_cast<int>(config.numAt("click_interval", 100)),
+                     config.strAt("click_button", "left").c_str(),
+                     static_cast<long long>(config.numAt("max_clicks", 0)),
+                     static_cast<int>(config.numAt("click_hold", 0)));
+    }
     result.set("ok", started);
     if (g_view) g_view->postReply(id, result);
     return;
   }
   if (method == "clicker:stop") {
-    result.set("ok", g_clicker->stop());
+    long long count = g_clicker->count();
+    bool stopped = g_clicker->stop();
+    if (stopped) qy::appendLogF(g_app->logsDir(), "clicker", "stop count=%lld", count);
+    result.set("ok", stopped);
     if (g_view) g_view->postReply(id, result);
     return;
   }
@@ -421,7 +659,9 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
     return;
   }
   if (method == "mappings:save") {
-    if (g_view) g_view->postReply(id, g_app->saveMappings(args));
+    qy::Json saved = g_app->saveMappings(args);
+    invalidateTriggerIndex();
+    if (g_view) g_view->postReply(id, saved);
     return;
   }
   if (method == "mapping:test") {
@@ -456,12 +696,14 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
   }
   if (method == "capture:start") {
     g_capturing = true;
+    // 捕获超时兜底：忘了按键就把热键和映射还回去
+    if (g_window) SetTimer(g_window, kCaptureTimer, kCaptureTimeoutMs, nullptr);
     result.set("ok", true);
     if (g_view) g_view->postReply(id, result);
     return;
   }
   if (method == "capture:stop") {
-    g_capturing = false;
+    endCapture(false);
     result.set("ok", true);
     if (g_view) g_view->postReply(id, result);
     return;
@@ -602,6 +844,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case ID_TRAY_SHOW:
           showMainWindow();
           return 0;
+        case ID_TRAY_TOGGLE:
+          toggleClicking();
+          return 0;
         case ID_TRAY_QUIT:
           PostMessageW(window, WM_CLOSE, 0, 0);
           return 0;
@@ -635,13 +880,33 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
 
     case WM_APP_KEYDOWN:
-      handleKeyDown(static_cast<DWORD>(wParam));
+      handleKeyDown(static_cast<DWORD>(wParam), static_cast<int>(lParam));
       return 0;
+
+    case cl::kWebViewReloadMessage:
+      // 渲染进程崩溃后重建页面，避免只剩白窗而连点还在跑
+      if (g_view) g_view->reload();
+      return 0;
+
+    case WM_APP_WARN: {
+      // 工作线程不能直接碰 WebView2，转成字符串交给 UI 线程再推送
+      std::wstring* text = reinterpret_cast<std::wstring*>(lParam);
+      if (text) {
+        pushInputWarning(qy::toUtf8(*text));
+        qy::appendLog(qy::exeDir(), "input", qy::toUtf8(*text));
+        delete text;
+      }
+      return 0;
+    }
 
     case WM_APP_CLICK_STATUS: {
       const char* state = "stopped";
       if (wParam == 1) state = "running";
-      else if (wParam == 2) state = "completed";
+      else if (wParam == 2) {
+        state = "completed";
+        if (g_app) qy::appendLogF(g_app->logsDir(), "clicker", "completed count=%lld",
+                                  static_cast<long long>(lParam));
+      }
       pushClickStatus(state, static_cast<long long>(lParam));
       return 0;
     }
@@ -657,6 +922,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if ((g_view && g_view->childWindow()) || g_attachTries >= kAttachTriesLimit) {
           KillTimer(window, kAttachTimer);
         }
+        return 0;
+      }
+      if (wParam == kCaptureTimer) {
+        // 捕获超时：把热键和映射还回去，避免“忘了按键”导致全局按键失灵
+        endCapture(true);
         return 0;
       }
       break;
@@ -704,18 +974,37 @@ HWND createMainWindow(HINSTANCE instance) {
   if (width < MulDiv(kMinWidth, dpi, 96)) width = MulDiv(kMinWidth, dpi, 96);
   if (height < MulDiv(kMinHeight, dpi, 96)) height = MulDiv(kMinHeight, dpi, 96);
 
+  // 用光标所在的显示器（或窗口中心所在显示器）计算工作区，副屏窗口不会被搬回主屏
+  POINT probe{};
+  if (placed) {
+    probe.x = x + width / 2;
+    probe.y = y + height / 2;
+  } else if (!GetCursorPos(&probe)) {
+    probe.x = 0;
+    probe.y = 0;
+  }
   RECT workArea{};
-  SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-  if (!placed) {
-    x = workArea.left + (workArea.right - workArea.left - width) / 2;
-    y = workArea.top + (workArea.bottom - workArea.top - height) / 2;
+  MONITORINFO monitorInfo{};
+  monitorInfo.cbSize = sizeof(monitorInfo);
+  if (GetMonitorInfoW(MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST), &monitorInfo)) {
+    workArea = monitorInfo.rcWork;
   } else {
-    // 显示器拔插后旧坐标可能落在屏幕外，夹回工作区
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+  }
+  int areaWidth = workArea.right - workArea.left;
+  int areaHeight = workArea.bottom - workArea.top;
+  if (areaWidth > 0 && width > areaWidth) width = areaWidth;
+  if (areaHeight > 0 && height > areaHeight) height = areaHeight;
+  if (!placed) {
+    x = workArea.left + (areaWidth - width) / 2;
+    y = workArea.top + (areaHeight - height) / 2;
+  } else {
+    // 显示器拔插后旧坐标可能落在屏幕外，夹回所在显示器的工作区
     if (x < workArea.left - 50 || x > workArea.right - 100) {
-      x = workArea.left + (workArea.right - workArea.left - width) / 2;
+      x = workArea.left + (areaWidth - width) / 2;
     }
     if (y < workArea.top - 50 || y > workArea.bottom - 60) {
-      y = workArea.top + (workArea.bottom - workArea.top - height) / 2;
+      y = workArea.top + (areaHeight - height) / 2;
     }
   }
 
@@ -755,8 +1044,14 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
 
   if (FAILED(OleInitialize(nullptr))) return 1;
 
+  // 标准用户可能建不了 Global 对象，失败就退到 Local，避免直接放弃单实例检查而双开
   g_singleMutex = CreateMutexW(nullptr, TRUE, L"Global\\QingYan.Clicker.Mutex");
-  if (g_singleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+  DWORD mutexError = g_singleMutex ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
+  if (!g_singleMutex) {
+    g_singleMutex = CreateMutexW(nullptr, TRUE, L"Local\\QingYan.Clicker.Mutex");
+    mutexError = g_singleMutex ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (g_singleMutex && mutexError == ERROR_ALREADY_EXISTS) {
     if (HWND existing = findClickerWindow()) {
       PostMessageW(existing, WM_APP_SHOW, 0, 0);
     }
@@ -787,11 +1082,21 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   g_window = createMainWindow(instance);
   if (!g_window) return 1;
 
+  // 工作线程只发消息，WebView2 的推送统一回 UI 线程执行
+  auto pushWarning = [](const std::string& text) {
+    PostMessageW(g_window, WM_APP_WARN, 0,
+                 reinterpret_cast<LPARAM>(new std::wstring(qy::toWide(text))));
+  };
+  g_clicker->setWarningCallback(pushWarning);
+  g_player->setWarningCallback(pushWarning);
+
   ShowWindow(g_window, SW_SHOWNORMAL);
   UpdateWindow(g_window);
 
   addTrayIcon();
   installKeyboardHook();
+  // 配置说开机自启就校验一次注册表（换过 exe 路径时能自愈）
+  if (g_app && g_app->autostart()) applyAutostart(true);
 
   g_view = std::make_unique<cl::WebViewHost>();
   g_view->setRequestHandler(handleRequest);

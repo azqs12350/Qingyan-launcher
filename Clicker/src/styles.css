@@ -477,3 +477,66 @@ input[type="checkbox"]:checked::after {
   color: rgba(255, 255, 255, .30);
 }
 .status-meta { color: rgba(255, 255, 255, .30); }
+
+/* --------------------------------------------------- 新增：开关与紧凑按钮 */
+.switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 22px;
+  display: inline-block;
+  cursor: pointer;
+}
+.switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.switch .track {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, .12);
+  background: rgba(255, 255, 255, .08);
+  transition: background .18s ease, border-color .18s ease, box-shadow .18s ease;
+}
+.switch .track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, .68);
+  transition: transform .18s ease, background .18s ease;
+}
+.switch input:checked + .track {
+  background: rgba(168, 186, 255, .42);
+  border-color: rgba(168, 186, 255, .70);
+  box-shadow: 0 0 12px rgba(168, 186, 255, .28);
+}
+.switch input:checked + .track::after {
+  transform: translateX(18px);
+  background: #fff;
+}
+.switch input:focus-visible + .track { border-color: rgba(168, 186, 255, .85); }
+
+.btn.small { min-height: 28px; padding: 0 10px; font-size: 12px; border-radius: 9px; }
+
+.field.grow-field { flex: 1; min-width: 0; }
+.field.grow-field input { width: 100%; }
+
+.row[hidden] { display: none; }
+
+/* 内容变多后允许纵向滚动，避免底部卡片被裁掉 */
+.page { overflow-y: auto; overflow-x: hidden; padding-bottom: 4px; }
+.page::-webkit-scrollbar { width: 6px; }
+.page::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .14); border-radius: 3px; }
+.page::-webkit-scrollbar-track { background: transparent; }

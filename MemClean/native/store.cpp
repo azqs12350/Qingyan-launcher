@@ -206,6 +206,11 @@ std::string formatMinutes(int minutes) {
 std::string summaryText(const Json& result) {
   int delta = static_cast<int>(result.numAt("delta", 0));
   std::string text = delta > 0 ? "释放 " + formatBytes(delta) : "可用内存无明显变化";
+  const Json* metrics = result.find("metrics");
+  if (metrics && metrics->isObject()) {
+    double trimmed = metrics->numAt("trimmed_bytes", -1);
+    if (trimmed > 0) text += " · 工作集 " + formatBytes(trimmed);
+  }
   const Json* counts = result.find("counts");
   if (counts && counts->isObject()) {
     int partial = static_cast<int>(counts->numAt("partial", 0));

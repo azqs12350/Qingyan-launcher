@@ -47,6 +47,7 @@ class WebViewHost {
   bool onEnvironment(ICoreWebView2Environment* environment);
   bool onController(ICoreWebView2Controller* controller);
   void onWebMessage(const std::string& payload);
+  void onProcessFailed();  // 渲染进程退出后自动重载，别留白窗
 
   // 供附件资源处理器使用
   bool createAttachResponse(const std::wstring& uri, void** response);

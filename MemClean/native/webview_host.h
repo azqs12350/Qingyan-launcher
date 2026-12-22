@@ -34,6 +34,15 @@ class WebViewHost {
   void postError(long long id, const std::string& message);
   void postEvent(const std::string& eventName, const qy::Json& payload);
   void focusWebView();
+  // 托盘常驻时挂起浏览器进程：隐藏窗口 → TrySuspend，显示时 Resume。
+  // 挂起后页面不执行脚本，调用方需要在 Resume 之后再补发状态。
+  void setSuspended(bool suspended);
+  bool suspended() const { return suspended_; }
+  // 长时间隐藏后彻底关闭控制器（浏览器进程随之退出），只保留环境对象；
+  // 再次显示时用 reopen() 按同一环境重建，页面重新加载后自己会走 app:initial
+  void closeView();
+  bool reopen(HWND window, std::wstring* error);
+  bool hasEnvironment() const { return environment_ != nullptr; }
   bool ready() const { return webview_ != nullptr; }
   HWND childWindow() const { return childWindow_; }
 
@@ -53,6 +62,8 @@ class WebViewHost {
   std::wstring pageDir_;
   std::wstring bootScript_;
   RequestHandler requestHandler_;
+  bool suspended_ = false;
+  bool suspendUnsupported_ = false;
 };
 
 }  // namespace mc

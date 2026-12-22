@@ -37,13 +37,23 @@
     <div class="row">
       <span class="label">相似度阈值</span>
       <div class="slider-wrap">
-        <input id="threshold" type="range" min="0" max="10" step="1" value="5">
+        <span class="sub-label">图片</span>
+        <input id="threshold" type="range" min="0" max="15" step="1" value="5">
         <span class="value" id="thresholdValue">5</span>
       </div>
-      <span class="hint" id="thresholdHint">0 = 只找几乎完全相同</span>
+      <div class="slider-wrap">
+        <span class="sub-label">视频</span>
+        <input id="videoThreshold" type="range" min="0" max="10" step="1" value="3">
+        <span class="value" id="videoThresholdValue">3</span>
+      </div>
+      <label class="chip chip-inline" title="小于 1KB 的文件（缩略图、占位文件）不参与比对"><input type="checkbox" id="minSizeCheck"> 忽略 &lt;1KB</label>
       <span class="grow"></span>
+      <label class="chip"><input type="checkbox" id="recycleCheck" checked> 删除到回收站</label>
       <label class="chip"><input type="checkbox" id="recursiveCheck" checked> 递归扫描子目录</label>
       <button id="cancelBtn" class="btn danger hidden">取消扫描</button>
+    </div>
+    <div class="row hint-row">
+      <span class="hint" id="thresholdHint">图片 0 = 只找几乎完全相同，视频 0 = 要求每帧几乎一致</span>
     </div>
 
     <div class="row scan-row">

@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 
 #include "util.h"
@@ -331,6 +333,133 @@ Json normalizeNote(const Json* note, double now) {
   return out;
 }
 
+/* ------------------------------------------------------- 每日快照
+   每次覆写库文件前先确认「今天的快照」存在，同一天只留第一份。
+   保留最近 14 天 + 每月 1 号那份（最多 40 份），月快照能把回滚窗口拉到一年多。
+   误删笔记 / 误改内容时可以直接从 snapshots 里捞回来。 */
+std::wstring todayStamp() {
+  SYSTEMTIME st{};
+  GetLocalTime(&st);
+  wchar_t buffer[16];
+  swprintf(buffer, 16, L"%04d%02d%02d", static_cast<int>(st.wYear), static_cast<int>(st.wMonth),
+           static_cast<int>(st.wDay));
+  return buffer;
+}
+
+/** N 天前的日期戳，用来做字符串比较（YYYYMMDD 天然可比） */
+std::wstring stampDaysAgo(int days) {
+  FILETIME now{};
+  GetSystemTimeAsFileTime(&now);
+  ULARGE_INTEGER ticks{};
+  ticks.LowPart = now.dwLowDateTime;
+  ticks.HighPart = now.dwHighDateTime;
+  ticks.QuadPart -= static_cast<ULONGLONG>(days) * 24ULL * 3600ULL * 10000000ULL;
+  FILETIME past{};
+  past.dwLowDateTime = ticks.LowPart;
+  past.dwHighDateTime = ticks.HighPart;
+  SYSTEMTIME st{};
+  if (!FileTimeToSystemTime(&past, &st)) return L"00000000";
+  wchar_t buffer[16];
+  swprintf(buffer, 16, L"%04d%02d%02d", static_cast<int>(st.wYear), static_cast<int>(st.wMonth),
+           static_cast<int>(st.wDay));
+  return buffer;
+}
+
+void snapshotStore(const std::wstring& dataDir, const std::string& accountKey, const Json& store) {
+  std::wstring dir = qy::joinPath(dataDir, L"snapshots");
+  qy::ensureDir(dir);
+  std::wstring prefix = qy::toWide(accountKey) + L"-";
+  std::wstring target = qy::joinPath(dir, prefix + todayStamp() + L".json");
+  if (!qy::fileExists(target)) {
+    // 快照写「当天的整库」：分笔记落盘后，只有这里需要一次性拼完整份 JSON
+    std::string text = store.dump(2);
+    std::vector<unsigned char> bytes(text.begin(), text.end());
+    std::wstring temp = target + L".tmp";
+    {
+      std::ofstream stream(std::filesystem::path(temp), std::ios::binary | std::ios::trunc);
+      if (stream) {
+        stream.write(reinterpret_cast<const char*>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+      }
+    }
+    if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+      DeleteFileW(temp.c_str());
+      qy::appendLog(qy::joinPath(dataDir, L"logs"), "store", "snapshot failed: " + qy::toUtf8(target));
+    }
+  }
+
+  const int keepDays = 14;
+  const int keepMax = 40;
+  std::wstring cutoff = stampDaysAgo(keepDays - 1);
+  std::vector<std::wstring> files;
+  for (const auto& path : qy::listFiles(dir)) {
+    std::string name = qy::toUtf8(qy::fileName(path));
+    if (name.rfind(accountKey + "-", 0) == 0) files.push_back(path);
+  }
+  std::sort(files.begin(), files.end());
+  // 先按月保留（1 号那份），再把 14 天窗口外的日快照删掉
+  std::vector<std::wstring> kept;
+  for (const auto& path : files) {
+    std::wstring name = qy::fileName(path);
+    size_t dash = name.rfind(L'-');
+    std::wstring stamp = dash == std::wstring::npos ? L"" : name.substr(dash + 1, 8);
+    bool monthStart = stamp.size() == 8 && stamp.substr(6) == L"01";
+    if (stamp >= cutoff || monthStart) {
+      kept.push_back(path);
+    } else {
+      DeleteFileW(path.c_str());
+    }
+  }
+  while (static_cast<int>(kept.size()) > keepMax) {
+    DeleteFileW(kept.front().c_str());
+    kept.erase(kept.begin());
+  }
+}
+
+/** 合法 id 不再要求「本身就是安全文件名」，只要长度和字符集干净即可（文件名会转义） */
+bool validNoteId(const std::string& id) {
+  if (id.empty() || id.size() > 200) return false;
+  for (unsigned char c : id) {
+    if (c < 0x20 || c == 0x7F) return false;
+  }
+  return true;
+}
+
+/* ------------------------------------------------- 笔记 id 到文件名
+   笔记 id 以前直接当文件名，遇到 ':'、'/' 之类的 id 会被白名单静默丢掉（丢笔记）。
+   这里把文件名做成「安全字符原样、其余用 ^ + 两位十六进制转义」的确定性映射：
+   · 老数据里的 n_xxx 这类 id 不含特殊字符，映射结果和原文件名完全一致，不会被搬家
+   · '^' 自身也转义，映射不会撞名
+   · 极端长 id 退化成 FNV-1a 哈希，仍保持确定性（id 本身仍存在笔记 JSON 里） */
+std::string encodedNoteName(const std::string& id) {
+  bool escapeDots = id.find("..") != std::string::npos;
+  std::string out;
+  out.reserve(id.size() + 8);
+  for (unsigned char c : id) {
+    bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '_' || c == '-' || (c == '.' && !escapeDots);
+    if (safe) {
+      out.push_back(static_cast<char>(c));
+    } else {
+      static const char* hex = "0123456789abcdef";
+      out.push_back('^');
+      out.push_back(hex[c >> 4]);
+      out.push_back(hex[c & 0x0F]);
+    }
+  }
+  if (out.size() > 120 || out.empty()) {
+    unsigned long long hash = 1469598103934665603ULL;
+    for (unsigned char c : id) {
+      hash ^= c;
+      hash *= 1099511628211ULL;
+    }
+    char buffer[24];
+    std::snprintf(buffer, sizeof(buffer), "h%016llx", hash);
+    return buffer;
+  }
+  return out;
+}
+
 }  // namespace
 
 /* ----------------------------------------------------- 对外的小工具函数 */
@@ -459,9 +588,145 @@ bool isValidTheme(const std::string& id) { return findTheme(id) != nullptr; }
 
 App::App() = default;
 
+/* ------------------------------------- 单文件 exe 的内嵌资源（页面 + Loader.dll） */
+
+namespace {
+
+bool readResourceBytes(const wchar_t* name, std::vector<unsigned char>* out) {
+  HMODULE module = GetModuleHandleW(nullptr);
+  HRSRC info = FindResourceW(module, name, RT_RCDATA);
+  if (!info) return false;
+  DWORD size = SizeofResource(module, info);
+  const void* data = LockResource(LoadResource(module, info));
+  if (!data || size == 0) return false;
+  const unsigned char* begin = static_cast<const unsigned char*>(data);
+  out->assign(begin, begin + size);
+  return true;
+}
+
+uint16_t readPackU16(const std::vector<unsigned char>& bytes, size_t offset) {
+  if (offset + 2 > bytes.size()) return 0;
+  return static_cast<uint16_t>(bytes[offset]) |
+         static_cast<uint16_t>(static_cast<uint16_t>(bytes[offset + 1]) << 8);
+}
+
+uint32_t readPackU32(const std::vector<unsigned char>& bytes, size_t offset) {
+  if (offset + 4 > bytes.size()) return 0;
+  return static_cast<uint32_t>(bytes[offset]) |
+         (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+         (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+         (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+}
+
+bool writeBlobFile(const std::wstring& path, const unsigned char* data, size_t size) {
+  std::filesystem::path target(path);
+  std::filesystem::create_directories(target.parent_path());
+  std::ofstream file(target, std::ios::binary | std::ios::trunc);
+  if (!file) return false;
+  if (size) file.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+  file.close();
+  return static_cast<bool>(file);
+}
+
+std::wstring& loaderPathSlot() {
+  static std::wstring path;
+  return path;
+}
+
+}  // namespace
+
+std::wstring embeddedLoaderPath() { return loaderPathSlot(); }
+
+/**
+ * 解压内嵌资源到 %APPDATA%\StarPage\runtime\<资源指纹>\：
+ *   page\            页面（src 目录打成的 page.pack）
+ *   WebView2Loader.dll
+ * 目录名带指纹，换版本不会串；解压完顺手删掉旧版本目录。
+ * 开发态（exe 旁边有 src）走不到这里，返回 false 即可。
+ */
+bool App::unpackEmbedded() {
+  std::vector<unsigned char> pack;
+  if (!readResourceBytes(L"PAGEBIN", &pack)) return false;
+  if (pack.size() < 11 || memcmp(pack.data(), "SPPACK1", 7) != 0) return false;
+
+  const uint32_t count = readPackU32(pack, 7);
+  uint64_t hash = 1469598103934665603ULL;
+  for (unsigned char byte : pack) {
+    hash ^= static_cast<uint64_t>(byte);
+    hash *= 1099511628211ULL;
+  }
+  char versionText[24] = {0};
+  snprintf(versionText, sizeof(versionText), "%016llx", static_cast<unsigned long long>(hash));
+
+  std::wstring cacheRoot = qy::joinPath(qy::joinPath(dataDir_, L"runtime"), qy::toWide(versionText));
+  std::wstring pageOut = qy::joinPath(cacheRoot, L"page");
+  std::wstring dllOut = qy::joinPath(cacheRoot, L"WebView2Loader.dll");
+
+  std::vector<unsigned char> loader;
+  if (readResourceBytes(L"W2LOADER", &loader) && !loader.empty() && !qy::fileExists(dllOut)) {
+    writeBlobFile(dllOut, loader.data(), loader.size());
+  }
+  if (qy::fileExists(dllOut)) loaderPathSlot() = dllOut;
+
+  bool ready = qy::fileExists(qy::joinPath(pageOut, L"index.html"));
+  if (!ready) {
+    qy::removeTree(pageOut);
+    size_t pos = 11;
+    bool ok = true;
+    for (uint32_t i = 0; i < count && ok; ++i) {
+      if (pos + 2 > pack.size()) { ok = false; break; }
+      uint16_t pathLength = readPackU16(pack, pos);
+      pos += 2;
+      if (pos + pathLength + 4 > pack.size()) { ok = false; break; }
+      std::wstring relative =
+          qy::toWide(std::string(reinterpret_cast<const char*>(pack.data() + pos), pathLength));
+      pos += pathLength;
+      uint32_t size = readPackU32(pack, pos);
+      pos += 4;
+      if (pos + size > pack.size()) { ok = false; break; }
+      std::wstring target = pageOut;
+      size_t start = 0;
+      while (true) {
+        size_t slash = relative.find(L'/', start);
+        std::wstring part = relative.substr(start, slash == std::wstring::npos ? std::wstring::npos
+                                                                              : slash - start);
+        if (!part.empty()) target = qy::joinPath(target, part);
+        if (slash == std::wstring::npos) break;
+        start = slash + 1;
+      }
+      ok = writeBlobFile(target, pack.data() + pos, size);
+      pos += size;
+    }
+    ready = ok && qy::fileExists(qy::joinPath(pageOut, L"index.html"));
+  }
+  if (ready) runtimePage_ = pageOut;
+
+  for (const std::wstring& old : qy::listSubDirectories(qy::joinPath(dataDir_, L"runtime"))) {
+    if (qy::absolutePath(old) != qy::absolutePath(cacheRoot)) qy::removeTree(old);
+  }
+  return ready;
+}
+
 App::~App() { shutdown(); }
 
-std::wstring App::pageDir() const { return qy::joinPath(appRoot_, L"src"); }
+/**
+ * 页面目录：默认是 exe 上一级的 src（源目录布局 StarPage\bin + StarPage\src）。
+ * 也允许把 src 直接放在 exe 同级（便携包/别人只拷了 bin 的情况），谁先有 index.html 用谁。
+ */
+std::wstring App::pageDir() const {
+  std::vector<std::wstring> candidates = {
+      qy::joinPath(appRoot_, L"src"),
+      qy::joinPath(qy::exeDir(), L"src"),
+  };
+  for (const auto& candidate : candidates) {
+    if (qy::fileExists(qy::joinPath(candidate, L"index.html"))) return candidate;
+  }
+  // 单文件 exe：页面从内嵌资源解压到了 %APPDATA%\StarPage\runtime
+  if (!runtimePage_.empty() && qy::fileExists(qy::joinPath(runtimePage_, L"index.html"))) {
+    return runtimePage_;
+  }
+  return candidates.front();  // 都缺时返回默认位置，启动日志里会写明缺失
+}
 
 std::wstring App::logsDir() const { return qy::joinPath(dataDir_, L"logs"); }
 
@@ -496,10 +761,14 @@ std::wstring App::configFile() const { return qy::joinPath(dataDir_, L"config.js
 
 bool App::init(std::wstring* error) {
   appRoot_ = qy::parentDir(qy::exeDir());
-  dataDir_ = qy::joinPath(qy::appDataDir(), L"StarPage");
+  // 便携 / 测试场景允许用环境变量指定数据目录，正式使用仍走 %APPDATA%\StarPage
+  const wchar_t* dataOverride = _wgetenv(L"STARPAGE_DATA_DIR");
+  dataDir_ = (dataOverride && *dataOverride) ? std::wstring(dataOverride)
+                                             : qy::joinPath(qy::appDataDir(), L"StarPage");
   qy::ensureDir(dataDir_);
   qy::ensureDir(qy::joinPath(dataDir_, L"data"));
   qy::ensureDir(logsDir());
+  unpackEmbedded();  // 单文件 exe：把内嵌的页面与 WebView2Loader.dll 解压出来（开发态无资源时直接跳过）
 
   // 新版 C++ 宿主与 Electron 版共用同一份数据目录，直接读 config 恢复登录态
   Json config = qy::Json::parse(qy::readTextFile(configFile()));
@@ -509,6 +778,7 @@ bool App::init(std::wstring* error) {
     account_ = config.strAt("account");
     revision_ = config.numAt("revision", 0);
     pending_ = config.boolAt("pending", false);
+    lastSyncAt_ = config.numAt("lastSync", 0);
   } else {
     std::lock_guard<std::mutex> lock(configMutex_);
     server_ = "http://127.0.0.1:8787";
@@ -532,9 +802,66 @@ void App::shutdown() {
 
 Json App::readStoreFile() {
   std::lock_guard<std::mutex> lock(storeMutex_);
-  Json parsed = qy::Json::parse(qy::readTextFile(storeFile()));
-  if (parsed.isObject() && parsed.find("notes") && parsed.find("notes")->isArray()) return parsed;
-  return defaultStore();
+  if (storeCacheValid_) return storeCache_;
+  storeCache_ = composeStore();
+  storeCacheValid_ = true;
+  return storeCache_;
+}
+
+/* ------------------------------------------------- 增量落盘的路径与拼装 */
+
+std::wstring App::notesDir() const {
+  return qy::joinPath(qy::joinPath(dataDir_, L"notes"), qy::toWide(accountKey()));
+}
+
+std::wstring App::notePathFor(const std::string& id) const {
+  return qy::joinPath(notesDir(), qy::toWide(encodedNoteName(id)));
+}
+
+/**
+ * 索引文件（data\<账号>.json）只存元信息与笔记 id 顺序，正文在 data\notes\<账号>\<id>.json。
+ * 读到旧版整库文件时原样返回，第一次保存会自动迁移成分笔记结构。
+ */
+Json App::composeStore() {
+  std::string raw = qy::readTextFile(storeFile());
+  Json index = Json::parse(raw);
+  noteTexts_.clear();
+  indexText_.clear();
+
+  const Json* legacyNotes = index.isObject() ? index.find("notes") : nullptr;
+  bool legacy = legacyNotes && legacyNotes->isArray() && index.strAt("format") != "notes-v1";
+  if (legacy) return index;  // 旧整库格式，交给保存时迁移
+
+  Json store = defaultStore();
+  Json notes = Json::array();
+  if (index.isObject() && index.strAt("format") == "notes-v1") {
+    indexText_ = raw;
+    std::wstring dir = notesDir();
+    const Json* ids = index.find("noteIds");
+    if (ids && ids->isArray()) {
+      for (const auto& value : ids->items()) {
+        std::string id = value.isString() ? value.str() : std::string();
+        if (!validNoteId(id)) continue;
+        std::wstring path = notePathFor(id);
+        if (!qy::fileExists(path)) {
+          // 旧版本直接拿 id 当文件名，读不到编码名时再认一次原始名
+          std::wstring legacy = qy::joinPath(dir, qy::toWide(id));
+          if (qy::fileExists(legacy)) path = legacy;
+        }
+        std::string text = qy::readTextFile(path);
+        Json note = Json::parse(text);
+        if (!note.isObject()) continue;
+        noteTexts_[id] = text;
+        notes.push(note);
+      }
+    }
+    for (const char* key : {"activeId", "mode", "theme", "glow", "themeBg", "settings", "view"}) {
+      const Json* value = index.find(key);
+      if (value) store.set(std::string(key), *value);
+    }
+  }
+  store.set("notes", notes);
+  return store;
 }
 
 bool writeBytesFile(const std::wstring& path, const std::vector<unsigned char>& bytes) {
@@ -556,13 +883,116 @@ bool writeBytesFile(const std::wstring& path, const std::vector<unsigned char>& 
   return true;
 }
 
-bool App::writeStoreFile(const Json& data, std::string* error) {
+/**
+ * 增量落盘：
+ *   · 只重写内容变过的笔记文件，没动过的原样留在磁盘上
+ *   · 消失的笔记删掉对应文件，并记入待同步的删除名单
+ *   · 索引（元信息 + id 顺序）只在真正变化时写一次
+ */
+bool App::writeStoreFile(const Json& data, std::string* error, const std::set<std::string>* dirtyOnly,
+                         const std::set<std::string>* removedHint) {
+  // 所有落盘路径（增量保存 / 整库保存 / 登录换库 / 冲突合并）都在这里串行化，
+  // 避免两条路径同时读缓存、互相覆盖，甚至把旧账号的笔记写进新账号目录
+  std::lock_guard<std::recursive_mutex> saveLock(saveMutex_);
   std::lock_guard<std::mutex> lock(storeMutex_);
   std::wstring file = storeFile();
   qy::ensureDir(qy::parentDir(file));
-  if (!qy::writeTextFile(file, data.dump(2))) {
-    if (error) *error = "写入失败：磁盘不可写或空间不足";
-    return false;
+  qy::ensureDir(notesDir());
+
+  // 覆写前留每日快照，误删/误改可以从 data\snapshots 回滚
+  snapshotStore(dataDir_, accountKey(), data);
+
+  const Json* notesPtr = data.find("notes");
+  Json notes = (notesPtr && notesPtr->isArray()) ? *notesPtr : Json::array();
+
+  std::set<std::string> keep;
+  std::set<std::string> changed;
+  std::set<std::string> removed;
+
+  for (const auto& note : notes.items()) {
+    std::string id = note.strAt("id");
+    if (!validNoteId(id)) continue;
+    keep.insert(id);
+
+    bool force = dirtyOnly && dirtyOnly->count(id);
+    std::string text;
+    if (!force) {
+      if (dirtyOnly) continue;  // 增量保存：没点名的笔记一律认为没变，省掉整库 dump 比对
+      text = note.dump(0);
+      auto cached = noteTexts_.find(id);
+      if (cached != noteTexts_.end() && cached->second == text) continue;
+    } else {
+      text = note.dump(0);
+    }
+
+    std::vector<unsigned char> bytes(text.begin(), text.end());
+    std::wstring path = notePathFor(id);
+    if (!writeBytesFile(path, bytes)) {
+      if (error) *error = "写入失败：磁盘不可写或空间不足";
+      return false;
+    }
+    // 旧版可能用的原始 id 文件名，写完新名后顺手清掉，别留双份
+    std::wstring legacy = qy::joinPath(notesDir(), qy::toWide(id));
+    if (legacy != path && qy::fileExists(legacy)) DeleteFileW(legacy.c_str());
+
+    noteTexts_[id] = text;
+    changed.insert(id);
+  }
+
+  if (removedHint) {
+    for (const auto& id : *removedHint) {
+      if (keep.count(id)) continue;
+      DeleteFileW(notePathFor(id).c_str());
+      removed.insert(id);
+      noteTexts_.erase(id);
+    }
+  } else {
+    for (auto it = noteTexts_.begin(); it != noteTexts_.end();) {
+      if (keep.count(it->first)) {
+        ++it;
+        continue;
+      }
+      DeleteFileW(notePathFor(it->first).c_str());
+      removed.insert(it->first);
+      it = noteTexts_.erase(it);
+    }
+  }
+
+  Json index = Json::object();
+  index.set("format", "notes-v1");
+  Json ids = Json::array();
+  for (const auto& note : notes.items()) {
+    std::string id = note.strAt("id");
+    if (validNoteId(id)) ids.push(id);
+  }
+  index.set("noteIds", ids);
+  for (const char* key : {"activeId", "mode", "theme", "glow", "themeBg", "settings", "view"}) {
+    const Json* value = data.find(key);
+    if (value) index.set(std::string(key), *value);
+  }
+  std::string indexText = index.dump(2);
+  bool indexChanged = indexText != indexText_;
+  if (indexChanged) {
+    std::vector<unsigned char> bytes(indexText.begin(), indexText.end());
+    if (!writeBytesFile(file, bytes)) {
+      if (error) *error = "写入失败：磁盘不可写或空间不足";
+      return false;
+    }
+    indexText_ = indexText;
+  }
+
+  storeCache_ = data;
+  storeCacheValid_ = true;
+  lastSaveAt_ = static_cast<double>(GetTickCount64());
+
+  {
+    std::lock_guard<std::mutex> pushLock(pushMutex_);
+    for (const auto& id : changed) pushDirty_.insert(id);
+    for (const auto& id : removed) {
+      pushDeleted_.insert(id);
+      pushDirty_.erase(id);
+    }
+    pushMetaDirty_ = pushMetaDirty_ || indexChanged;
   }
   return true;
 }
@@ -570,9 +1000,17 @@ bool App::writeStoreFile(const Json& data, std::string* error) {
 Json App::loadStore() { return readStoreFile(); }
 
 Json App::saveStore(const Json& payload) {
+  std::lock_guard<std::recursive_mutex> saveLock(saveMutex_);
   Json result = Json::object();
   Json data = normalizeStore(payload);
+  // 登录换库进行中：这份数据可能还是上一个账号的界面状态，不能落到新账号目录
   std::string error;
+  if (switching_.load()) {
+    result.set("ok", false);
+    result.set("stale", true);
+    result.set("message", "账号切换中，本次保存已作废");
+    return result;
+  }
   if (!writeStoreFile(data, &error)) {
     qy::appendLog(logsDir(), "store", "write failed: " + error);
     result.set("ok", false);
@@ -580,8 +1018,147 @@ Json App::saveStore(const Json& payload) {
     return result;
   }
   setSettingsMirror(*data.find("settings"));
-  pruneLocalOrphans(data);
-  schedulePush(900);
+  // 附件目录枚举不必跟着每次保存跑（打字停顿 450ms 就会存一次），5 分钟一次足够
+  double now = static_cast<double>(GetTickCount64());
+  if (now - lastPruneAt_ >= 5.0 * 60.0 * 1000.0) {
+    lastPruneAt_ = now;
+    pruneLocalOrphans(data);
+  }
+  // 只有真有改动才排推送：纯空保存（启动/关闭各一次）不该把 pending 置真，
+  // 否则下次启动会误判「上次没推完」而把整库再推一遍。
+  bool dirty = false;
+  {
+    std::lock_guard<std::mutex> pushLock(pushMutex_);
+    dirty = !pushDirty_.empty() || !pushDeleted_.empty() || pushMetaDirty_;
+  }
+  if (dirty) schedulePush(900);
+  uiSaves_.fetch_add(1);
+  result.set("ok", true);
+  result.set("at", static_cast<double>(std::time(nullptr)) * 1000);
+  result.set("cloud", cloudStatus());
+  return result;
+}
+
+/**
+ * 增量保存：页面只发改过的笔记 + 当前顺序表，宿主在缓存上合并，
+ * 只落盘这些笔记，不再把整库正文序列化一遍。
+ * 合并前会校验「页面认为存在的笔记宿主都认识」，不认识的直接返回 needFull，
+ * 由页面补一次整库保存，保证不会因为协议偏差丢笔记。
+ */
+Json App::saveDelta(const Json& payload) {
+  std::lock_guard<std::recursive_mutex> saveLock(saveMutex_);
+  Json result = Json::object();
+  if (switching_.load()) {
+    result.set("ok", false);
+    result.set("stale", true);
+    result.set("needFull", true);
+    result.set("message", "账号切换中，本次保存已作废");
+    return result;
+  }
+  const Json* idsPtr = payload.find("ids");
+  if (!idsPtr || !idsPtr->isArray()) {
+    result.set("ok", false);
+    result.set("needFull", true);
+    return result;
+  }
+
+  Json store;
+  {
+    std::lock_guard<std::mutex> lock(storeMutex_);
+    if (!storeCacheValid_) {
+      result.set("ok", false);
+      result.set("needFull", true);
+      return result;
+    }
+    store = storeCache_;
+  }
+
+  // 缓存里的现有笔记：用于没改动的笔记原样带回，也用于算出哪些被删了
+  std::map<std::string, Json> existing;
+  const Json* notesPtr = store.find("notes");
+  if (notesPtr && notesPtr->isArray()) {
+    for (const auto& note : notesPtr->items()) {
+      std::string id = note.strAt("id");
+      if (validNoteId(id)) existing[id] = note;
+    }
+  }
+
+  double now = static_cast<double>(std::time(nullptr)) * 1000.0;
+  std::map<std::string, Json> incoming;
+  const Json* changed = payload.find("notes");
+  if (changed && changed->isArray()) {
+    for (const auto& note : changed->items()) {
+      if (!note.isObject()) continue;
+      std::string id = note.strAt("id");
+      if (!validNoteId(id)) continue;
+      incoming[id] = normalizeNote(&note, now);
+    }
+  }
+
+  Json next = Json::array();
+  std::set<std::string> keep;
+  std::set<std::string> dirty;
+  for (const auto& value : idsPtr->items()) {
+    std::string id = value.isString() ? value.str() : std::string();
+    if (!validNoteId(id) || keep.count(id)) continue;
+    auto changedIt = incoming.find(id);
+    if (changedIt != incoming.end()) {
+      next.push(changedIt->second);
+      dirty.insert(id);
+    } else {
+      auto existingIt = existing.find(id);
+      if (existingIt == existing.end()) {
+        // 页面认为这条笔记还在，宿主却没有：协议对不上，让页面整库重发
+        result.set("ok", false);
+        result.set("needFull", true);
+        return result;
+      }
+      next.push(existingIt->second);
+    }
+    keep.insert(id);
+  }
+
+  std::set<std::string> removed;
+  for (const auto& entry : existing) {
+    if (!keep.count(entry.first)) removed.insert(entry.first);
+  }
+  // 页面显式声明的删除也认（可能宿主缓存里本来就没有）
+  const Json* removedPtr = payload.find("removed");
+  if (removedPtr && removedPtr->isArray()) {
+    for (const auto& value : removedPtr->items()) {
+      std::string id = value.isString() ? value.str() : std::string();
+      if (validNoteId(id) && !keep.count(id)) removed.insert(id);
+    }
+  }
+
+  store.set("notes", next);
+  for (const char* key : {"activeId", "mode", "theme", "glow", "themeBg", "settings", "view"}) {
+    const Json* value = payload.find(key);
+    if (value) store.set(std::string(key), *value);
+  }
+
+  std::string error;
+  if (!writeStoreFile(store, &error, &dirty, &removed)) {
+    qy::appendLog(logsDir(), "store", "delta write failed: " + error);
+    result.set("ok", false);
+    result.set("message", error);
+    return result;
+  }
+  const Json* settings = store.find("settings");
+  if (settings) setSettingsMirror(*settings);
+
+  double tick = static_cast<double>(GetTickCount64());
+  if (tick - lastPruneAt_ >= 5.0 * 60.0 * 1000.0) {
+    lastPruneAt_ = tick;
+    pruneLocalOrphans(store);
+  }
+  bool hasDirty = false;
+  {
+    std::lock_guard<std::mutex> pushLock(pushMutex_);
+    hasDirty = !pushDirty_.empty() || !pushDeleted_.empty() || pushMetaDirty_;
+  }
+  if (hasDirty) schedulePush(900);
+  uiSaves_.fetch_add(1);
   result.set("ok", true);
   result.set("at", static_cast<double>(std::time(nullptr)) * 1000);
   result.set("cloud", cloudStatus());
@@ -640,15 +1217,28 @@ Json App::attachSave(const Json& payload) {
     result.set("message", "图片写入失败：附件目录不可写");
     return result;
   }
+  double byteCount = static_cast<double>(bytes.size());
 
-  // 登录状态下异步上传，失败不阻塞编辑（图片先本地可用）
-  std::thread([this, name, bytes]() { uploadAttachment(name, bytes); }).detach();
+  // 登录状态下排进上传队列，失败不阻塞编辑（图片先本地可用）；
+  // 上传由工作线程串行执行，退出时随 worker_ join 一起收尾，不再有游离线程。
+  bool loggedIn = false;
+  {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    loggedIn = !account_.empty();
+  }
+  if (loggedIn) {
+    {
+      std::lock_guard<std::mutex> lock(uploadMutex_);
+      if (uploadQueue_.size() < 16) uploadQueue_.push_back(PendingUpload{name, std::move(bytes), 0, 0.0});
+    }
+    workerSignal_.notify_all();
+  }
 
   result.set("ok", true);
   result.set("name", name);
   result.set("rel", name);
   result.set("url", qy::toUtf8(attachBaseUrl()) + name);
-  result.set("size", static_cast<double>(bytes.size()));
+  result.set("size", byteCount);
   return result;
 }
 
@@ -732,8 +1322,8 @@ void App::pruneLocalOrphans(const Json& store) {
     ULARGE_INTEGER stamp;
     stamp.LowPart = data.ftLastWriteTime.dwLowDateTime;
     stamp.HighPart = data.ftLastWriteTime.dwHighDateTime;
-    // 刚落盘不到 5 秒的文件先跳过，避免和「先存图片、再把引用写进正文」的瞬间抢时间
-    if (nowStamp.QuadPart - stamp.QuadPart < 5ULL * 1000ULL * 10000ULL) continue;
+    // 只清理落盘超过 24 小时的孤儿图，给崩溃 / 撤销 / 临时删掉引用留足恢复窗口
+    if (nowStamp.QuadPart - stamp.QuadPart < 24ULL * 60ULL * 60ULL * 10000ULL) continue;
     DeleteFileW(path.c_str());
   }
 }
@@ -791,7 +1381,7 @@ void App::workerLoop() {
     {
       std::lock_guard<std::mutex> lock(workerMutex_);
       healthDue = healthDueAt_ == 0 || now >= healthDueAt_;
-      if (healthDue) healthDueAt_ = now + 15000;
+      if (healthDue) healthDueAt_ = now + 45000;  // 15 秒太密，45 秒足够感知掉线
     }
     if (healthDue) {
       bool hasAccount = false;
@@ -804,7 +1394,73 @@ void App::workerLoop() {
         if (statusCallback_) statusCallback_();
       }
     }
+
+    // 登录 / 换账号后补下附件，放到后台，别把登录请求一起拖住
+    bool pullAttach = false;
+    {
+      std::lock_guard<std::mutex> lock(workerMutex_);
+      if (attachmentsDue_) {
+        attachmentsDue_ = false;
+        pullAttach = true;
+      }
+    }
+    if (pullAttach) pullAttachments();
+
+    drainUploadQueue();
   }
+}
+
+/** 串行上传队列里的附件：失败按 2s / 6s / 20s / 60s 退避重试，5 次仍失败才放弃 */
+bool App::drainUploadQueue() {
+  bool uploaded = false;
+  // 退避间隔：第 1 次失败等 2s，之后逐级拉长，最后一次重试在约 1.5 分钟后
+  static const double kBackoff[] = {2000.0, 6000.0, 20000.0, 60000.0};
+
+  while (!stopping_) {
+    PendingUpload job;
+    bool have = false;
+    double now = static_cast<double>(GetTickCount64());
+    {
+      std::lock_guard<std::mutex> lock(uploadMutex_);
+      // 只取已到期的任务：还在退避中的留在队列里，等下一轮循环
+      for (size_t i = 0; i < uploadQueue_.size(); ++i) {
+        if (uploadQueue_[i].dueAt <= now) {
+          job = std::move(uploadQueue_[i]);
+          uploadQueue_.erase(uploadQueue_.begin() +
+                             static_cast<std::vector<PendingUpload>::difference_type>(i));
+          have = true;
+          break;
+        }
+      }
+    }
+    if (!have) break;
+
+    if (uploadAttachment(job.name, job.bytes)) {
+      uploaded = true;
+      continue;
+    }
+
+    if (job.attempts + 1 >= 5) {
+      qy::appendLog(logsDir(), "cloud",
+                    "attachment upload gave up after 5 tries: " + job.name);
+      continue;
+    }
+    ++job.attempts;
+    size_t index = static_cast<size_t>(job.attempts) - 1;
+    if (index >= sizeof(kBackoff) / sizeof(kBackoff[0])) {
+      index = sizeof(kBackoff) / sizeof(kBackoff[0]) - 1;
+    }
+    job.dueAt = now + kBackoff[index];
+    {
+      std::lock_guard<std::mutex> lock(uploadMutex_);
+      if (uploadQueue_.size() < 64) {
+        uploadQueue_.push_back(std::move(job));
+      } else {
+        qy::appendLog(logsDir(), "cloud", "upload queue full, dropped: " + job.name);
+      }
+    }
+  }
+  return uploaded;
 }
 
 }  // namespace sp

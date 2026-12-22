@@ -13,13 +13,29 @@
     clickerStatus: [],
     captureKey: [],
     captureCancel: [],
-    playerDone: []
+    playerDone: [],
+    inputWarning: []
   };
 
   function invoke(method, args) {
     return new Promise(function (resolve, reject) {
       const id = sequence++;
-      pending.set(id, { resolve: resolve, reject: reject });
+      // 宿主卡住或渲染进程异常时，别让页面永远等一个不会到的回包
+      const timer = setTimeout(function () {
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        reject(new Error('宿主无响应'));
+      }, 6000);
+      pending.set(id, {
+        resolve: function (value) {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: function (error) {
+          clearTimeout(timer);
+          reject(error);
+        }
+      });
       host.postMessage(JSON.stringify({
         id: id,
         method: method,
@@ -64,6 +80,9 @@
       case 'player:done':
         listeners.playerDone.forEach(function (cb) { cb(); });
         break;
+      case 'input:warning':
+        listeners.inputWarning.forEach(function (cb) { cb(data.text || ''); });
+        break;
       default:
         break;
     }
@@ -93,6 +112,8 @@
     init: function () { return invoke('app:init'); },
 
     saveClickSettings: function (payload) { return invoke('config:save-click', payload); },
+    saveOptions: function (payload) { return invoke('settings:save', payload); },
+    cursorPos: function () { return invoke('cursor:pos'); },
     startClick: function (payload) { return invoke('clicker:start', payload); },
     stopClick: function () { return invoke('clicker:stop'); },
     clickState: function () { return invoke('clicker:state'); },
@@ -111,6 +132,7 @@
     onStatus: function (cb) { if (typeof cb === 'function') listeners.clickerStatus.push(cb); },
     onCaptureKey: function (cb) { if (typeof cb === 'function') listeners.captureKey.push(cb); },
     onCaptureCancel: function (cb) { if (typeof cb === 'function') listeners.captureCancel.push(cb); },
-    onPlayerDone: function (cb) { if (typeof cb === 'function') listeners.playerDone.push(cb); }
+    onPlayerDone: function (cb) { if (typeof cb === 'function') listeners.playerDone.push(cb); },
+    onInputWarning: function (cb) { if (typeof cb === 'function') listeners.inputWarning.push(cb); }
   };
 })();

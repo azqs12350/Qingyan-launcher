@@ -107,7 +107,7 @@ void CircleRing(int cx, int cy, int d, int ww, DWORD c);
 void CircleGlow(int cx, int cy, int d, DWORD c);
 void VGradFill(int x, int y, int w, int h, DWORD cTop, DWORD cBot);
 void BuildBackground(int w, int h);
-void ComposeBackground(int w, int h);
+void ComposeBackground(int w, int h, const RECT *area = NULL);
 void FreeBackground(void);
 
 /* ------------------------------------------------------------------- 字体 */
@@ -128,6 +128,7 @@ extern int g_pressId, g_focusId;
 
 void HotAdd(int id, RECT r);
 BOOL HotRect(int id, RECT *out);
+extern BOOL g_hotCollect;   /* 局部重绘时关掉，避免热区表重复堆积 */
 int  HitTest(int x, int y);
 RECT Expand(RECT r, int d);
 RECT RcIsect(RECT a, RECT b);
@@ -139,6 +140,7 @@ enum {
     ID_MIN = 20, ID_MAX, ID_CLOSE,
     ID_DOT0 = 30,                   /* 30~37 主题色点 */
     ID_ELEVATE = 40,
+    ID_EXCLUDE = 45,                /* 侧栏「排除名单」 */
     ID_S_PRIMARY = 50, ID_S_RESCAN,
     ID_A_RESCAN = 55, ID_A_SELECTALL, ID_A_CLEAN,
     ID_A_CAT0 = 60,                 /* 60~64 分类卡片 */
@@ -154,7 +156,7 @@ enum {
 /* ---------------------------------------------------------------- 业务流程 */
 enum { MODE_SIMPLE = 0, MODE_ADVANCED, MODE_TARGET };
 enum { RISK_LOW = 0, RISK_MEDIUM, RISK_HIGH };
-enum { TK_DIR = 0, TK_FILES, TK_RECYCLE };
+enum { TK_DIR = 0, TK_FILES, TK_RECYCLE, TK_FILE, TK_FILEANY };
 enum { ADV_SAFE = 0, ADV_CAUTION, ADV_AVOID };
 enum { RK_NORMAL = 0, RK_CAUTION, RK_SENSITIVE, RK_PROTECTED, RK_UNMAPPED };
 
@@ -169,7 +171,7 @@ struct CleanTarget {
 struct CleanCategory {
     std::wstring id, name, desc;
     int  risk;
-    bool safe, admin, available, requiresAdmin;
+    bool safe, admin, available, requiresAdmin, truncated;
     std::vector<CleanTarget> targets;
     i64  size, files;
 };
@@ -213,11 +215,13 @@ struct TrashResult {
 
 struct ScanPack {
     std::vector<CleanCategory> cats;
+    std::vector<int> ids;          /* 与 cats 一一对应；空表示整表替换 */
     std::wstring scannedAt, error;
 };
 
 struct CleanPack {
     CleanResult result;
+    std::vector<int> ids;          /* 这次清理 involvement 的分类下标，用于局部刷新 */
     std::wstring error;
 };
 
@@ -243,7 +247,7 @@ struct ProgressMsg {
 extern int  g_mode;
 extern bool g_admin;
 extern bool g_scanDone, g_selectionInit;
-extern bool g_sel[5];
+extern bool g_sel[16];
 extern std::wstring g_scannedAt;
 extern bool g_scanning, g_cleaning;
 extern int  g_scanPct, g_cleanPct;
@@ -323,12 +327,25 @@ void BackendInit(void);
 bool DetectAdmin(void);
 void ElevateToAdmin(HWND hwnd);
 void StartScan(HWND hwnd);
+void StartScanSubset(HWND hwnd, const std::vector<int> &ids);
 void StartClean(HWND hwnd, const std::vector<int> &ids);
 void StartTargetScan(HWND hwnd);
 void StartTrash(HWND hwnd, const std::wstring &scope, const std::vector<std::wstring> &names);
 void OpenPath(const std::wstring &path);
+void OpenRecycleBin(void);
+/* 取消与收尾：关窗前请求取消，并等后台线程退出，避免删到一半 */
+extern volatile LONG g_cancelRequest;
+extern HANDLE g_workerThread;
+extern DWORD  g_scanStartTick;
+void RequestCancel(void);
+bool WaitWorkerDone(DWORD ms);
 std::vector<CleanCategory> BuildCatalog(void);
 std::wstring HomeDir(void);
+/* 用户排除名单（exclude.txt） */
+bool ExcludeHit(const std::wstring &path);
+int  ExcludeCount(void);
+std::wstring ExcludeFile(void);
+void ExcludeEnsureFile(void);
 
 /* ----------------------------------------------------------------- 工具函数 */
 std::wstring FmtBytes(i64 bytes);

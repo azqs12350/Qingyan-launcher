@@ -85,9 +85,14 @@ bool appendUtf8(const std::wstring& path, const std::wstring& text, bool leading
   return ok;
 }
 
-bool endsWith(const std::wstring& text, const wchar_t* suffix) {
-  size_t n = wcslen(suffix);
-  return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
+// GPU 计数器实例名形如 pid_1234_luid_0x0000_0x0000_phys_0_eng_0_engtype_3D，
+// 适配器内存 / 上限形如 luid_0x0000_0x0000_phys_0。截到 luid 开头即适配器键。
+std::wstring adapterKey(const std::wstring& name) {
+  size_t luid = name.find(L"luid_");
+  if (luid == std::wstring::npos) return name;
+  size_t tail = name.find(L"_eng_", luid);
+  if (tail == std::wstring::npos) return name.substr(luid);
+  return name.substr(luid, tail - luid);
 }
 
 }  // namespace
@@ -152,25 +157,156 @@ Collector::~Collector() {
   if (gpuQuery_) PdhCloseQuery((PDH_HQUERY)gpuQuery_);
 }
 
-void Collector::initialize() {
-  // GPU 探测只负责「认硬件 + 打开计数器」，判定留到统一预热之后
+// 追加一条记录：只打开文件一次，空文件时补 BOM + 表头，然后写正文。
+// 不长期持有句柄：日志文件随时可以被分析脚本或用户移动/删除/归档。
+bool Collector::appendRecord(const std::wstring& path, const std::wstring& header,
+                             const std::wstring& line) {
+  HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA | GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+
+  LARGE_INTEGER size = {};
+  bool empty = !GetFileSizeEx(file, &size) || size.QuadPart == 0;
+  DWORD written = 0;
+  bool ok = true;
+  if (empty) {
+    const char bom[3] = {(char)0xEF, (char)0xBB, (char)0xBF};
+    ok = WriteFile(file, bom, 3, &written, nullptr) && written == 3;
+    if (ok) {
+      std::string text = toUtf8(header + L"\r\n");
+      ok = WriteFile(file, text.data(), (DWORD)text.size(), &written, nullptr) &&
+           written == (DWORD)text.size();
+    }
+  }
+  if (ok) {
+    std::string text = toUtf8(line);
+    ok = WriteFile(file, text.data(), (DWORD)text.size(), &written, nullptr) &&
+         written == (DWORD)text.size();
+  }
+  CloseHandle(file);
+  return ok;
+}
+
+// 只保留 30 天内的 perf_*.txt；按每 10 秒一行算，一天约 8600 行，不清理会无限长
+void Collector::purgeOldLogs() {
+  const ULONGLONG kKeep = 30ULL * 24ULL * 3600ULL * 10000000ULL;
+  WIN32_FIND_DATAW fd = {};
+  HANDLE find = FindFirstFileW((logDir_ + L"\\perf_*.txt").c_str(), &fd);
+  if (find == INVALID_HANDLE_VALUE) return;
+
+  FILETIME nowFt = {};
+  GetSystemTimeAsFileTime(&nowFt);
+  ULARGE_INTEGER now;
+  now.LowPart = nowFt.dwLowDateTime;
+  now.HighPart = nowFt.dwHighDateTime;
+
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    ULARGE_INTEGER written;
+    written.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+    written.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+    if (now.QuadPart > written.QuadPart && now.QuadPart - written.QuadPart > kKeep) {
+      DeleteFileW((logDir_ + L"\\" + fd.cFileName).c_str());
+    }
+  } while (FindNextFileW(find, &fd));
+  FindClose(find);
+}
+
+// 只做不阻塞的部分：GPU 探测、打开计数器、采第一帧、建立 CPU 基线。
+void Collector::begin() {
+  purgeOldLogs();
   probeGpu();
 
-  // 磁盘 / GPU 的速率计数器都要两帧才有值：一起采一次，等 300ms 再采第二次
   if (openDiskQuery()) {
     PdhCollectQueryData((PDH_HQUERY)diskQuery_);
   }
   if (gpuQuery_) PdhCollectQueryData((PDH_HQUERY)gpuQuery_);
-  Sleep(300);
-  readDisk();  // 首次磁盘采样（内部再采一次，300ms 间隔的速率值有效）
+
+  readCpu();
+  readMemory();
+}
+
+// 350ms 后补齐第二帧：磁盘速率、GPU 利用率/显存在两帧之后才成立。
+void Collector::finishPriming() {
+  readDisk();  // 内部再采一次，与首帧间隔 ≥350ms，速率值有效
   if (gpuQuery_) {
     PdhCollectQueryData((PDH_HQUERY)gpuQuery_);
     evaluateGpuState();
   }
-
-  // CPU 差值预热（旧版 Get-CpuPercent 调一次建立基线）
   readCpu();
+}
+
+// 睡眠/唤醒：PDH 计数器与差值基线都跨越了睡眠间隔，醒来第一拍会算出跨睡眠的均值，
+// 所以全部丢弃重建，宁可先显示一拍「—」
+void Collector::onResume() {
+  prevCpuTotal_ = 0;
+  prevCpuIdle_ = 0;
+  cpuPrimed_ = false;
+
+  prevRx_ = 0;
+  prevTx_ = 0;
+  netPrimed_ = false;
+  prevNetQpc_ = LARGE_INTEGER{};
+
+  if (diskQuery_) {
+    PdhCloseQuery((PDH_HQUERY)diskQuery_);
+    diskQuery_ = nullptr;
+    diskPct_ = nullptr;
+    diskIdle_ = nullptr;
+    diskRead_ = nullptr;
+    diskWrite_ = nullptr;
+  }
+  if (openDiskQuery()) {
+    PdhCollectQueryData((PDH_HQUERY)diskQuery_);  // 只建基线
+  }
+  metrics_.hasDisk = false;
+
+  if (gpuQuery_) {
+    PdhCloseQuery((PDH_HQUERY)gpuQuery_);
+    gpuQuery_ = nullptr;
+    gpuEngine_ = nullptr;
+    gpuAdapterMem_ = nullptr;
+    gpuAdapterLimit_ = nullptr;
+  }
+  gpuFailCount_ = 0;
+  metrics_.hasGpuUtil = false;
+  metrics_.hasGpuMem = false;
+  if (metrics_.gpuState != GpuNoDriver) {
+    // 下一次 GPU 采样会重新 probeGpu（state 非 NoDriver 即走探测分支）
+    metrics_.gpuState = GpuInit;
+    metrics_.gpuMsg = L"恢复中…";
+  }
+
+  metrics_.hasCpu = false;
+  metrics_.hasNet = false;
+  readCpu();  // 建立新的差值基线
   readMemory();
+  readNetwork();
+}
+
+bool Collector::fetchItems(void* counter, std::vector<BYTE>& buf, void** items, DWORD* count) {
+  if (!counter) return false;
+
+  DWORD size = 0;
+  DWORD n = 0;
+  PDH_STATUS status =
+      PdhGetFormattedCounterArrayW((PDH_HCOUNTER)counter, PDH_FMT_DOUBLE, &size, &n, nullptr);
+  if (status != (PDH_STATUS)PDH_MORE_DATA && status != (PDH_STATUS)ERROR_SUCCESS) return false;
+  if (size == 0 || n == 0) return false;
+
+  // 缓冲区复用；实例数增长时只扩容不重建
+  if (buf.size() < size) buf.resize(size);
+  DWORD capacity = (DWORD)buf.size();
+  n = 0;
+  status = PdhGetFormattedCounterArrayW((PDH_HCOUNTER)counter, PDH_FMT_DOUBLE, &capacity, &n,
+                                        (PDH_FMT_COUNTERVALUE_ITEM_W*)buf.data());
+  // 两轮之间实例数暴涨时 PDH 会回 PDH_MORE_DATA，交给下一拍再取
+  if (status != (PDH_STATUS)ERROR_SUCCESS) return false;
+
+  *items = buf.data();
+  *count = n;
+  return true;
 }
 
 bool Collector::openDiskQuery() {
@@ -178,9 +314,10 @@ bool Collector::openDiskQuery() {
   if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) return false;
 
   PDH_HCOUNTER pct = nullptr;
+  PDH_HCOUNTER idle = nullptr;
   PDH_HCOUNTER read = nullptr;
   PDH_HCOUNTER write = nullptr;
-  bool ok = PdhAddEnglishCounterW(query, L"\\PhysicalDisk(_Total)\\% Disk Time", 0, &pct) ==
+  bool ok = PdhAddEnglishCounterW(query, L"\\PhysicalDisk(_Total)\\% Idle Time", 0, &idle) ==
                 ERROR_SUCCESS &&
             PdhAddEnglishCounterW(query, L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec", 0, &read) ==
                 ERROR_SUCCESS &&
@@ -190,8 +327,13 @@ bool Collector::openDiskQuery() {
     PdhCloseQuery(query);
     return false;
   }
+  // 备用计数器：% Idle Time 缺失时才退回 % Disk Time
+  bool hasPct =
+      PdhAddEnglishCounterW(query, L"\\PhysicalDisk(_Total)\\% Disk Time", 0, &pct) == ERROR_SUCCESS;
+
   diskQuery_ = query;
-  diskPct_ = pct;
+  diskPct_ = hasPct ? pct : nullptr;
+  diskIdle_ = idle;
   diskRead_ = read;
   diskWrite_ = write;
   return true;
@@ -203,11 +345,16 @@ bool Collector::openGpuQuery() {
 
   PDH_HCOUNTER engine = nullptr;
   PDH_HCOUNTER memory = nullptr;
+  PDH_HCOUNTER limit = nullptr;
   bool ok = PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &engine) ==
             ERROR_SUCCESS;
   // 显存计数器缺失不影响利用率显示
   bool hasMemory =
       PdhAddEnglishCounterW(query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &memory) ==
+      ERROR_SUCCESS;
+  // Dedicated Limit 用来把「已用显存」和「总量」按 luid 配对，多显卡时才不会张冠李戴
+  bool hasLimit =
+      PdhAddEnglishCounterW(query, L"\\GPU Adapter Memory(*)\\Dedicated Limit", 0, &limit) ==
       ERROR_SUCCESS;
   if (!ok) {
     PdhCloseQuery(query);
@@ -216,6 +363,7 @@ bool Collector::openGpuQuery() {
   gpuQuery_ = query;
   gpuEngine_ = engine;
   gpuAdapterMem_ = hasMemory ? memory : nullptr;
+  gpuAdapterLimit_ = hasLimit ? limit : nullptr;
   return true;
 }
 
@@ -306,8 +454,7 @@ void Collector::probeGpu() {
     return;
   }
   metrics_.gpuTotalBytes = total;
-  // 先按「读不到」处理，等两帧之后的 evaluateGpuState 判定；窗口创建在 initialize 之后，
-  // 所以用户看不到这个中间态
+  // 先按「读不到」处理，等两帧之后的 evaluateGpuState 判定
   metrics_.gpuState = GpuReadFail;
   metrics_.gpuMsg = L"不可用（驱动已装，无计数器数据）";
   PdhCollectQueryData((PDH_HQUERY)gpuQuery_);
@@ -325,29 +472,13 @@ void Collector::evaluateGpuState() {
   }
 }
 
-// \GPU Engine(*)\Utilization Percentage 的实例名以 _engtype_3D 结尾；
-// 一次采集后即使数值尚未成形，实例本身也已经列出，因此可以只看名字。
+// 判定 GPU 计数器是否真的有数据：实例表里出现任意引擎即算数（旧版只认 3D，
+// 没装 3D 引擎的机器会误判成 readfail）
 bool Collector::gpuInstancesPresent() {
-  if (!gpuEngine_) return false;
-
-  DWORD size = 0;
+  void* raw = nullptr;
   DWORD count = 0;
-  PDH_STATUS status = PdhGetFormattedCounterArrayW((PDH_HCOUNTER)gpuEngine_, PDH_FMT_DOUBLE, &size,
-                                                   &count, nullptr);
-  if (status != (PDH_STATUS)PDH_MORE_DATA && status != (PDH_STATUS)ERROR_SUCCESS) return false;
-  if (size == 0 || count == 0) return false;
-
-  std::vector<BYTE> buffer(size);
-  PDH_FMT_COUNTERVALUE_ITEM_W* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)buffer.data();
-  status = PdhGetFormattedCounterArrayW((PDH_HCOUNTER)gpuEngine_, PDH_FMT_DOUBLE, &size, &count,
-                                        items);
-  if (status != (PDH_STATUS)ERROR_SUCCESS) return false;
-
-  for (DWORD i = 0; i < count; i++) {
-    const std::wstring name = items[i].szName ? items[i].szName : L"";
-    if (endsWith(name, L"_engtype_3D")) return true;
-  }
-  return false;
+  if (!fetchItems(gpuEngine_, gpuEngineBuf_, &raw, &count)) return false;
+  return count > 0;
 }
 
 void Collector::readCpu() {
@@ -404,12 +535,14 @@ void Collector::readDisk(bool collect) {
   }
   if (collect) PdhCollectQueryData((PDH_HQUERY)diskQuery_);
 
+  PDH_FMT_COUNTERVALUE idle = {};
   PDH_FMT_COUNTERVALUE pct = {};
   PDH_FMT_COUNTERVALUE read = {};
   PDH_FMT_COUNTERVALUE write = {};
-  bool ok = PdhGetFormattedCounterValue((PDH_HCOUNTER)diskPct_, PDH_FMT_DOUBLE, nullptr, &pct) ==
-                ERROR_SUCCESS &&
-            PdhGetFormattedCounterValue((PDH_HCOUNTER)diskRead_, PDH_FMT_DOUBLE, nullptr, &read) ==
+  bool idleOk = diskIdle_ && PdhGetFormattedCounterValue((PDH_HCOUNTER)diskIdle_, PDH_FMT_DOUBLE,
+                                                         nullptr, &idle) == ERROR_SUCCESS;
+
+  bool ok = PdhGetFormattedCounterValue((PDH_HCOUNTER)diskRead_, PDH_FMT_DOUBLE, nullptr, &read) ==
                 ERROR_SUCCESS &&
             PdhGetFormattedCounterValue((PDH_HCOUNTER)diskWrite_, PDH_FMT_DOUBLE, nullptr,
                                         &write) == ERROR_SUCCESS;
@@ -420,12 +553,25 @@ void Collector::readDisk(bool collect) {
     logError(L"disk", L"读取 PhysicalDisk(_Total) 计数器失败");
     return;
   }
-  if (pct.CStatus != PDH_CSTATUS_VALID_DATA) {
+
+  // 用「100 − 空闲」算占用：% Disk Time 在多队列 SSD 上会超过 100，旧版钳成 100 是假满。
+  double percent = 0.0;
+  bool hasPercent = false;
+  if (idleOk && idle.CStatus == PDH_CSTATUS_VALID_DATA) {
+    percent = 100.0 - idle.doubleValue;
+    hasPercent = true;
+  } else if (diskPct_ &&
+             PdhGetFormattedCounterValue((PDH_HCOUNTER)diskPct_, PDH_FMT_DOUBLE, nullptr, &pct) ==
+                 ERROR_SUCCESS &&
+             pct.CStatus == PDH_CSTATUS_VALID_DATA) {
+    percent = pct.doubleValue;
+    hasPercent = true;
+  }
+  if (!hasPercent) {
     metrics_.hasDisk = false;
     return;
   }
 
-  double percent = pct.doubleValue;
   if (percent < 0.0) percent = 0.0;
   if (percent > 100.0) percent = 100.0;
   metrics_.diskPct = percent;
@@ -447,7 +593,10 @@ void Collector::readNetwork() {
   for (ULONG i = 0; i < table->NumEntries; i++) {
     const MIB_IF_ROW2& row = table->Table[i];
     if (row.OperStatus != IfOperStatusUp) continue;
-    if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    // 只算物理网卡：ZeroTier / VPN / Hyper-V vSwitch / Teredo 都是虚拟接口，
+    // 算进来会和物理网卡重复计一遍流量
+    if (!row.InterfaceAndOperStatusFlags.HardwareInterface) continue;
+    if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL) continue;
     rx += row.InOctets;
     tx += row.OutOctets;
   }
@@ -481,33 +630,26 @@ void Collector::readNetwork() {
 double Collector::readGpuUtil() {
   if (!gpuEngine_) return -1.0;
 
-  DWORD size = 0;
+  void* raw = nullptr;
   DWORD count = 0;
-  PDH_STATUS status = PdhGetFormattedCounterArrayW((PDH_HCOUNTER)gpuEngine_, PDH_FMT_DOUBLE, &size,
-                                                   &count, nullptr);
-  if (status != (PDH_STATUS)PDH_MORE_DATA && status != (PDH_STATUS)ERROR_SUCCESS) return -1.0;
-  if (size == 0 || count == 0) return -1.0;
+  if (!fetchItems(gpuEngine_, gpuEngineBuf_, &raw, &count)) return -1.0;
 
-  std::vector<BYTE> buffer(size);
-  PDH_FMT_COUNTERVALUE_ITEM_W* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)buffer.data();
-  status = PdhGetFormattedCounterArrayW((PDH_HCOUNTER)gpuEngine_, PDH_FMT_DOUBLE, &size, &count,
-                                        items);
-  if (status != ERROR_SUCCESS) return -1.0;
-
-  // 同一物理引擎下按进程拆分，先按 (luid, eng) 求和，再取各引擎最大值
+  PDH_FMT_COUNTERVALUE_ITEM_W* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)raw;
+  // 同一物理引擎下按进程拆分，先按 (luid, eng) 求和，再取各引擎最大值。
+  // 不再只认 _engtype_3D：解码/编码（video codec）、copy、compute 满载时 GPU 也是忙的，
+  // 否则看视频、剪映导出、跑 GPU 计算都会显示接近 0%。
   std::vector<std::wstring> keys;
   std::vector<double> sums;
   bool any = false;
   for (DWORD i = 0; i < count; i++) {
     if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA) continue;
     const std::wstring name = items[i].szName ? items[i].szName : L"";
-    if (!endsWith(name, L"_engtype_3D")) continue;
 
     std::wstring key = name;
-    size_t luid = key.find(L"luid_");
-    if (luid != std::wstring::npos) {
-      size_t tail = key.rfind(L"_engtype_3D");
-      if (tail != std::wstring::npos && tail > luid) key = key.substr(luid, tail - luid);
+    size_t luid = name.find(L"luid_");
+    size_t type = name.rfind(L"_engtype_");
+    if (luid != std::wstring::npos && type != std::wstring::npos && type > luid) {
+      key = name.substr(luid, type - luid);
     }
 
     double value = items[i].FmtValue.doubleValue;
@@ -535,30 +677,67 @@ double Collector::readGpuUtil() {
   return maxValue;
 }
 
+// 读显存：返回 true 表示这次读取成功（0 MB 也是合法值，不再当失败），
+// 有 Dedicated Limit 时按 luid 与总量配对，显示的那块卡和它的总量一定同源。
 bool Collector::readGpuMem(double* usedMB) {
   *usedMB = 0.0;
   if (!gpuAdapterMem_) return false;
 
-  DWORD size = 0;
+  void* raw = nullptr;
   DWORD count = 0;
-  PDH_STATUS status = PdhGetFormattedCounterArrayW((PDH_HCOUNTER)gpuAdapterMem_, PDH_FMT_DOUBLE,
-                                                   &size, &count, nullptr);
-  if (status != (PDH_STATUS)PDH_MORE_DATA && status != (PDH_STATUS)ERROR_SUCCESS) return false;
-  if (size == 0 || count == 0) return false;
+  if (!fetchItems(gpuAdapterMem_, gpuMemBuf_, &raw, &count)) return false;
 
-  std::vector<BYTE> buffer(size);
-  PDH_FMT_COUNTERVALUE_ITEM_W* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)buffer.data();
-  status = PdhGetFormattedCounterArrayW((PDH_HCOUNTER)gpuAdapterMem_, PDH_FMT_DOUBLE, &size, &count,
-                                        items);
-  if (status != ERROR_SUCCESS) return false;
+  void* limitRaw = nullptr;
+  DWORD limitCount = 0;
+  bool hasLimit = fetchItems(gpuAdapterLimit_, gpuLimitBuf_, &limitRaw, &limitCount);
 
-  double best = 0.0;
+  struct Entry {
+    std::wstring key;
+    double used;
+    double limit;
+  };
+  std::vector<Entry> entries;
+
+  PDH_FMT_COUNTERVALUE_ITEM_W* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)raw;
+  bool anyValid = false;
   for (DWORD i = 0; i < count; i++) {
     if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA) continue;
-    if (items[i].FmtValue.doubleValue > best) best = items[i].FmtValue.doubleValue;
+    anyValid = true;
+    Entry entry;
+    entry.key = adapterKey(items[i].szName ? items[i].szName : L"");
+    entry.used = items[i].FmtValue.doubleValue;
+    entry.limit = 0.0;
+    entries.push_back(entry);
   }
-  if (best <= 0.0) return false;
-  *usedMB = best / kMB;
+  if (!anyValid) return false;
+
+  if (hasLimit) {
+    PDH_FMT_COUNTERVALUE_ITEM_W* limits = (PDH_FMT_COUNTERVALUE_ITEM_W*)limitRaw;
+    for (DWORD i = 0; i < limitCount; i++) {
+      if (limits[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA) continue;
+      std::wstring key = adapterKey(limits[i].szName ? limits[i].szName : L"");
+      for (auto& entry : entries) {
+        if (entry.key == key) {
+          entry.limit = limits[i].FmtValue.doubleValue;
+          break;
+        }
+      }
+    }
+  }
+
+  // 有上限就按上限选那块最大的卡（与注册表里取最大显存的口径一致），否则退回已用最大
+  size_t bestIndex = 0;
+  double bestScore = -1.0;
+  for (size_t i = 0; i < entries.size(); i++) {
+    double score = entries[i].limit > 0.0 ? entries[i].limit : entries[i].used;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIndex = i;
+    }
+  }
+
+  *usedMB = entries[bestIndex].used / kMB;
+  if (entries[bestIndex].limit > 0.0) metrics_.gpuTotalBytes = entries[bestIndex].limit;
   return true;
 }
 
@@ -567,38 +746,68 @@ void Collector::sample(int tick, bool skipDisk, bool skipGpu) {
   readMemory();
 
   if (!skipDisk) {
-    readDisk();
+    // 打开失败时每 30 秒重试一次：驱动/服务晚启动、计数器被重置后能自己恢复
+    if (!diskQuery_) {
+      if (tick > 0 && (tick % 30) == 0 && openDiskQuery()) {
+        PdhCollectQueryData((PDH_HQUERY)diskQuery_);  // 只建基线，速率下一拍才有
+        metrics_.hasDisk = false;
+      } else {
+        metrics_.hasDisk = false;
+      }
+    } else {
+      readDisk();
+    }
   }
 
   readNetwork();
 
-  // GPU 探测失败后每 5 秒重试一次：GPU 从空闲被唤醒、驱动重启后计数器实例会重新出现
-  if (metrics_.gpuState == GpuReadFail && tick > 0 && (tick % 5) == 2) {
+  // GPU 每 5 秒一拍：探测、判定、读值合并到同一次采集，不再一次 tick 采两遍
+  if (!skipGpu && metrics_.gpuState != GpuNoDriver) {
     if (!gpuQuery_) {
-      probeGpu();
-      if (gpuQuery_) evaluateGpuState();
+      probeGpu();  // 内部会采一帧
     } else {
       PdhCollectQueryData((PDH_HQUERY)gpuQuery_);
-      evaluateGpuState();
     }
-  }
 
-  if (!skipGpu && metrics_.gpuState == GpuOk) {
-    if (gpuQuery_) PdhCollectQueryData((PDH_HQUERY)gpuQuery_);
-    double util = readGpuUtil();
-    if (util >= 0.0) {
-      metrics_.gpuUtil = util;
-      metrics_.hasGpuUtil = true;
-    } else {
-      metrics_.hasGpuUtil = false;
-      logError(L"gpu", L"GPU 引擎计数器暂时读不到有效数据");
-    }
-    double used = 0.0;
-    if (readGpuMem(&used)) {
-      metrics_.gpuMemUsedMB = used;
-      metrics_.hasGpuMem = true;
-    } else {
-      metrics_.hasGpuMem = false;
+    bool wasOk = metrics_.gpuState == GpuOk;
+    if (!wasOk) evaluateGpuState();
+
+    if (metrics_.gpuState == GpuOk) {
+      if (!wasOk) {
+        // 刚恢复：这一帧只当基线，下一拍再读，避免闪一次「—」和一条假故障
+        metrics_.hasGpuUtil = false;
+        metrics_.hasGpuMem = false;
+        gpuFailCount_ = 0;
+        return;
+      }
+      double util = readGpuUtil();
+      if (util >= 0.0) {
+        metrics_.gpuUtil = util;
+        metrics_.hasGpuUtil = true;
+        gpuFailCount_ = 0;
+      } else {
+        // 单拍失效只记一笔，保留上一次的读数，避免界面每 5 秒闪一下「—」；
+        // 连续 3 拍都读不到才退回失败态，走复查路径，别永远卡在「ok + —」
+        gpuFailCount_++;
+        if (gpuFailCount_ >= 3) {
+          gpuFailCount_ = 0;
+          metrics_.gpuState = GpuReadFail;
+          metrics_.gpuMsg = L"不可用（计数器连续读取失败，复查中）";
+          metrics_.hasGpuUtil = false;
+          metrics_.hasGpuMem = false;
+        }
+        logError(L"gpu", L"GPU 引擎计数器暂时读不到有效数据");
+      }
+
+      if (metrics_.gpuState == GpuOk) {
+        double used = 0.0;
+        if (readGpuMem(&used)) {
+          metrics_.gpuMemUsedMB = used;
+          metrics_.hasGpuMem = true;
+        } else {
+          metrics_.hasGpuMem = false;
+        }
+      }
     }
   }
 }
@@ -632,20 +841,13 @@ bool Collector::writeRow(std::wstring* err) {
   line += L"," + gpuTotalMB;
   line += L"\r\n";
 
-  // 新建文件时先写表头（带 BOM），与旧版一致
-  bool needHeader = true;
-  WIN32_FILE_ATTRIBUTE_DATA attrs = {};
-  if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attrs)) {
-    needHeader = attrs.nFileSizeHigh == 0 && attrs.nFileSizeLow == 0;
+  // 跨天时补一次 30 天清理：常驻进程可能几周不重启，只在启动时清理等于没清
+  if (purgeDay_ != day) {
+    purgeDay_ = day;
+    purgeOldLogs();
   }
 
-  if (needHeader) {
-    if (!appendUtf8(path, std::wstring(kCsvHeader) + L"\r\n", true)) {
-      if (err) *err = L"无法创建日志文件 " + path;
-      return false;
-    }
-  }
-  if (!appendUtf8(path, line, false)) {
+  if (!appendRecord(path, kCsvHeader, line)) {
     if (err) *err = L"无法写入 " + path;
     return false;
   }

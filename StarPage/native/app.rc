@@ -2,3 +2,5 @@
 
 1 ICON "starpage.ico"
 1 RT_MANIFEST "app.manifest"
+PAGEBIN RCDATA "page.pack"
+W2LOADER RCDATA "w2loader.dll"

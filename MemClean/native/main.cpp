@@ -51,11 +51,19 @@ const UINT ID_TRAY_QUIT = 5;
 const UINT TIMER_SCHEDULE = 1;
 const UINT TIMER_WATCH = 2;
 const UINT TIMER_LINGER = 3;
+const UINT TIMER_RECYCLE = 4;
 
 const int kMinWidth = 540;
 const int kMinHeight = 750;
 const int kDefaultWidth = 580;
 const int kDefaultHeight = 812;
+
+// 定时清理的触发门槛：内存充足时不做无谓回收，清理后短时间内也不重复
+const int kSkipLoadThreshold = 55;       // 内存占用低于此值视为“没必要清”
+const double kSkipAvailableRatio = 0.45; // 可用内存高于总量的 45% 同样跳过
+const int kCooldownSeconds = 180;
+const UINT kSuspendDelayMs = 4000;       // 收进托盘后延迟挂起，避免快速开关白等一次 Resume
+const UINT kRecycleDelayMs = 30000;      // 隐藏超过 30 秒就彻底关闭 WebView2，只留环境对象
 
 HINSTANCE g_instance = nullptr;
 HWND g_window = nullptr;
@@ -76,6 +84,27 @@ std::string g_cleanDepth = "light";
 bool g_cleaning = false;
 
 std::atomic<bool> g_stopping{false};
+
+// 上一次清理完成的时刻，用于冷却判断
+std::chrono::steady_clock::time_point g_lastCleanAt;
+
+// 压力触发：内存持续高占用多久才动手，以及当前高占用从什么时候开始
+const int kPressureLoadThreshold = 85;   // 占用 ≥ 85% 才算“真的吃紧”
+const long long kPressureHoldMs = 30000; // 且要持续 30 秒，避开瞬时峰值（复制大文件、编译）
+bool g_pressureHolding = false;
+std::chrono::steady_clock::time_point g_pressureSince;
+
+// app.log 单独按 256 KB 滚动一份历史：定时检查与压力判断都会写，涨得比其它日志快
+void appendAppLog(const std::string& message) {
+  static const size_t kMaxBytes = 256 * 1024;
+  std::wstring file = qy::joinPath(mc::gPaths.logsDir, L"app.log");
+  if (qy::fileSize(file) > kMaxBytes) {
+    std::wstring backup = file + L".1";
+    DeleteFileW(backup.c_str());
+    MoveFileExW(file.c_str(), backup.c_str(), MOVEFILE_REPLACE_EXISTING);
+  }
+  qy::appendLog(mc::gPaths.logsDir, "app", message);
+}
 
 std::unique_ptr<mc::WebViewHost> g_view;
 
@@ -222,13 +251,46 @@ void trayBalloon(const std::wstring& title, const std::wstring& text, UINT timeo
 
 /* -------------------------------------------------------------- 窗口行为 */
 
+void ensureWebView();
+
+// 挂起期间页面不执行脚本，事件会丢：Resume 后按最近结果补一遍步骤状态与结果卡
+void resyncUi() {
+  if (!g_view || !g_lastResult.isObject()) return;
+  const mc::Json* items = g_lastResult.find("items");
+  if (items && items->isArray()) {
+    const std::vector<mc::Json>& list = items->items();
+    for (size_t index = 0; index < list.size(); ++index) {
+      mc::Json payload = mc::Json::object();
+      payload.set("index", static_cast<double>(index));
+      payload.set("status", list[index].strAt("status"));
+      payload.set("message", list[index].strAt("message"));
+      g_view->postEvent("step:done", payload);
+    }
+  }
+  mc::Json payload = mc::Json::object();
+  payload.set("result", g_lastResult);
+  payload.set("mode", g_cleanMode);
+  g_view->postEvent("clean:done", payload);
+}
+
 void showMainWindow() {
   if (!g_window) return;
+  KillTimer(g_window, TIMER_LINGER);
+  KillTimer(g_window, TIMER_RECYCLE);
   bool wasHidden = !IsWindowVisible(g_window);
   if (IsIconic(g_window)) ShowWindow(g_window, SW_RESTORE);
   ShowWindow(g_window, SW_SHOWNORMAL);
   SetForegroundWindow(g_window);
-  if (g_view) g_view->focusWebView();
+
+  bool wasSuspended = g_view && g_view->suspended();
+  ensureWebView();  // 隐藏太久时控制器已被关闭，这里按环境重建并重新加载页面
+  if (g_view) {
+    if (wasSuspended) {
+      g_view->setSuspended(false);
+      if (g_view->ready()) resyncUi();
+    }
+    g_view->focusWebView();
+  }
 
   // 材质窗口隐藏再显示时 DWM 需要一次重绘才会重新合成
   if (wasHidden) {
@@ -242,6 +304,9 @@ void showMainWindow() {
 void hideToTray() {
   if (!g_window) return;
   ShowWindow(g_window, SW_HIDE);
+  // 挂起 Delay：快速开关托盘不来回 Resume/TrySuspend；再久一点直接关掉浏览器进程
+  SetTimer(g_window, TIMER_LINGER, kSuspendDelayMs, nullptr);
+  SetTimer(g_window, TIMER_RECYCLE, kRecycleDelayMs, nullptr);
   if (!g_trayHintShown) {
     trayBalloon(L"内存清理", L"已最小化到托盘，定时清理继续在后台运行", 3000);
     g_trayHintShown = true;
@@ -261,6 +326,9 @@ void beginQuit() {
   removeTrayIcon();
   KillTimer(g_window, TIMER_SCHEDULE);
   KillTimer(g_window, TIMER_WATCH);
+  KillTimer(g_window, TIMER_LINGER);
+  KillTimer(g_window, TIMER_RECYCLE);
+  if (g_view) g_view->setSuspended(false);
   DestroyWindow(g_window);
 }
 
@@ -295,6 +363,11 @@ void startClean(const std::string& mode, const std::string& depth) {
   g_cleanMode = mode;
   g_cleanDepth = depth == "deep" ? "deep" : "light";
 
+  // 前台进程只在主线程取（工作线程拿到的可能是别的桌面），传给引擎让它别修剪
+  DWORD foregroundPid = 0;
+  HWND foreground = GetForegroundWindow();
+  if (foreground) GetWindowThreadProcessId(foreground, &foregroundPid);
+
   // 托盘 / 定时触发的清理也要让界面进入「正在清理」状态
   if (g_view) {
     mc::Json payload = mc::Json::object();
@@ -306,8 +379,9 @@ void startClean(const std::string& mode, const std::string& depth) {
   HWND window = g_window;
   std::string useDepth = g_cleanDepth;
   std::string useMode = mode;
-  std::thread([window, useDepth, useMode]() {
+  std::thread([window, useDepth, useMode, foregroundPid]() {
     mc::CleanCallbacks callbacks;
+    callbacks.foregroundPid = foregroundPid;
     callbacks.onStepStart = [window](int index) {
       if (g_stopping.load()) return;
       auto* message = new StepMessage{index, 0, "", ""};
@@ -332,6 +406,48 @@ void startClean(const std::string& mode, const std::string& depth) {
       delete payload;
     }
   }).detach();
+}
+
+/* --------------------------------------------------------------- 压力触发 */
+
+// 占用长时间居高不下时提前清一次：间隔设置只当最小间隔，到点没清理也不硬等；
+// 只在「定时清理」开着时生效，暂停/关闭后同样停手
+void checkPressure() {
+  if (g_cleaning) return;
+  int minutes = static_cast<int>(g_config.numAt("intervalMinutes", 0));
+  bool enabled = g_config.boolAt("enabled", false) && minutes > 0;
+  if (!enabled) {
+    g_pressureHolding = false;
+    return;
+  }
+
+  auto now = std::chrono::steady_clock::now();
+  auto sinceLast = now - g_lastCleanAt;
+  if (sinceLast < std::chrono::minutes(minutes)) {
+    g_pressureHolding = false;  // 间隔没到：这就是最小间隔
+    return;
+  }
+
+  mc::MemoryStatus status{};
+  if (!mc::memoryStatus(&status) || status.total <= 0) return;
+
+  if (status.load < kPressureLoadThreshold) {
+    g_pressureHolding = false;
+    return;
+  }
+  if (!g_pressureHolding) {
+    g_pressureHolding = true;
+    g_pressureSince = now;
+    return;
+  }
+  if (now - g_pressureSince < std::chrono::milliseconds(kPressureHoldMs)) return;
+
+  g_pressureHolding = false;
+  char buffer[160];
+  std::snprintf(buffer, sizeof(buffer), "pressure clean triggered load=%d avail=%.0fMB",
+                static_cast<int>(status.load), status.available / (1024.0 * 1024.0));
+  appendAppLog(buffer);
+  startClean("pressure", g_config.strAt("depth", "light"));
 }
 
 /* --------------------------------------------------------------- 请求分发 */
@@ -645,16 +761,60 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
 
     case WM_TIMER:
+      if (wParam == TIMER_LINGER) {
+        KillTimer(window, TIMER_LINGER);
+        // 只在窗口隐藏且没有清理在进行时挂起，避免步骤事件丢失
+        if (!IsWindowVisible(window) && !g_cleaning && g_view) {
+          g_view->setSuspended(true);
+        }
+        return 0;
+      }
+      if (wParam == TIMER_RECYCLE) {
+        KillTimer(window, TIMER_RECYCLE);
+        // 隐藏够久就彻底关掉 WebView2：一个清理工具自己常驻几百 MB 说不过去
+        if (!IsWindowVisible(window) && !g_cleaning && g_view && g_view->ready()) {
+          g_view->closeView();
+          char buffer[128];
+          std::snprintf(buffer, sizeof(buffer), "webview recycled after hidden %u ms",
+                        static_cast<unsigned>(kRecycleDelayMs));
+          appendAppLog(buffer);
+        }
+        return 0;
+      }
       if (wParam == TIMER_SCHEDULE) {
         if (g_cleaning) {
           // 上一次还没结束就顺延一轮，避免并发清理
           applySchedule(true);
           return 0;
         }
+
+        // 冷却：手动 / 托盘刚清过就不再重复
+        auto sinceLast = std::chrono::steady_clock::now() - g_lastCleanAt;
+        if (sinceLast < std::chrono::seconds(kCooldownSeconds)) {
+          applySchedule(true);
+          return 0;
+        }
+
+        // 内存充足时跳过：空跑一次 purge 只会把缓存丢掉，下次读盘更慢
+        mc::MemoryStatus status{};
+        if (mc::memoryStatus(&status) && status.total > 0 &&
+            status.load < kSkipLoadThreshold &&
+            status.available > status.total * kSkipAvailableRatio) {
+          char buffer[160];
+          std::snprintf(buffer, sizeof(buffer),
+                        "scheduled clean skipped load=%d avail=%.0fMB",
+                        status.load, status.available / (1024.0 * 1024.0));
+          appendAppLog(buffer);
+          applySchedule(true);
+          return 0;
+        }
+
         startClean("scheduled", g_config.strAt("depth", "light"));
         return 0;
       }
       if (wParam == TIMER_WATCH) {
+        // 每秒一次：先判压力，再看其它进程写的结果文件
+        checkPressure();
         // 静默清理（启动器卡片）由另一个进程写结果，这里轮询文件及时刷新
         if (g_cleaning) return 0;
         WIN32_FILE_ATTRIBUTE_DATA attributes{};
@@ -712,6 +872,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_APP_CLEAN_DONE: {
       std::unique_ptr<mc::Json> payload(reinterpret_cast<mc::Json*>(lParam));
       g_cleaning = false;
+      g_lastCleanAt = std::chrono::steady_clock::now();
       if (payload) {
         g_lastResult = *payload;
         g_displayedAt = g_lastResult.strAt("at");
@@ -722,12 +883,19 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
           g_view->postEvent("clean:done", message);
         }
         refreshTrayTip();
-        if (g_cleanMode == "scheduled" || g_cleanMode == "tray") {
-          std::wstring title = g_cleanMode == "scheduled" ? L"定时内存清理完成" : L"内存清理完成";
+        if (g_cleanMode == "scheduled" || g_cleanMode == "tray" || g_cleanMode == "pressure") {
+          std::wstring title = g_cleanMode == "scheduled"   ? L"定时内存清理完成"
+                               : g_cleanMode == "pressure" ? L"内存占用过高，已自动清理"
+                                                          : L"内存清理完成";
           trayBalloon(title, qy::toWide(mc::summaryText(g_lastResult)), 4000);
         }
       }
       applySchedule(true);
+      // 清理期间没有挂起（避免丢步骤事件），结束后如果仍在托盘里就补挂起 / 回收
+      if (!IsWindowVisible(g_window)) {
+        SetTimer(g_window, TIMER_LINGER, 2000, nullptr);
+        SetTimer(g_window, TIMER_RECYCLE, kRecycleDelayMs, nullptr);
+      }
       if (g_quitPending) {
         // 清理过程中点过退出：这一轮结束后才真正退出
         beginQuit();
@@ -841,6 +1009,47 @@ std::string buildBootScript() {
   return "window.__mcBoot=" + boot.dump(0) + ";";
 }
 
+/* ------------------------------------------------------- WebView2 生命周期 */
+
+// 控制器重建后子窗口要等一会才出现，边框命中测试统一在这里补挂
+void watchWebViewChild() {
+  std::thread([]() {
+    for (int i = 0; i < 60; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (g_view && g_view->childWindow()) break;
+    }
+    if (!g_stopping.load() && g_view && g_view->childWindow()) {
+      PostMessageW(g_window, WM_APP_ATTACH_CHILD, 0, 0);
+    }
+  }).detach();
+}
+
+// 保证有可用的 WebView：有环境时只重建控制器，连环境都没有才整套重来
+void ensureWebView() {
+  if (!g_view || g_view->ready()) return;
+
+  std::wstring error;
+  bool ok = false;
+  if (g_view->hasEnvironment()) {
+    ok = g_view->reopen(g_window, &error);
+  } else {
+    std::wstring cacheDir = qy::joinPath(mc::gPaths.dataDir, L"WebView2");
+    ok = g_view->start(g_window, mc::gPaths.pageDir, cacheDir, qy::toWide(buildBootScript()),
+                       &error);
+  }
+
+  if (!ok) {
+    appendAppLog(
+        "ensure webview failed: " + qy::toUtf8(error.empty() ? L"unknown" : error));
+    return;
+  }
+
+  RECT client{};
+  GetClientRect(g_window, &client);
+  g_view->setBounds(client.right - client.left, client.bottom - client.top);
+  watchWebViewChild();
+}
+
 /* ------------------------------------------------------------ 静默清理 */
 
 int runHeadlessClean(const std::wstring& reportPath, const std::string& depth) {
@@ -849,9 +1058,8 @@ int runHeadlessClean(const std::wstring& reportPath, const std::string& depth) {
   mc::Json result = mc::runCleanup(useDepth, mc::CleanCallbacks());
   mc::Json saved = mc::saveResult(result, "silent");
   if (!reportPath.empty()) mc::writeReport(reportPath, saved);
-  qy::appendLog(mc::gPaths.logsDir, "app",
-                "headless clean depth=" + useDepth + " delta=" +
-                    std::to_string(static_cast<long long>(saved.numAt("delta", 0))));
+  appendAppLog("headless clean depth=" + useDepth + " delta=" +
+               std::to_string(static_cast<long long>(saved.numAt("delta", 0))));
   return 0;
 }
 
@@ -910,8 +1118,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
       g_singleMutex = CreateMutexW(nullptr, TRUE, name);
       if (!g_singleMutex) continue;
       alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
-      qy::appendLog(mc::gPaths.logsDir, "app",
-                    std::string("single instance mutex=") + qy::toUtf8(name));
+      appendAppLog(std::string("single instance mutex=") + qy::toUtf8(name));
       break;
     }
   }
@@ -929,8 +1136,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   g_lastResult = mc::loadLastResult();
   if (g_lastResult.isObject()) g_displayedAt = g_lastResult.strAt("at");
 
-  qy::appendLog(mc::gPaths.logsDir, "app",
-                "start native build, appDir=" + qy::toUtf8(mc::gPaths.appDir));
+  appendAppLog("start native build, appDir=" + qy::toUtf8(mc::gPaths.appDir));
 
   g_window = createMainWindow(instance);
   if (!g_window) return 1;
@@ -957,13 +1163,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   g_view->setBounds(client.right - client.left, client.bottom - client.top);
 
   // WebView2 子窗口要等控制器创建完成后才存在，延迟挂接边框命中测试
-  std::thread([]() {
-    for (int i = 0; i < 60; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      if (g_view && g_view->childWindow()) break;
-    }
-    if (!g_stopping.load()) PostMessageW(g_window, WM_APP_ATTACH_CHILD, 0, 0);
-  }).detach();
+  watchWebViewChild();
 
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0)) {

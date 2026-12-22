@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <set>
 
 #include "starpage.h"
@@ -13,6 +15,13 @@
 namespace sp {
 
 namespace {
+
+/** 当前时间的 epoch 毫秒，用来和页面的 note.updatedAt 直接比较 */
+double wallMs() {
+  return static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count());
+}
 
 std::string trim(const std::string& text) {
   size_t start = 0;
@@ -77,6 +86,37 @@ std::string describeWinHttpError(DWORD code) {
   }
 }
 
+/* ----------------------------------------------------------- 连接复用
+   以前每个请求都 WinHttpOpen → 连接 → TLS → 全关，健康检查 15 秒一轮时
+   握手开销比请求本身还大。这里按线程缓存会话与连接：工作线程（推送 / 健康 /
+   附件上传）长期复用同一条 keep-alive 连接，登录等一次性任务线程退出时由
+   thread_local 析构自动关闭，不泄漏句柄。 */
+struct ThreadHttp {
+  HINTERNET session = nullptr;
+  HINTERNET connection = nullptr;
+  std::wstring host;
+  INTERNET_PORT port = 0;
+
+  ~ThreadHttp() {
+    if (connection) WinHttpCloseHandle(connection);
+    if (session) WinHttpCloseHandle(session);
+  }
+};
+
+ThreadHttp& threadHttp() {
+  thread_local ThreadHttp http;
+  return http;
+}
+
+void dropConnection(ThreadHttp& http) {
+  if (http.connection) {
+    WinHttpCloseHandle(http.connection);
+    http.connection = nullptr;
+  }
+  http.host.clear();
+  http.port = 0;
+}
+
 HttpResult performRequest(const std::wstring& method, const std::wstring& url,
                           const std::vector<std::pair<std::wstring, std::wstring>>& headers,
                           const std::string* body, int timeoutMs) {
@@ -92,20 +132,31 @@ HttpResult performRequest(const std::wstring& method, const std::wstring& url,
     return result;
   }
 
-  HINTERNET session = WinHttpOpen(L"StarPage/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!session) {
-    result.error = describeWinHttpError(GetLastError());
-    return result;
+  ThreadHttp& http = threadHttp();
+  if (!http.session) {
+    http.session = WinHttpOpen(L"StarPage/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!http.session) {
+      result.error = describeWinHttpError(GetLastError());
+      return result;
+    }
+    WinHttpSetTimeouts(http.session, 15000, 15000, 15000, 15000);
   }
-  WinHttpSetTimeouts(session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+  // 会话是本线程独占的，连接超时按本次调用的预算重设：健康检查 4 秒，
+  // 不能沿用推送的 20 秒，否则离线时工作线程会被连接等待拖住
+  WinHttpSetTimeouts(http.session, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
   std::wstring host(components.lpszHostName, components.dwHostNameLength);
-  HINTERNET connection = WinHttpConnect(session, host.c_str(), components.nPort, 0);
-  if (!connection) {
-    result.error = describeWinHttpError(GetLastError());
-    WinHttpCloseHandle(session);
-    return result;
+  INTERNET_PORT port = components.nPort;
+  if (!http.connection || http.host != host || http.port != port) {
+    dropConnection(http);
+    http.connection = WinHttpConnect(http.session, host.c_str(), port, 0);
+    if (!http.connection) {
+      result.error = describeWinHttpError(GetLastError());
+      return result;
+    }
+    http.host = host;
+    http.port = port;
   }
 
   std::wstring path(components.lpszUrlPath, components.dwUrlPathLength);
@@ -114,14 +165,15 @@ HttpResult performRequest(const std::wstring& method, const std::wstring& url,
   }
 
   DWORD flags = components.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
-  HINTERNET request = WinHttpOpenRequest(connection, method.c_str(), path.c_str(), nullptr,
+  HINTERNET request = WinHttpOpenRequest(http.connection, method.c_str(), path.c_str(), nullptr,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!request) {
     result.error = describeWinHttpError(GetLastError());
-    WinHttpCloseHandle(connection);
-    WinHttpCloseHandle(session);
+    dropConnection(http);
     return result;
   }
+  // 超时挂在请求句柄上，复用同一条连接也能按调用方要求调整
+  WinHttpSetTimeouts(request, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
 
   for (const auto& header : headers) {
     std::wstring line = header.first + L": " + header.second;
@@ -137,8 +189,8 @@ HttpResult performRequest(const std::wstring& method, const std::wstring& url,
   if (!sent || !WinHttpReceiveResponse(request, nullptr)) {
     result.error = describeWinHttpError(GetLastError());
     WinHttpCloseHandle(request);
-    WinHttpCloseHandle(connection);
-    WinHttpCloseHandle(session);
+    // 服务端把空闲连接关了 / 网络中断：丢掉这条连接，下次调用重新握手
+    dropConnection(http);
     return result;
   }
 
@@ -163,9 +215,7 @@ HttpResult performRequest(const std::wstring& method, const std::wstring& url,
   }
   result.body = data;
 
-  WinHttpCloseHandle(request);
-  WinHttpCloseHandle(connection);
-  WinHttpCloseHandle(session);
+  WinHttpCloseHandle(request);  // 连接与会话留给本线程后续请求复用
   return result;
 }
 
@@ -193,10 +243,12 @@ void App::updateConfig(const Json& patch) {
     if (patch.has("account")) account_ = patch.strAt("account");
     if (patch.has("revision")) revision_ = patch.numAt("revision", revision_);
     if (patch.has("pending")) pending_ = patch.boolAt("pending", pending_);
+    if (patch.has("lastSync")) lastSyncAt_ = patch.numAt("lastSync", lastSyncAt_);
     config.set("server", server_);
     config.set("account", account_);
     config.set("revision", revision_);
     config.set("pending", pending_);
+    config.set("lastSync", lastSyncAt_);
   }
   {
     std::lock_guard<std::mutex> lock(configFileMutex_);
@@ -252,6 +304,12 @@ bool App::serverRequest(const std::wstring& method, const std::string& path,
 
 Json App::login(const Json& payload) {
   Json result = Json::object();
+  // 登录全过程都算换库窗口：期间到达的保存请求一律作废，避免旧账号内容写进新账号目录
+  switching_.store(true);
+  struct SwitchReset {
+    std::atomic<bool>* flag;
+    ~SwitchReset() { flag->store(false); }
+  } switchReset{&switching_};
 
   std::string accountArg = trim(payload.strAt("account"));
   std::string serverArg = stripTrailingSlash(trim(payload.strAt("server")));
@@ -295,6 +353,9 @@ Json App::login(const Json& payload) {
     return result;
   }
 
+  // 换库窗口：账号一改，storeFile()/attachDir() 指向新账号目录；此时若有保存线程插进来，
+  // 旧账号的笔记就会被写进新账号文件。整个换库过程独占 saveMutex_。
+  std::lock_guard<std::recursive_mutex> switchLock(saveMutex_);
   std::string logged = data.strAt("account", accountArg);
   Json patch = Json::object();
   patch.set("server", serverArg);
@@ -337,8 +398,16 @@ Json App::login(const Json& payload) {
     return result;
   }
   setSettingsMirror(*normalized.find("settings"));
+  // 登录成功即视为完成一次同步：之后收到的远端删除，只对「这次之前」的内容生效
+  {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    lastSyncAt_ = wallMs();
+  }
+  Json syncPatch = Json::object();
+  syncPatch.set("lastSync", lastSyncAt_);
+  updateConfig(syncPatch);
 
-  // 首次入库时，把旧本地附件一并搬进该账号目录并上传
+  // 首次入库时，把旧本地附件一并搬进该账号目录并排进上传队列
   if (seeded) {
     std::wstring legacy = qy::joinPath(qy::joinPath(dataDir_, L"attachments"), L"_local");
     std::wstring target = attachDir();
@@ -348,11 +417,24 @@ Json App::login(const Json& payload) {
       std::wstring dst = qy::joinPath(target, qy::toWide(name));
       if (!qy::fileExists(dst)) CopyFileW(path.c_str(), dst.c_str(), FALSE);
       std::vector<unsigned char> bytes;
-      if (qy::readFileBytes(dst, &bytes)) uploadAttachment(name, bytes);
+      if (!qy::readFileBytes(dst, &bytes)) continue;
+      // 也走队列，别让「首次登录」被几十张图的上传卡住
+      {
+        std::lock_guard<std::mutex> lock(uploadMutex_);
+        if (uploadQueue_.size() < 16)
+          uploadQueue_.push_back(PendingUpload{name, std::move(bytes), 0, 0.0});
+      }
     }
+    workerSignal_.notify_all();
   }
 
-  pullAttachments();
+  // 附件补下不在这里同步跑：图片多时会把「进入星页」拖住几十秒，
+  // 交给工作线程后台拉，登录先返回界面。
+  {
+    std::lock_guard<std::mutex> lock(workerMutex_);
+    attachmentsDue_ = true;
+  }
+  workerSignal_.notify_all();
 
   result.set("ok", true);
   result.set("store", normalized);
@@ -386,15 +468,44 @@ Json App::logout() {
 
 /* ---------------------------------------------------------------- 推送 */
 
+namespace {
+Json findNote(const Json& notes, const std::string& id) {
+  if (!notes.isArray()) return Json();
+  for (const auto& note : notes.items()) {
+    if (note.isObject() && note.strAt("id") == id) return note;
+  }
+  return Json();
+}
+
+void backupRemote(const std::wstring& dataDir, const std::string& account, const Json& remote,
+                  double revision) {
+  std::wstring dir = qy::joinPath(dataDir, L"conflicts");
+  qy::ensureDir(dir);
+  char suffix[64];
+  std::snprintf(suffix, sizeof(suffix), "-%lld-r%.0f", static_cast<long long>(std::time(nullptr)),
+                revision);
+  std::wstring file =
+      qy::joinPath(dir, qy::toWide(encodeUriComponent(account) + suffix + ".json"));
+  qy::writeTextFile(file, remote.dump(2));
+  qy::appendLog(qy::joinPath(dataDir, L"logs"), "cloud", "conflict backup: " + qy::toUtf8(file));
+}
+}  // namespace
+
+/**
+ * 增量推送：只提交本机改动过的笔记 + 删除名单 + 元信息，服务端按 id 合并。
+ * force（用户点「立即同步」）仍走整库 PUT /api/store，语义和一键覆盖保持一致。
+ */
 bool App::pushStore(bool force, Json* result) {
   std::string account;
   std::string server;
   double baseRevision = 0;
+  bool wasPending = false;
   {
     std::lock_guard<std::mutex> lock(configMutex_);
     account = account_;
     server = server_;
     baseRevision = revision_;
+    wasPending = pending_;
     if (account.empty()) {
       if (result) {
         Json failure = Json::object();
@@ -417,24 +528,106 @@ bool App::pushStore(bool force, Json* result) {
   }
 
   Json store = readStoreFile();
+  Json notesAll = store.find("notes") ? *store.find("notes") : Json::array();
+
+  // 本次要推的增量
+  Json changedNotes = Json::array();
+  Json deletedIds = Json::array();
+  bool metaDirty = false;
+  {
+    std::lock_guard<std::mutex> lock(pushMutex_);
+    metaDirty = pushMetaDirty_;
+    for (const auto& id : pushDirty_) {
+      Json note = findNote(notesAll, id);
+      if (note.isObject()) changedNotes.push(note);
+    }
+    for (const auto& id : pushDeleted_) deletedIds.push(id);
+  }
+
+  bool empty = changedNotes.items().empty() && deletedIds.items().empty() && !metaDirty;
+  bool useFull = force;
+  // 上次退出前没来得及推完（pending 为真、但内存里的差异队列已随进程消失）：
+  // 别清 pending，也别用整库 PUT（那是覆盖，会把服务器上本机没有的笔记冲掉），
+  // 改成把所有本机笔记按增量接口补推一次，服务端按 id 合并。
+  if (empty && wasPending) {
+    for (const auto& note : notesAll.items()) {
+      if (note.isObject() && !note.strAt("id").empty()) changedNotes.push(note);
+    }
+    metaDirty = true;
+    empty = changedNotes.items().empty();
+  }
+  if (empty && !useFull) {
+    // 没有任何待推送改动：不要为了省事把整库再传一遍
+    {
+      std::lock_guard<std::mutex> lock(configMutex_);
+      online_ = true;
+      pending_ = false;
+      pushing_ = false;
+      lastSyncAt_ = wallMs();
+    }
+    Json patch = Json::object();
+    patch.set("pending", false);
+    patch.set("lastSync", lastSyncAt_);
+    updateConfig(patch);
+    if (result) {
+      Json ok = Json::object();
+      ok.set("ok", true);
+      ok.set("unchanged", true);
+      *result = ok;
+    }
+    return true;
+  }
+
   Json body = Json::object();
-  body.set("store", store);
   body.set("baseRevision", baseRevision);
   body.set("force", force);
 
+  if (useFull) {
+    body.set("store", store);
+  } else {
+    Json meta = Json::object();
+    for (const char* key : {"activeId", "mode", "theme", "glow", "themeBg", "settings", "view"}) {
+      const Json* value = store.find(key);
+      if (value) meta.set(std::string(key), *value);
+    }
+    body.set("notes", changedNotes);
+    body.set("deleted", deletedIds);
+    body.set("meta", meta);
+  }
+
   // 正文里仍在引用的图片名单：服务器据此删掉已从笔记中移除的旧图
   Json attachments = Json::array();
-  const Json* notes = store.find("notes");
-  std::set<std::string> refs = referencedAttachments(notes ? *notes : Json());
+  std::set<std::string> refs = referencedAttachments(notesAll);
   for (const auto& name : refs) attachments.push(name);
   body.set("attachments", attachments);
 
   std::string text = body.dump(0);
-  HttpResult res = performRequest(L"PUT", qy::toWide(stripTrailingSlash(server) + "/api/store"),
-                                  {{L"X-Account", qy::toWide(account)}}, &text, 20000);
+  // 以「发出前」的保存序号为基准：请求在路上时用户又改了，回来就不能清队列
+  unsigned long long saveSeqBefore = uiSaves_.load();
+  std::wstring endpoint =
+      qy::toWide(stripTrailingSlash(server) + (useFull ? "/api/store" : "/api/notes"));
+  HttpResult res = performRequest(L"PUT", endpoint, {{L"X-Account", qy::toWide(account)}}, &text,
+                                  20000);
   Json response = Json::parse(res.body);
 
+  // 服务器还是老版本（没有 /api/notes）：整库 PUT 兜底，保证老服务端也能用
+  if (!useFull && (res.status == 404 || res.status == 405)) {
+    qy::appendLog(logsDir(), "cloud", "server lacks /api/notes, fallback to /api/store");
+    Json fallback = Json::object();
+    fallback.set("store", store);
+    fallback.set("baseRevision", baseRevision);
+    fallback.set("force", false);
+    fallback.set("attachments", attachments);
+    std::string fullText = fallback.dump(0);
+    res = performRequest(L"PUT", qy::toWide(stripTrailingSlash(server) + "/api/store"),
+                         {{L"X-Account", qy::toWide(account)}}, &fullText, 20000);
+    response = Json::parse(res.body);
+    useFull = true;
+  }
+
+  bool retry = false;
   bool ok = false;
+
   if (!res.error.empty()) {
     {
       std::lock_guard<std::mutex> lock(configMutex_);
@@ -451,6 +644,11 @@ bool App::pushStore(bool force, Json* result) {
       *result = failure;
     }
   } else if (res.status == 409) {
+    // 服务端版本更新：拉全量按 updatedAt 合并（本机较新的笔记保留并重新入队），
+    // 远端库另存一份到 data\conflicts 便于人工核对
+    std::string mergeError;
+    std::set<std::string> localWon;
+    bool merged = mergeRemote(&mergeError, &localWon);
     {
       std::lock_guard<std::mutex> lock(configMutex_);
       online_ = true;
@@ -461,11 +659,24 @@ bool App::pushStore(bool force, Json* result) {
     patch.set("pending", true);
     patch.set("revision", response.numAt("revision", 0));
     updateConfig(patch);
+
+    if (merged) {
+      {
+        std::lock_guard<std::mutex> lock(pushMutex_);
+        pushDirty_.clear();
+        pushDeleted_.clear();
+        pushMetaDirty_ = true;
+        for (const auto& id : localWon) pushDirty_.insert(id);
+      }
+      retry = true;  // 以服务端新版本为基准再推一次
+    }
+    qy::appendLog(logsDir(), "cloud",
+                  merged ? "conflict merged" : ("conflict merge failed: " + mergeError));
     if (result) {
       Json conflict = Json::object();
       conflict.set("ok", false);
       conflict.set("conflict", true);
-      conflict.set("store", objOrEmpty(response.find("store")));
+      conflict.set("merged", merged);
       *result = conflict;
     }
   } else if (!response.isObject() || !response.boolAt("ok", false)) {
@@ -486,21 +697,39 @@ bool App::pushStore(bool force, Json* result) {
       *result = failure;
     }
   } else {
+    double newRevision = 0;
     {
       std::lock_guard<std::mutex> lock(configMutex_);
       online_ = true;
       pending_ = false;
       revision_ = response.numAt("revision", revision_ + 1);
+      newRevision = revision_;
+      lastSyncAt_ = wallMs();
     }
     Json patch = Json::object();
     patch.set("pending", false);
-    patch.set("revision", response.numAt("revision", 0));
+    patch.set("revision", newRevision);
+    patch.set("lastSync", lastSyncAt_);
     updateConfig(patch);
+
+    // 推送期间若又发生了保存，就不要清空队列，下次再推（服务端按 id 合并，重复推无害）
+    if (uiSaves_.load() == saveSeqBefore) {
+      std::lock_guard<std::mutex> lock(pushMutex_);
+      for (const auto& note : changedNotes.items()) {
+        std::string id = note.strAt("id");
+        if (!id.empty()) pushDirty_.erase(id);
+      }
+      for (const auto& id : deletedIds.items()) {
+        if (id.isString()) pushDeleted_.erase(id.str());
+      }
+      if (!useFull) pushMetaDirty_ = false;
+    }
     ok = true;
     if (result) {
       Json success = Json::object();
       success.set("ok", true);
       success.set("revision", response.numAt("revision", 0));
+      success.set("notes", static_cast<double>(changedNotes.items().size()));
       *result = success;
     }
   }
@@ -509,7 +738,239 @@ bool App::pushStore(bool force, Json* result) {
     std::lock_guard<std::mutex> lock(configMutex_);
     pushing_ = false;
   }
+  if (retry) schedulePush(600);
   return ok;
+}
+
+/** 拉取服务器整库，按 updatedAt 做笔记级合并，写回本地并更新版本号 */
+bool App::mergeRemote(std::string* error, std::set<std::string>* localWon) {
+  std::string account;
+  std::string server;
+  {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    account = account_;
+    server = server_;
+  }
+  if (account.empty()) {
+    if (error) *error = "尚未登录账号";
+    return false;
+  }
+
+  HttpResult res = performRequest(L"GET", serverUrl("/api/store", {}),
+                                  {{L"X-Account", qy::toWide(account)}}, nullptr, 15000);
+  Json data = Json::parse(res.body);
+  if (!res.error.empty() || !data.isObject() || !data.boolAt("ok", false)) {
+    if (error) *error = res.error.empty() ? "读取服务器版本失败" : res.error;
+    return false;
+  }
+  double remoteRevision = data.numAt("revision", 0);
+  Json remote = objOrEmpty(data.find("store"));
+  backupRemote(dataDir_, account, remote, remoteRevision);
+
+  Json local = readStoreFile();
+  Json localNotes = local.find("notes") ? *local.find("notes") : Json::array();
+  Json remoteNotes = remote.find("notes") ? *remote.find("notes") : Json::array();
+
+  std::map<std::string, Json> byId;
+  for (const auto& note : remoteNotes.items()) {
+    std::string id = note.strAt("id");
+    if (!id.empty()) byId[id] = note;
+  }
+
+  std::set<std::string> seen;
+  Json merged = Json::array();
+  int kept = 0;
+  int taken = 0;
+  for (const auto& note : localNotes.items()) {
+    std::string id = note.strAt("id");
+    if (id.empty()) continue;
+    seen.insert(id);
+    auto it = byId.find(id);
+    if (it == byId.end()) {
+      // 远端已没有这条：本机在最近一次同步后改过才留下（并回推），否则视为远端删除
+      if (lastSyncAt_ > 0 && note.numAt("updatedAt", 0) > lastSyncAt_) {
+        merged.push(note);
+        if (localWon) localWon->insert(id);
+        ++kept;
+      }
+      continue;
+    }
+    if (note.numAt("updatedAt", 0) > it->second.numAt("updatedAt", 0)) {
+      merged.push(note);
+      if (localWon) localWon->insert(id);
+      ++kept;
+    } else {
+      merged.push(it->second);
+      ++taken;
+    }
+  }
+  for (const auto& entry : byId) {
+    if (seen.count(entry.first)) continue;
+    merged.push(entry.second);
+    ++taken;
+  }
+
+  Json next = local;
+  next.set("notes", merged);
+  std::string writeError;
+  if (!writeStoreFile(next, &writeError)) {
+    if (error) *error = writeError;
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    revision_ = remoteRevision;
+    online_ = true;
+    lastSyncAt_ = wallMs();
+  }
+  Json patch = Json::object();
+  patch.set("revision", remoteRevision);
+  patch.set("lastSync", lastSyncAt_);
+  updateConfig(patch);
+  qy::appendLog(logsDir(), "cloud",
+                "merge done: local-won=" + std::to_string(kept) +
+                    " remote-won=" + std::to_string(taken));
+  return true;
+}
+
+/** 拉取自本机版本以来变化的笔记 / 删除名单并写回本地（健康检查里调用） */
+bool App::pullIncremental() {
+  std::string account;
+  std::string server;
+  double since = 0;
+  bool busy = false;
+  {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    account = account_;
+    server = server_;
+    since = revision_;
+    busy = pending_ || pushing_;
+  }
+  if (account.empty() || busy) return false;
+  // 刚落盘 / 正在打字时先不覆盖，避免和本机保存交叉
+  if (static_cast<double>(GetTickCount64()) - lastSaveAt_ < 3000) return false;
+  unsigned long long saveSeqBefore = uiSaves_.load();
+
+  char sinceText[32];
+  std::snprintf(sinceText, sizeof(sinceText), "%.0f", since);
+  HttpResult res = performRequest(
+      L"GET", serverUrl("/api/notes", {{"since", sinceText}}),
+      {{L"X-Account", qy::toWide(account)}}, nullptr, 10000);
+  Json data = Json::parse(res.body);
+  if (!res.error.empty() || !data.isObject() || !data.boolAt("ok", false)) return false;
+
+  double serverRevision = data.numAt("revision", since);
+  const Json* incoming = data.find("notes");
+  const Json* removed = data.find("deleted");
+  bool hasNotes = incoming && incoming->isArray() && !incoming->items().empty();
+  bool hasDeleted = removed && removed->isArray() && !removed->items().empty();
+
+  if (!hasNotes && !hasDeleted) {
+    {
+      std::lock_guard<std::mutex> lock(configMutex_);
+      revision_ = serverRevision;
+      online_ = true;
+      lastSyncAt_ = wallMs();
+    }
+    Json patch = Json::object();
+    patch.set("revision", serverRevision);
+    patch.set("lastSync", lastSyncAt_);
+    updateConfig(patch);
+    return true;
+  }
+
+  Json store = readStoreFile();
+  Json localNotes = store.find("notes") ? *store.find("notes") : Json::array();
+
+  std::set<std::string> drop;
+  if (hasDeleted) {
+    for (const auto& id : removed->items()) {
+      if (id.isString()) drop.insert(id.str());
+    }
+  }
+
+  std::map<std::string, Json> byId;
+  if (hasNotes) {
+    for (const auto& note : incoming->items()) {
+      std::string id = note.strAt("id");
+      if (!id.empty()) byId[id] = note;
+    }
+  }
+
+  Json merged = Json::array();
+  std::set<std::string> seen;
+  std::set<std::string> resurrected;  // 远端删了、但本机更新过的笔记：保留并回推
+  for (const auto& note : localNotes.items()) {
+    std::string id = note.strAt("id");
+    if (id.empty()) continue;
+    if (drop.count(id)) {
+      // 远端删除只删「上次同步之前」的内容。这条笔记若在最近一次成功同步之后
+      // 又被编辑过，说明本机版本比那次删除更新，直接删掉就丢了用户刚写的东西。
+      if (lastSyncAt_ > 0 && note.numAt("updatedAt", 0) > lastSyncAt_) {
+        seen.insert(id);
+        merged.push(note);
+        resurrected.insert(id);
+      }
+      continue;
+    }
+    seen.insert(id);
+    auto it = byId.find(id);
+    merged.push(it == byId.end() ? note : it->second);
+  }
+  for (const auto& entry : byId) {
+    if (seen.count(entry.first)) continue;
+    merged.push(entry.second);
+  }
+
+  Json next = store;
+  next.set("notes", merged);
+  std::string writeError;
+  if (!writeStoreFile(next, &writeError)) {
+    qy::appendLog(logsDir(), "cloud", "pull write failed: " + writeError);
+    return false;
+  }
+
+  // 拉取期间用户又编辑过（saveStore 递增）：这次的本地改动还在队列里，
+  // 不能清空，否则它只留在本地、永远不会推到服务器。
+  bool quiet = uiSaves_.load() == saveSeqBefore;
+  if (quiet) {
+    std::lock_guard<std::mutex> lock(pushMutex_);
+    pushDirty_.clear();  // 这些内容本来就在服务器上，不必回推
+    pushDeleted_.clear();
+    pushMetaDirty_ = false;
+  }
+  // 被「远端删除」误伤过的本地新内容：重新入队推回服务器，等于把那条笔记复活
+  if (!resurrected.empty()) {
+    std::lock_guard<std::mutex> lock(pushMutex_);
+    for (const auto& id : resurrected) pushDirty_.insert(id);
+  }
+  bool needPush = !quiet || !resurrected.empty();
+  {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    revision_ = serverRevision;
+    online_ = true;
+    pending_ = needPush;
+    lastSyncAt_ = wallMs();
+  }
+  Json patch = Json::object();
+  patch.set("revision", serverRevision);
+  patch.set("pending", needPush);
+  patch.set("lastSync", lastSyncAt_);
+  updateConfig(patch);
+  if (needPush) schedulePush(900);
+
+  if (!resurrected.empty()) {
+    qy::appendLog(logsDir(), "cloud",
+                  "pull: kept local edits of remotely deleted notes=" +
+                      std::to_string(resurrected.size()));
+  }
+  qy::appendLog(logsDir(), "cloud",
+                "pull: notes=" + std::to_string(byId.size()) +
+                    " deleted=" + std::to_string(drop.size()));
+  if (storeChangedCallback_) storeChangedCallback_();
+  if (statusCallback_) statusCallback_();
+  return true;
 }
 
 Json App::syncNow() {
@@ -543,13 +1004,18 @@ void App::healthTick(bool force) {
   }
   // 网络恢复后自动补传离线期间的改动（含删除笔记），不用等用户再编辑一次
   bool shouldPush = false;
+  bool shouldPull = false;
   {
     std::lock_guard<std::mutex> lock(configMutex_);
     shouldPush = online && !account_.empty() && pending_ && !pushing_;
+    shouldPull = online && !account_.empty() && !pending_ && !pushing_;
   }
   if (shouldPush) {
     Json result;
     pushStore(false, &result);
+  } else if (shouldPull) {
+    // 本机没有待推送内容时，顺带把别的设备改动拉下来
+    pullIncremental();
   }
 }
 
@@ -568,7 +1034,7 @@ bool App::uploadAttachment(const std::string& name, const std::vector<unsigned c
   HttpResult res = performRequest(
       L"POST", url,
       {{L"Content-Type", L"application/octet-stream"}, {L"X-Account", qy::toWide(account)}},
-      &payload, 30000);
+      &payload, 15000);
   if (!res.error.empty() || !res.ok()) {
     {
       std::lock_guard<std::mutex> lock(configMutex_);

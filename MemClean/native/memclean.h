@@ -67,13 +67,35 @@ struct MemoryStatus {
 bool isAdmin();
 bool memoryStatus(MemoryStatus* out);
 
+// 一次清理的量化分项：工作集交还量、待机列表占用、文件缓存占用。
+// -1 表示这一项本次没有测到（跳过 / 未执行 / 系统不提供），界面据此决定是否展示
+struct CleanMetrics {
+  double trimmedBytes = -1;
+  double standbyBefore = -1;
+  double standbyAfter = -1;
+  double cacheBefore = -1;
+  double cacheAfter = -1;
+};
+
+// 一次清理的运行上下文：深度、权限、前台进程（前台程序不修剪，避免用户看到卡顿）
+struct CleanContext {
+  std::string depth;        // light | deep
+  bool admin = false;
+  unsigned long foregroundPid = 0;
+  bool silent = false;      // 静默清理（启动器 --clean）不节流、不等待界面节奏
+  CleanMetrics* metrics = nullptr;  // 各步骤回报分项数据，可为空
+};
+
+inline bool isDeep(const CleanContext& context) { return context.depth == "deep"; }
+
 struct StepDef {
   const char* key;
   const char* title;
   const char* hint;
   bool requiresAdmin;
   bool deepOnly;
-  std::string (*run)(std::string* message);  // 返回 done / partial / failed
+  // 返回 done / partial / skipped / failed
+  std::string (*run)(const CleanContext& context, std::string* message);
 };
 
 const std::vector<StepDef>& steps();
@@ -81,6 +103,7 @@ const std::vector<StepDef>& steps();
 struct CleanCallbacks {
   std::function<void(int)> onStepStart;
   std::function<void(int, const std::string&, const std::string&)> onStepResult;
+  unsigned long foregroundPid = 0;
 };
 
 // depth = light | deep；返回与 Python 版字段一致的 result

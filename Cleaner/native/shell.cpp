@@ -114,7 +114,7 @@ void PaintSidebar(RECT rc)
         int sbottom = bottom - PX(10);
         int vy = sbottom - PX(24);
         int dy = vy - PX(26);
-        int ty = dy - PX(14) - PX(112);
+        int ty = dy - PX(14) - PX(132);
         int ay = ty - PX(10) - PX(96);
 
         /* 身份卡片 */
@@ -139,7 +139,7 @@ void PaintSidebar(RECT rc)
 
         /* 范围说明 */
         {
-            RECT card = { nx, ty, nx + nw, ty + PX(112) };
+            RECT card = { nx, ty, nx + nw, ty + PX(132) };
             GlassPanel(card, PX(12), ARGB(26, 255, 255, 255), ARGB(10, 255, 255, 255),
                        g_th.panelEdge, FALSE, 0);
             DrawStr(RECT{ nx + PX(12), ty + PX(6), nx + nw - PX(8), ty + PX(26) },
@@ -156,6 +156,17 @@ void PaintSidebar(RECT rc)
             DrawStr(RECT{ nx + PX(12), ty + PX(92), nx + nw - PX(6), ty + PX(110) },
                    g_admin ? L"· 管理员下可清理系统项" : L"· 提权后可清理系统项", g_th.sub2, fTiny,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            {
+                int excl = ExcludeCount();
+                RECT er = { nx + PX(8), ty + PX(110), nx + nw - PX(4), ty + PX(130) };
+                BOOL hov = (g_hover == ID_EXCLUDE);
+                std::wstring tip = L"· 排除名单 " + std::to_wstring(excl) + L" 条（点此编辑）";
+                if (hov) RRFill(er, PX(7), ARGB(30, 255, 255, 255), ARGB(18, 255, 255, 255));
+                DrawStr(RECT{ nx + PX(12), ty + PX(110), nx + nw - PX(6), ty + PX(130) },
+                       tip, hov ? g_th.text : g_th.sub2, fTiny,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                HotAdd(ID_EXCLUDE, er);
+            }
         }
 
         /* 主题色点 */
@@ -374,8 +385,9 @@ void Paint(HWND hwnd)
 {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
-    RECT rc;
+    RECT rc, dirty;
     int w, h;
+    BOOL full;
 
     GetClientRect(hwnd, &rc);
     w = rc.right;
@@ -383,8 +395,28 @@ void Paint(HWND hwnd)
     if (w <= 0 || h <= 0) { EndPaint(hwnd, &ps); return; }
 
     if (!g_dc) g_dc = CreateCompatibleDC(hdc);
+
+    /* 拖动窗口尺寸期间：直接把上一帧拉伸过去，避免每一步都重建帧缓冲 + 全量重绘 */
+    if (g_resizing && g_bmp && g_px && g_w > 0 && g_h > 0 && (g_w != w || g_h != h)) {
+        SetStretchBltMode(hdc, COLORONCOLOR);
+        StretchBlt(hdc, 0, 0, w, h, g_dc, 0, 0, g_w, g_h, SRCCOPY);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
     EnsureFramebuffer(w, h);
     if (!g_px) { EndPaint(hwnd, &ps); return; }
+
+    dirty = ps.rcPaint;
+    /* 整窗、动画进行中、背景失效 —— 这几种情况只能全量重绘 */
+    if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) full = TRUE;
+    else if (g_themeT < 1000 || g_pageT < 1000 || g_bgDirty) full = TRUE;
+    else if (g_scroll != g_scrollTarget || g_tScroll != g_tScrollTarget) full = TRUE;
+    else if (dirty.left <= 0 && dirty.top <= 0 && dirty.right >= w && dirty.bottom >= h) full = TRUE;
+    else full = FALSE;
+    if (!full) dirty = RcIsect(dirty, rc);
+    else { dirty.left = 0; dirty.top = 0; dirty.right = w; dirty.bottom = h; }
+    if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) { EndPaint(hwnd, &ps); return; }
 
     /* 主题过渡插值 */
     if (g_themeT < 1000) {
@@ -491,12 +523,12 @@ void Paint(HWND hwnd)
         if (g_themeT >= 1000) KillTimer(hwnd, 7);
     }
 
-    /* 背景：只在尺寸/主题变化时重算 */
-    ComposeBackground(w, h);
+    /* 背景：只在尺寸/主题变化时重算；局部重绘只搬脏区 */
+    ComposeBackground(w, h, full ? NULL : &dirty);
 
-    g_pclip = rc;
-    g_cl = 0; g_ct = 0; g_cr = w; g_cb = h;
-    ClipApply(rc);
+    g_pclip = dirty;
+    g_cl = dirty.left; g_ct = dirty.top; g_cr = dirty.right; g_cb = dirty.bottom;
+    ClipApply(dirty);
 
     /* 滚动与过渡动画推进 */
     if (g_scroll != g_scrollTarget) {
@@ -521,7 +553,9 @@ void Paint(HWND hwnd)
         SetTimer(hwnd, 11, 16, NULL);
     }
 
-    g_hotN = 0;
+    /* 命中区域只在整窗重绘时重建；局部重绘沿用上次的矩形（几何没变） */
+    g_hotCollect = full;
+    if (full || g_hotN <= 0) g_hotN = 0;
 
     {
         RECT contentRc = { SideWidth(), ChromeHeight(), w, h - PX(34) };
@@ -533,7 +567,9 @@ void Paint(HWND hwnd)
     PaintStatusBar(rc);
     if (g_modal) PaintModal(rc);
 
-    BitBlt(hdc, 0, 0, w, h, g_dc, 0, 0, SRCCOPY);
+    BitBlt(hdc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
+           g_dc, dirty.left, dirty.top, SRCCOPY);
+    g_hotCollect = TRUE;
     EndPaint(hwnd, &ps);
 }
 

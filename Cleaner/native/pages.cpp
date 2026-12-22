@@ -379,9 +379,11 @@ int PageAdvanced(int x, int y, int w)
                 int sw = TextWidth(sizeStr, fBold);
                 DrawStr(RECT{ x + PX(58), top + PX(64), x + PX(58) + sw + PX(6), top + PX(84) },
                        sizeStr, g_th.text, fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                DrawStr(RECT{ x + PX(58) + sw + PX(12), top + PX(64), x + w - PX(120), top + PX(84) },
-                       L"· " + FmtNum(c.files) + L" 个文件", g_th.sub2, fTiny,
-                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                /* 回收站只统计占用大小，不显示文件数量 */
+                if (c.id != L"recycle-bin")
+                    DrawStr(RECT{ x + PX(58) + sw + PX(12), top + PX(64), x + w - PX(120), top + PX(84) },
+                           L"· " + FmtNum(c.files) + L" 个文件", g_th.sub2, fTiny,
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             } else {
                 DrawStr(RECT{ x + PX(58), top + PX(64), x + w - PX(120), top + PX(84) },
                        c.requiresAdmin && !g_admin ? L"需要管理员权限才能读取" : L"未发现可清理内容",
@@ -396,7 +398,9 @@ int PageAdvanced(int x, int y, int w)
                     if (c.targets.size() > 1 && c.id != L"browser-cache")
                         pathText += L"  等 " + std::to_wstring(c.targets.size()) + L" 个位置";
                     if (c.id == L"browser-cache")
-                        pathText = std::to_wstring(c.targets.size()) + L" 个缓存位置（Chrome / Edge / Firefox / Opera）";
+                        pathText = std::to_wstring(c.targets.size()) + L" 个缓存位置（Chrome / Edge / 360 / QQ / Firefox / Opera 等）";
+                    /* 子项超过统计上限时明确标出来，免得用户以为数字是所有占用 */
+                    if (c.truncated) pathText += L"　·　统计已截断，实际占用更大";
                 }
                 IconFolder(x + PX(58), top + PX(88), PX(13), g_th.sub2);
                 DrawStr(RECT{ x + PX(76), top + PX(86), x + w - PX(120), top + PX(104) },
@@ -747,6 +751,7 @@ int PageTarget(int x, int y, int w, int availH)
                     /* 右侧：大小 / 时间 / 打开 */
                     {
                         std::wstring sz = e->sized ? FmtBytes(e->size) : (e->blocked ? L"—" : L"待统计");
+                        if (e->sized && e->truncated) sz += L"（截断）";
                         DrawStr(RECT{ x + w - PX(214), cy + PX(14), x + w - PX(52), cy + PX(36) },
                                sz, e->blocked ? g_th.sub2 : g_th.text, fBold,
                                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 
 #include "util.h"
 
@@ -63,7 +64,7 @@ std::string trimCopy(const std::string& text) {
   return text.substr(start, end - start);
 }
 
-void sendKeyEvent(int vk, bool down) {
+bool sendKeyEvent(int vk, bool down) {
   INPUT input{};
   input.type = INPUT_KEYBOARD;
   input.ki.wVk = static_cast<WORD>(vk);
@@ -71,7 +72,7 @@ void sendKeyEvent(int vk, bool down) {
   input.ki.dwFlags = 0;
   if (isExtendedKey(vk)) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
   if (!down) input.ki.dwFlags |= KEYEVENTF_KEYUP;
-  SendInput(1, &input, sizeof(INPUT));
+  return SendInput(1, &input, sizeof(INPUT)) == 1;
 }
 
 bool sendStepNeedsShift(const std::string& name) {
@@ -82,17 +83,37 @@ bool sendStepNeedsShift(const std::string& name) {
   return ((scan >> 8) & 1) != 0;
 }
 
-void sendStep(const KeyStep& step) {
-  for (int vk : step.keys) sendKeyEvent(vk, true);
-  for (auto it = step.keys.rbegin(); it != step.keys.rend(); ++it) sendKeyEvent(*it, false);
-}
-
-void sendMouseButton(DWORD flag) {
+bool sendMouseButton(DWORD flag) {
   INPUT input{};
   input.type = INPUT_MOUSE;
   input.mi.dwFlags = flag;
-  SendInput(1, &input, sizeof(INPUT));
+  return SendInput(1, &input, sizeof(INPUT)) == 1;
 }
+
+/* 默认 15.6ms 的时钟节拍会把 10ms 等成 16ms、20ms 等成 31ms，
+   连点线程运行期间把定时器精度提到 1ms，退出时还原 */
+typedef UINT(WINAPI * PeriodFn)(UINT);
+
+class TimerPrecision {
+ public:
+  TimerPrecision() {
+    module_ = LoadLibraryW(L"winmm.dll");
+    if (!module_) return;
+    begin_ = reinterpret_cast<PeriodFn>(reinterpret_cast<void*>(GetProcAddress(module_, "timeBeginPeriod")));
+    end_ = reinterpret_cast<PeriodFn>(reinterpret_cast<void*>(GetProcAddress(module_, "timeEndPeriod")));
+    if (begin_ && begin_(1) == 0) active_ = true;
+  }
+  ~TimerPrecision() {
+    if (active_ && end_) end_(1);
+    if (module_) FreeLibrary(module_);
+  }
+
+ private:
+  HMODULE module_ = nullptr;
+  PeriodFn begin_ = nullptr;
+  PeriodFn end_ = nullptr;
+  bool active_ = false;
+};
 
 bool isKnownButton(const std::string& button) {
   return button == "left" || button == "right" || button == "middle";
@@ -217,6 +238,127 @@ std::string canonicalKeyName(const std::string& name) {
   return canonical.empty() ? key : canonical;
 }
 
+/* ---------------------------------------------------- 修饰键与组合触发键 */
+
+bool isModifierVk(int vk) {
+  switch (vk) {
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+int modifierBitForVk(int vk) {
+  switch (vk) {
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+      return CL_MOD_CTRL;
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+      return CL_MOD_SHIFT;
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+      return CL_MOD_ALT;
+    case VK_LWIN:
+    case VK_RWIN:
+      return CL_MOD_WIN;
+    default:
+      return 0;
+  }
+}
+
+std::string canonicalTrigger(const std::string& raw) {
+  std::string compact;
+  for (char c : raw) {
+    if (!std::isspace(static_cast<unsigned char>(c))) compact.push_back(c);
+  }
+  if (compact.empty()) return std::string();
+  // 单独一个加号就是「+」这个键本身
+  if (compact == "+") return compact;
+
+  // 切分组合键；「\+」转义成字面加号
+  std::vector<std::string> parts;
+  std::string part;
+  for (size_t i = 0; i < compact.size(); ++i) {
+    char c = compact[i];
+    if (c == '\\' && i + 1 < compact.size() && compact[i + 1] == '+') {
+      part.push_back('+');
+      ++i;
+    } else if (c == '+' && i > 0 && i + 1 < compact.size()) {
+      parts.push_back(part);
+      part.clear();
+    } else {
+      part.push_back(c);
+    }
+  }
+  parts.push_back(part);
+
+  if (parts.size() == 1) {
+    std::string only = canonicalKeyName(parts[0]);
+    int vk = vkFromKeyName(only);
+    if (vk && isModifierVk(vk)) return std::string();  // 纯修饰键不当作触发键
+    return only;
+  }
+
+  int mask = 0;
+  std::vector<std::string> keys;
+  for (const auto& p : parts) {
+    if (trimCopy(p).empty()) continue;
+    std::string name = canonicalKeyName(p);
+    int vk = vkFromKeyName(name);
+    if (!vk) {
+      keys.push_back(name);  // 认不出的键名原样保留，交给上层报错
+      continue;
+    }
+    int bit = modifierBitForVk(vk);
+    if (bit) {
+      mask |= bit;
+    } else {
+      std::string canonical = keyNameFromVk(static_cast<DWORD>(vk));
+      keys.push_back(canonical.empty() ? name : canonical);
+    }
+  }
+  if (keys.empty()) return std::string();
+
+  std::string out;
+  if (mask & CL_MOD_CTRL) out += "ctrl+";
+  if (mask & CL_MOD_SHIFT) out += "shift+";
+  if (mask & CL_MOD_ALT) out += "alt+";
+  if (mask & CL_MOD_WIN) out += "win+";
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i) out += "+";
+    out += keys[i];
+  }
+  return out;
+}
+
+std::string triggerFromVk(int vk, int modifierMask) {
+  if (vk <= 0 || isModifierVk(vk)) return std::string();
+  std::string name = keyNameFromVk(static_cast<DWORD>(vk));
+  if (name.empty()) return std::string();
+  std::string out;
+  if (modifierMask & CL_MOD_CTRL) out += "ctrl+";
+  if (modifierMask & CL_MOD_SHIFT) out += "shift+";
+  if (modifierMask & CL_MOD_ALT) out += "alt+";
+  if (modifierMask & CL_MOD_WIN) out += "win+";
+  out += name;
+  return out;
+}
+
 std::string keyStepText(const KeyStep& step) {
   std::string text;
   for (size_t i = 0; i < step.keys.size(); ++i) {
@@ -249,6 +391,31 @@ std::vector<KeyStep> parseSequence(const Json& sequence) {
     if (!step.keys.empty()) steps.push_back(std::move(step));
   };
 
+  // 单个片段（"a" / "ctrl+c" / "+" / "ctrl++"）解析成一步
+  auto appendChunk = [&appendCombo](const std::string& chunk) {
+    std::vector<std::string> names;
+    if (trimCopy(chunk) == "+") {
+      // 单独一个加号表示「+」键本身，不能当组合键分隔符
+      names.push_back("+");
+    } else {
+      std::string part;
+      for (size_t i = 0; i < chunk.size(); ++i) {
+        char c = chunk[i];
+        if (c == '\\' && i + 1 < chunk.size() && chunk[i + 1] == '+') {
+          part.push_back('+');
+          ++i;
+        } else if (c == '+' && i > 0 && i + 1 < chunk.size()) {
+          if (!trimCopy(part).empty()) names.push_back(trimCopy(part));
+          part.clear();
+        } else {
+          part.push_back(c);
+        }
+      }
+      if (!trimCopy(part).empty()) names.push_back(trimCopy(part));
+    }
+    if (!names.empty()) appendCombo(names);
+  };
+
   if (sequence.isArray()) {
     for (const auto& item : sequence.items()) {
       if (item.isArray()) {
@@ -258,7 +425,8 @@ std::vector<KeyStep> parseSequence(const Json& sequence) {
         }
         appendCombo(names);
       } else if (item.isString()) {
-        appendCombo({item.str()});
+        // 手写的 "ctrl+c" 也按组合键解析，不要当成未知键丢掉
+        appendChunk(item.str());
       }
     }
     return steps;
@@ -293,24 +461,7 @@ std::vector<KeyStep> parseSequence(const Json& sequence) {
   }
   if (!buffer.empty()) chunks.push_back(buffer);
 
-  for (const auto& chunk : chunks) {
-    if (chunk.find('+') != std::string::npos) {
-      std::vector<std::string> names;
-      std::string part;
-      for (char c : chunk) {
-        if (c == '+') {
-          if (!trimCopy(part).empty()) names.push_back(trimCopy(part));
-          part.clear();
-        } else {
-          part.push_back(c);
-        }
-      }
-      if (!trimCopy(part).empty()) names.push_back(trimCopy(part));
-      appendCombo(names);
-    } else {
-      appendCombo({chunk});
-    }
-  }
+  for (const auto& chunk : chunks) appendChunk(chunk);
   return steps;
 }
 
@@ -322,7 +473,12 @@ void MouseClicker::report(const std::string& state, long long count) {
   if (status_) status_(state, count);
 }
 
-bool MouseClicker::start(int intervalMs, const std::string& button, long long maxClicks) {
+void MouseClicker::warn(const std::string& text) {
+  if (warning_) warning_(text);
+}
+
+bool MouseClicker::start(int intervalMs, const std::string& button, long long maxClicks,
+                         int holdMs, const ClickTarget& target) {
   if (running_.load()) return false;
   if (thread_.joinable()) thread_.join();
 
@@ -341,7 +497,10 @@ bool MouseClicker::start(int intervalMs, const std::string& button, long long ma
   running_.store(true);
   if (intervalMs < 10) intervalMs = 10;
   if (intervalMs > 60000) intervalMs = 60000;
-  thread_ = std::thread(&MouseClicker::loop, this, intervalMs, downFlag, upFlag, maxClicks);
+  if (holdMs < 0) holdMs = 0;
+  if (holdMs >= intervalMs) holdMs = intervalMs - 1;
+  thread_ = std::thread(&MouseClicker::loop, this, intervalMs, downFlag, upFlag, maxClicks,
+                        holdMs, target);
   return true;
 }
 
@@ -358,15 +517,37 @@ bool MouseClicker::stop() {
   return true;
 }
 
-void MouseClicker::loop(int intervalMs, DWORD downFlag, DWORD upFlag, long long maxClicks) {
+/* 精确等待到指定时刻：先按 2ms 余量睡，最后 2ms 自旋。
+   配合 TimerPrecision(1ms) 能把间隔误差压到 1ms 以内 */
+void MouseClicker::waitUntil(std::chrono::steady_clock::time_point deadline) {
+  for (;;) {
+    if (stopping_.load()) return;
+    auto left = deadline - std::chrono::steady_clock::now();
+    if (left <= std::chrono::milliseconds(0)) return;
+    if (left > std::chrono::milliseconds(2)) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      signal_.wait_for(lock, left - std::chrono::milliseconds(2),
+                       [this]() { return stopping_.load(); });
+    } else {
+      std::this_thread::yield();
+    }
+  }
+}
+
+void MouseClicker::loop(int intervalMs, DWORD downFlag, DWORD upFlag, long long maxClicks,
+                        int holdMs, ClickTarget target) {
+  TimerPrecision precision;
   bool completed = false;
-  long long lastReportAt = 0;
-  auto now = []() {
+  bool warned = false;
+  std::mt19937 rng(static_cast<unsigned>(GetTickCount()));
+  std::uniform_int_distribution<int> spread(-target.jitter, target.jitter);
+  auto nowMs = []() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
   };
-  lastReportAt = now();
+  long long lastReportAt = nowMs();
+  auto cycleStart = std::chrono::steady_clock::now();
 
   while (!stopping_.load()) {
     if (maxClicks > 0 && count_.load() >= maxClicks) {
@@ -374,21 +555,43 @@ void MouseClicker::loop(int intervalMs, DWORD downFlag, DWORD upFlag, long long 
       break;
     }
 
-    sendMouseButton(downFlag);
+    // 定点模式：每次点击前把光标拉到目标坐标，可加随机偏移
+    if (target.fixed) {
+      int px = target.x;
+      int py = target.y;
+      if (target.jitter > 0) {
+        px += spread(rng);
+        py += spread(rng);
+      }
+      SetCursorPos(px, py);
+    }
+
+    if (!sendMouseButton(downFlag) && !warned && GetLastError() == ERROR_ACCESS_DENIED) {
+      // UIPI：点到管理员权限窗口时输入会被系统丢弃，计数却不能继续骗人
+      warned = true;
+      warn("目标窗口权限更高，点击被系统拦截；请以管理员身份运行连点器");
+    }
+    if (holdMs > 0) waitUntil(std::chrono::steady_clock::now() + std::chrono::milliseconds(holdMs));
+    // 无论是否被停止，按下过的键都要抬起，避免目标窗口收到悬空的鼠标按下
     sendMouseButton(upFlag);
+
     long long count = count_.fetch_add(1) + 1;
 
     // 每 10ms 一次的连点没必要每次都刷新界面，按时间节流但不丢最终次数
-    long long stamp = now();
+    long long stamp = nowMs();
     if (count <= 1 || stamp - lastReportAt >= 100 ||
         (maxClicks > 0 && count >= maxClicks)) {
       lastReportAt = stamp;
       report("running", count);
     }
 
-    std::unique_lock<std::mutex> lock(mutex_);
-    signal_.wait_for(lock, std::chrono::milliseconds(intervalMs),
-                     [this]() { return stopping_.load(); });
+    if (stopping_.load()) break;
+
+    // 用固定节拍推进，避免每轮多等 1ms 造成累积漂移
+    cycleStart += std::chrono::milliseconds(intervalMs);
+    auto nowT = std::chrono::steady_clock::now();
+    if (cycleStart < nowT) cycleStart = nowT;
+    waitUntil(cycleStart);
   }
 
   running_.store(false);
@@ -410,21 +613,34 @@ bool KeyboardPlayer::execute(const std::vector<KeyStep>& steps, int intervalMs, 
 }
 
 void KeyboardPlayer::loop(std::vector<KeyStep> steps, int intervalMs, int repeat) {
+  TimerPrecision precision;
   if (intervalMs < 10) intervalMs = 10;
   long long completedRounds = 0;
   bool completed = false;
+  bool warned = false;
 
   while (!stopping_.load()) {
     if (repeat > 0 && completedRounds >= repeat) {
       completed = true;
       break;
     }
+    auto cycleStart = std::chrono::steady_clock::now();
     for (const auto& step : steps) {
       if (stopping_.load()) break;
-      sendStep(step);
-      std::unique_lock<std::mutex> lock(mutex_);
-      signal_.wait_for(lock, std::chrono::milliseconds(intervalMs),
-                       [this]() { return stopping_.load(); });
+      for (int vk : step.keys) {
+        if (!sendKeyEvent(vk, true) && !warned && GetLastError() == ERROR_ACCESS_DENIED) {
+          warned = true;
+          if (warning_) warning_("目标窗口权限更高，按键被系统拦截；请以管理员身份运行连点器");
+          break;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      for (auto it = step.keys.rbegin(); it != step.keys.rend(); ++it) sendKeyEvent(*it, false);
+
+      cycleStart += std::chrono::milliseconds(intervalMs);
+      auto nowT = std::chrono::steady_clock::now();
+      if (cycleStart < nowT) cycleStart = nowT;
+      waitUntil(cycleStart);
     }
     ++completedRounds;
   }
@@ -432,6 +648,21 @@ void KeyboardPlayer::loop(std::vector<KeyStep> steps, int intervalMs, int repeat
   running_.store(false);
   // F9 紧急停止也会走到这里，只有真正跑完才提示“执行完毕”
   if (completed && done_) done_();
+}
+
+void KeyboardPlayer::waitUntil(std::chrono::steady_clock::time_point deadline) {
+  for (;;) {
+    if (stopping_.load()) return;
+    auto left = deadline - std::chrono::steady_clock::now();
+    if (left <= std::chrono::milliseconds(0)) return;
+    if (left > std::chrono::milliseconds(2)) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      signal_.wait_for(lock, left - std::chrono::milliseconds(2),
+                       [this]() { return stopping_.load(); });
+    } else {
+      std::this_thread::yield();
+    }
+  }
 }
 
 void KeyboardPlayer::stop() {
@@ -454,7 +685,15 @@ Json defaultConfig() {
   config.set("click_interval", 100);
   config.set("click_button", "left");
   config.set("max_clicks", 0);
+  config.set("click_hold", 0);
+  config.set("click_mode", "cursor");
+  config.set("click_x", 0);
+  config.set("click_y", 0);
+  config.set("click_jitter", 0);
   config.set("hotkey_enabled", true);
+  config.set("swallow_triggers", false);
+  config.set("only_processes", std::string());
+  config.set("autostart", false);
   config.set("key_mappings", Json::array());
   return config;
 }
@@ -468,9 +707,11 @@ Json sanitizeMapping(const Json& raw) {
     const Json* list = raw.find("triggers");
     if (list && list->isArray()) {
       for (const auto& item : list->items()) {
-        if (item.isString() && !trimCopy(item.str()).empty()) {
-          triggers.push(canonicalKeyName(item.str()));
-        }
+        if (!item.isString()) continue;
+        if (trimCopy(item.str()).empty()) continue;
+        // 统一成 ctrl+shift+k 形式；纯修饰键会被 canonicalTrigger 判为无效
+        std::string trigger = canonicalTrigger(item.str());
+        if (!trigger.empty()) triggers.push(trigger);
       }
     }
   }
@@ -575,7 +816,26 @@ Json App::normalizeConfig(const Json& raw) {
   if (maxClicks < 0) maxClicks = 0;
   if (maxClicks > 1000000) maxClicks = 1000000;
   config.set("max_clicks", std::round(maxClicks));
+
+  double hold = raw.numAt("click_hold", 0);
+  if (hold < 0) hold = 0;
+  if (hold > 1000) hold = 1000;
+  if (hold >= interval) hold = interval - 1;
+  config.set("click_hold", std::round(hold));
+
   config.set("hotkey_enabled", raw.boolAt("hotkey_enabled", true));
+
+  config.set("click_mode", lowerCopy(raw.strAt("click_mode", "cursor")) == "fixed" ? "fixed" : "cursor");
+  config.set("click_x", std::round(raw.numAt("click_x", 0)));
+  config.set("click_y", std::round(raw.numAt("click_y", 0)));
+  double jitter = raw.numAt("click_jitter", 0);
+  if (jitter < 0) jitter = 0;
+  if (jitter > 100) jitter = 100;
+  config.set("click_jitter", std::round(jitter));
+
+  config.set("swallow_triggers", raw.boolAt("swallow_triggers", false));
+  config.set("only_processes", trimCopy(raw.strAt("only_processes", std::string())));
+  config.set("autostart", raw.boolAt("autostart", false));
 
   if (raw.has("window_position")) {
     const Json* position = raw.find("window_position");
@@ -605,7 +865,9 @@ Json App::normalizeConfig(const Json& raw) {
     for (const auto& pair : source->members()) {
       Json item = pair.second.isObject() ? pair.second : Json::object();
       Json triggers = Json::array();
-      triggers.push(canonicalKeyName(pair.first));
+      std::string trigger = canonicalTrigger(pair.first);
+      if (trigger.empty()) continue;
+      triggers.push(trigger);
       item.set("triggers", triggers);
       Json mapping = sanitizeMapping(item);
       if (!mapping.find("sequence")->items().empty()) mappings.push(mapping);
@@ -623,7 +885,11 @@ Json App::readConfigFile() {
 }
 
 void App::writeConfigLocked() {
-  qy::writeTextFile(qy::joinPath(dataDir_, L"config.json"), config_.dump(4) + "\n");
+  std::wstring file = qy::joinPath(dataDir_, L"config.json");
+  // 只留上一版：配置文件才几百字节，按天滚动没有意义，能回退一步就够了
+  std::string previous = qy::readTextFile(file);
+  if (!previous.empty()) qy::writeTextFile(file + L".bak", previous);
+  qy::writeTextFile(file, config_.dump(4) + "\n");
 }
 
 std::wstring App::logsDir() const { return qy::joinPath(dataDir_, L"logs"); }
@@ -648,6 +914,45 @@ bool App::hotkeysEnabled() const {
   return config_.boolAt("hotkey_enabled", true);
 }
 
+bool App::swallowTriggers() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.boolAt("swallow_triggers", false);
+}
+
+bool App::autostart() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.boolAt("autostart", false);
+}
+
+std::string App::processFilter() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_.strAt("only_processes", std::string());
+}
+
+void App::setAutostartFlag(bool enabled) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  config_.set("autostart", enabled);
+  writeConfigLocked();
+}
+
+Json App::saveOptions(const Json& payload) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_.set("swallow_triggers",
+                payload.boolAt("swallowTriggers", config_.boolAt("swallow_triggers", false)));
+    config_.set("only_processes",
+                trimCopy(payload.strAt("onlyProcesses", config_.strAt("only_processes", std::string()))));
+    config_.set("hotkey_enabled",
+                payload.boolAt("hotkeyEnabled", config_.boolAt("hotkey_enabled", true)));
+    config_.set("autostart", payload.boolAt("autostart", config_.boolAt("autostart", false)));
+    writeConfigLocked();
+  }
+  Json result = Json::object();
+  result.set("ok", true);
+  result.set("config", configSnapshot());
+  return result;
+}
+
 Json App::saveClickSettings(const Json& payload) {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -663,6 +968,21 @@ Json App::saveClickSettings(const Json& payload) {
     if (maxClicks < 0) maxClicks = 0;
     if (maxClicks > 1000000) maxClicks = 1000000;
     config_.set("max_clicks", std::round(maxClicks));
+
+    double hold = payload.numAt("holdMs", config_.numAt("click_hold", 0));
+    if (hold < 0) hold = 0;
+    if (hold > 1000) hold = 1000;
+    if (hold >= interval) hold = interval - 1;
+    config_.set("click_hold", std::round(hold));
+
+    std::string mode = lowerCopy(payload.strAt("clickMode", config_.strAt("click_mode", "cursor")));
+    config_.set("click_mode", mode == "fixed" ? "fixed" : "cursor");
+    config_.set("click_x", std::round(payload.numAt("clickX", config_.numAt("click_x", 0))));
+    config_.set("click_y", std::round(payload.numAt("clickY", config_.numAt("click_y", 0))));
+    double jitter = payload.numAt("clickJitter", config_.numAt("click_jitter", 0));
+    if (jitter < 0) jitter = 0;
+    if (jitter > 100) jitter = 100;
+    config_.set("click_jitter", std::round(jitter));
     writeConfigLocked();
   }
 

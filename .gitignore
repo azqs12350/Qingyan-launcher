@@ -79,3 +79,14 @@ settings.local.json
 bin/
 */bin/
 Dedupe/WebView2/
+
+# ========== 星页本地数据备份（含 cookies / 登录信息，禁止入库） ==========
+StarPage/backup_*/
+
+# ========== 星页构建中间产物（build-starpage.ps1 自动生成） ==========
+StarPage/native/page.pack
+StarPage/native/w2loader.dll
+
+# ========== 便携版打包中间目录 ==========
+package/stage/
+package/payload.zip

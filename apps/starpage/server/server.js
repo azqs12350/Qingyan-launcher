@@ -5,6 +5,7 @@
    · 账号免密：首次登录自动创建用户空间
    · 每个账号一个 JSON 存储 + 独立附件目录
    · 客户端为唯一写入方，服务端只做校验、版本号与持久化
+   · 增量接口（/api/notes）：按笔记粒度合并推送与拉取，老接口 /api/store 保留兼容
    启动：node server.js [端口]      默认 8787
    ========================================================================== */
 
@@ -144,6 +145,58 @@ function ensureUser(account) {
   return user
 }
 
+/* ---------------- 增量同步的状态 ----------------
+   noteRevs：每条笔记最后一次变更所在的版本号
+   deleted ：已删除笔记的墓碑（id → 版本号），用来把删除同步到别的设备
+   metaRev ：布局/主题/视图等整库元信息的版本号
+   首次读到的老数据没有这些字段，按「版本 0」补齐，不影响既有内容。 */
+
+const TOMBSTONE_KEEP = 200
+
+function ensureNoteState(user) {
+  if (!user.store || typeof user.store !== 'object' || Array.isArray(user.store)) user.store = blankStore()
+  if (!Array.isArray(user.store.notes)) user.store.notes = []
+  if (!user.noteRevs || typeof user.noteRevs !== 'object' || Array.isArray(user.noteRevs)) {
+    user.noteRevs = {}
+    for (const note of user.store.notes) {
+      if (note && typeof note.id === 'string') user.noteRevs[note.id] = 0
+    }
+  }
+  if (!user.deleted || typeof user.deleted !== 'object' || Array.isArray(user.deleted)) user.deleted = {}
+  if (typeof user.metaRev !== 'number') user.metaRev = 0
+  return user
+}
+
+function validNoteId(raw) {
+  return typeof raw === 'string' && raw.length <= 128 && /^[\w.-]+$/.test(raw) ? raw : null
+}
+
+/** 墓碑只保留最近的若干条，避免无限增长 */
+function trimTombstones(user) {
+  const revs = Object.keys(user.deleted)
+  if (revs.length <= TOMBSTONE_KEEP) return
+  const sorted = revs.sort((a, b) => user.deleted[a] - user.deleted[b])
+  for (const id of sorted.slice(0, revs.length - TOMBSTONE_KEEP)) delete user.deleted[id]
+}
+
+const META_KEYS = ['activeId', 'mode', 'theme', 'glow', 'themeBg', 'settings', 'view']
+
+function pickMeta(store) {
+  const meta = {}
+  for (const key of META_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(store, key)) meta[key] = store[key]
+  }
+  return meta
+}
+
+function applyMeta(store, meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false
+  for (const key of META_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(meta, key)) store[key] = meta[key]
+  }
+  return true
+}
+
 /* ---------------- 路由 ---------------- */
 
 async function handle(req, res) {
@@ -180,7 +233,7 @@ async function handle(req, res) {
     if (!payload || typeof payload.store !== 'object' || Array.isArray(payload.store)) {
       return sendJSON(res, 400, { ok: false, message: 'store 必须是一个对象' })
     }
-    const user = ensureUser(accountParam)
+    const user = ensureNoteState(ensureUser(accountParam))
     const base = Number(payload.baseRevision)
     const force = payload.force === true
     if (!force && Number.isFinite(base) && base !== user.revision) {
@@ -189,8 +242,102 @@ async function handle(req, res) {
     user.store = payload.store
     user.revision = Number(user.revision || 0) + 1
     user.updatedAt = Date.now()
+    // 整库覆盖后，所有笔记都算这个版本的变更
+    user.noteRevs = {}
+    for (const note of user.store.notes) {
+      if (note && validNoteId(note.id)) user.noteRevs[note.id] = user.revision
+    }
+    user.deleted = {}
+    user.metaRev = user.revision
     writeUser(accountParam, user)
     // 客户端把正文里仍在引用的图片名单带上来，多余的旧图在这里删掉
+    const pruned = Array.isArray(payload.attachments)
+      ? pruneAttachments(accountParam, payload.attachments)
+      : 0
+    return sendJSON(res, 200, { ok: true, revision: user.revision, updatedAt: user.updatedAt, pruned })
+  }
+
+  /* ---------------- 增量接口 ---------------- */
+
+  // 拉取自 since 版本以来变化的笔记 / 墓碑 / 元信息
+  if (pathname === '/api/notes' && req.method === 'GET') {
+    const user = ensureNoteState(ensureUser(accountParam))
+    const raw = Number(url.searchParams.get('since') || 0)
+    const from = Number.isFinite(raw) && raw > 0 ? raw : 0
+    const notes = user.store.notes.filter(
+      (note) => note && validNoteId(note.id) && (user.noteRevs[note.id] || 0) > from
+    )
+    const deleted = Object.keys(user.deleted).filter((id) => user.deleted[id] > from)
+    const meta = user.metaRev > from ? pickMeta(user.store) : null
+    return sendJSON(res, 200, {
+      ok: true,
+      revision: user.revision,
+      notes,
+      deleted,
+      meta,
+      complete: from === 0
+    })
+  }
+
+  // 只提交本机改动过的笔记 + 删除名单 + 元信息，服务端按 id 合并
+  if (pathname === '/api/notes' && req.method === 'PUT') {
+    const body = await readBody(req, MAX_STORE_BYTES)
+    let payload = null
+    try { payload = JSON.parse(body.toString('utf8')) } catch (err) { payload = null }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return sendJSON(res, 400, { ok: false, message: '请求体必须是一个对象' })
+    }
+    const user = ensureNoteState(ensureUser(accountParam))
+    const base = Number(payload.baseRevision)
+    const force = payload.force === true
+    if (!force && Number.isFinite(base) && base !== user.revision) {
+      return sendJSON(res, 409, {
+        ok: false,
+        conflict: true,
+        revision: user.revision,
+        message: '服务器已有更新的版本'
+      })
+    }
+
+    const incoming = Array.isArray(payload.notes) ? payload.notes : []
+    for (const note of incoming) {
+      if (!note || !validNoteId(note.id)) {
+        return sendJSON(res, 400, { ok: false, message: '笔记 id 非法' })
+      }
+    }
+
+    const newRev = Number(user.revision || 0) + 1
+
+    // 先应用删除，再写入变更：同一次请求里删除优先
+    const deleted = Array.isArray(payload.deleted) ? payload.deleted : []
+    const removed = new Set()
+    for (const raw of deleted) {
+      const id = validNoteId(raw)
+      if (!id) continue
+      removed.add(id)
+      user.noteRevs[id] = newRev
+      user.deleted[id] = newRev
+    }
+
+    const map = new Map()
+    for (const note of user.store.notes) {
+      if (note && validNoteId(note.id) && !removed.has(note.id)) map.set(note.id, note)
+    }
+    for (const note of incoming) {
+      if (removed.has(note.id)) continue
+      map.set(note.id, note)
+      user.noteRevs[note.id] = newRev
+      delete user.deleted[note.id]
+    }
+    user.store.notes = Array.from(map.values())
+
+    if (applyMeta(user.store, payload.meta)) user.metaRev = newRev
+
+    user.revision = newRev
+    user.updatedAt = Date.now()
+    trimTombstones(user)
+    writeUser(accountParam, user)
+
     const pruned = Array.isArray(payload.attachments)
       ? pruneAttachments(accountParam, payload.attachments)
       : 0

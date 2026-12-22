@@ -14,9 +14,11 @@
     sysAppearance: [],
     quickNote: [],
     beforeHide: [],
+    beforeQuit: [],
     toggleCloseToTray: [],
     maximizeChange: [],
     syncStatus: [],
+    storeRemote: [],
     attachBase: []
   };
 
@@ -61,6 +63,10 @@
       case 'app:before-hide':
         listeners.beforeHide.forEach(function (cb) { cb(); });
         break;
+      case 'app:before-quit':
+        if (!listeners.beforeQuit.length) fire('app:quit-ready');
+        listeners.beforeQuit.forEach(function (cb) { cb(); });
+        break;
       case 'tray:toggle-close-to-tray':
         listeners.toggleCloseToTray.forEach(function (cb) { cb(); });
         break;
@@ -69,6 +75,9 @@
         break;
       case 'sync:status':
         listeners.syncStatus.forEach(function (cb) { cb(data.status || {}); });
+        break;
+      case 'store:remote':
+        listeners.storeRemote.forEach(function (cb) { cb(); });
         break;
       case 'attach:base':
         listeners.attachBase.forEach(function (cb) { cb({ baseUrl: data.baseUrl }); });
@@ -115,7 +124,10 @@
     // 数据
     loadStore: function () { return invoke('store:load'); },
     saveStore: function (payload) { return invoke('store:save', payload); },
-    saveStoreSync: function (payload) { fire('store:save-sync', payload); },
+    // 只同步改动过的笔记：打字保存走这条，避免整库正文每次都过一遍 IPC
+    saveStoreDelta: function (payload) { return invoke('store:save-delta', payload); },
+    // 返回 Promise：窗口关闭前等它 resolve 再回执 quitReady，确保最后一次输入真的落盘
+    saveStoreSync: function (payload) { return invoke('store:save-sync', payload); },
 
     // 主题 / 系统外观
     setTheme: function (payload) { fire('theme:set', payload); },
@@ -141,6 +153,7 @@
     syncNow: function () { return invoke('sync:now'); },
     syncStatus: function () { return invoke('sync:status'); },
     onSyncStatus: function (cb) { if (typeof cb === 'function') listeners.syncStatus.push(cb); },
+    onStoreRemote: function (cb) { if (typeof cb === 'function') listeners.storeRemote.push(cb); },
     onAttachBase: function (cb) { if (typeof cb === 'function') listeners.attachBase.push(cb); },
 
     // 能力探测
@@ -156,6 +169,9 @@
     traySet: function (on) { return invoke('tray:set', { on: on === true }); },
     onQuickNote: function (cb) { if (typeof cb === 'function') listeners.quickNote.push(cb); },
     onBeforeHide: function (cb) { if (typeof cb === 'function') listeners.beforeHide.push(cb); },
+    onBeforeQuit: function (cb) { if (typeof cb === 'function') listeners.beforeQuit.push(cb); },
+    // 页面落盘完成后调用，宿主收到才真正销毁窗口
+    quitReady: function () { fire('app:quit-ready'); },
     onToggleCloseToTray: function (cb) { if (typeof cb === 'function') listeners.toggleCloseToTray.push(cb); },
 
     // 窗口控制

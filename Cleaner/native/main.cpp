@@ -4,13 +4,14 @@
 #include "app.h"
 #include <dwmapi.h>
 #include <cmath>
+#include <climits>
 
 
 /* ------------------------------------------------------------------ 状态 */
 int  g_mode = MODE_SIMPLE;
 bool g_admin = false;
 bool g_scanDone = false, g_selectionInit = false;
-bool g_sel[5] = { false, false, false, false, false };
+bool g_sel[16] = { false };
 std::wstring g_scannedAt;
 bool g_scanning = false, g_cleaning = false;
 int  g_scanPct = 0, g_cleanPct = 0;
@@ -53,6 +54,9 @@ int g_rowLimit = 180;
 static HWND        g_hwndMain = NULL;
 static std::vector<int> g_modalIds;
 static std::wstring g_iniPath;
+/* 窗口几何：读设置时填，关闭时写回 */
+static int g_winX = INT_MIN, g_winY = INT_MIN, g_winW = 0, g_winH = 0;
+static int g_winMax = 0;
 
 /* ---------------------------------------------------------------- 工具函数 */
 std::wstring FmtBytes(i64 bytes)
@@ -347,6 +351,16 @@ static void DoClick(HWND hwnd, int id)
         if (!g_admin) ElevateToAdmin(hwnd);
         return;
 
+    case ID_EXCLUDE:
+        ExcludeEnsureFile();
+        {
+            std::wstring f = ExcludeFile();
+            if (!f.empty()) OpenPath(f);
+        }
+        SetStatus(L"编辑 exclude.txt 后回到这里，命中名单的目录会自动置灰跳过", 0);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+
     case ID_S_PRIMARY:
         if (g_scanning || g_cleaning) return;
         if (!g_scanDone) {
@@ -488,8 +502,8 @@ static void DoClick(HWND hwnd, int id)
         return;
     }
 
-    /* 分类卡片 60~64 / 打开目录 70~74 */
-    if (id >= ID_A_CAT0 && id < ID_A_CAT0 + 8) {
+    /* 分类卡片 60~69 / 打开目录 70~79 */
+    if (id >= ID_A_CAT0 && id < ID_A_CAT0 + 16) {
         int idx = id - ID_A_CAT0;
         if (idx < (int)g_cats.size() && CategoryIsSelectable(idx)) {
             g_sel[idx] = !g_sel[idx];
@@ -497,10 +511,12 @@ static void DoClick(HWND hwnd, int id)
         }
         return;
     }
-    if (id >= ID_A_OPEN0 && id < ID_A_OPEN0 + 8) {
+    if (id >= ID_A_OPEN0 && id < ID_A_OPEN0 + 16) {
         int idx = id - ID_A_OPEN0;
-        if (idx < (int)g_cats.size() && !g_cats[idx].targets.empty())
-            OpenPath(g_cats[idx].targets[0].path);
+        if (idx < (int)g_cats.size() && !g_cats[idx].targets.empty()) {
+            if (g_cats[idx].id == L"recycle-bin") OpenRecycleBin();
+            else OpenPath(g_cats[idx].targets[0].path);
+        }
         return;
     }
 
@@ -571,12 +587,27 @@ static void LoadSettings(void)
     g_sortSize = wcstol(tmp, NULL, 10) ? true : false;
     (void)n;
 
+    /* 窗口位置 / 尺寸 / 最大化状态 */
+    n = GetPrivateProfileStringW(L"ui", L"winx", L"", tmp, 64, g_iniPath.c_str());
+    if (tmp[0]) g_winX = (int)wcstol(tmp, NULL, 10);
+    n = GetPrivateProfileStringW(L"ui", L"winy", L"", tmp, 64, g_iniPath.c_str());
+    if (tmp[0]) g_winY = (int)wcstol(tmp, NULL, 10);
+    n = GetPrivateProfileStringW(L"ui", L"winw", L"", tmp, 64, g_iniPath.c_str());
+    if (tmp[0]) g_winW = (int)wcstol(tmp, NULL, 10);
+    n = GetPrivateProfileStringW(L"ui", L"winh", L"", tmp, 64, g_iniPath.c_str());
+    if (tmp[0]) g_winH = (int)wcstol(tmp, NULL, 10);
+    n = GetPrivateProfileStringW(L"ui", L"winmax", L"0", tmp, 64, g_iniPath.c_str());
+    g_winMax = wcstol(tmp, NULL, 10) ? 1 : 0;
+    (void)n;
+
     if (g_tgtBase.empty()) g_tgtBase = HomeDir();
 }
 
 static void SaveSettings(void)
 {
     wchar_t tmp[64];
+    RECT rc;
+    WINDOWPLACEMENT wp;
     if (g_iniPath.empty()) return;
     swprintf(tmp, 64, L"%d", g_palIdx);
     WritePrivateProfileStringW(L"ui", L"theme", tmp, g_iniPath.c_str());
@@ -584,12 +615,30 @@ static void SaveSettings(void)
     WritePrivateProfileStringW(L"ui", L"mode", tmp, g_iniPath.c_str());
     swprintf(tmp, 64, L"%d", g_sortSize ? 1 : 0);
     WritePrivateProfileStringW(L"ui", L"sort", tmp, g_iniPath.c_str());
+
+    /* 记录窗口几何：最大化时留普通状态的位置，下次还原用 */
+    if (g_hwndMain) {
+        ZeroMemory(&wp, sizeof(wp));
+        wp.length = sizeof(wp);
+        GetWindowPlacement(g_hwndMain, &wp);
+        rc = wp.rcNormalPosition;
+        swprintf(tmp, 64, L"%d", (int)rc.left);
+        WritePrivateProfileStringW(L"ui", L"winx", tmp, g_iniPath.c_str());
+        swprintf(tmp, 64, L"%d", (int)rc.top);
+        WritePrivateProfileStringW(L"ui", L"winy", tmp, g_iniPath.c_str());
+        swprintf(tmp, 64, L"%d", (int)(rc.right - rc.left));
+        WritePrivateProfileStringW(L"ui", L"winw", tmp, g_iniPath.c_str());
+        swprintf(tmp, 64, L"%d", (int)(rc.bottom - rc.top));
+        WritePrivateProfileStringW(L"ui", L"winh", tmp, g_iniPath.c_str());
+        swprintf(tmp, 64, L"%d", IsZoomed(g_hwndMain) ? 1 : 0);
+        WritePrivateProfileStringW(L"ui", L"winmax", tmp, g_iniPath.c_str());
+    }
 }
 
 /* ------------------------------------------------------------- 结果收尾 */
 static void RefreshSelectionDefaults(void)
 {
-    for (int i = 0; i < 5 && i < (int)g_cats.size(); i++) {
+    for (int i = 0; i < 16 && i < (int)g_cats.size(); i++) {
         const CleanCategory &c = g_cats[i];
         g_sel[i] = (c.safe && c.available && c.size > 0 && c.risk != RISK_HIGH && !c.requiresAdmin);
         if (c.id == L"system-cache" && c.available && c.size > 0) g_sel[i] = true;
@@ -617,6 +666,28 @@ static void ApplyDpi(HWND hwnd)
     g_f = (float)g_scale / 100.0f;
 }
 
+/* 悬停变化只重绘受影响的热区（新旧各一块，外扩几个像素吃掉描边）。
+   找不到热区（比如控件刚被数据清掉）就退回整窗重绘。 */
+static void InvalidateHotPair(HWND hwnd, int oldId, int newId)
+{
+    RECT ra, rb, u;
+    BOOL has = FALSE;
+
+    if (oldId && HotRect(oldId, &ra)) { u = ra; has = TRUE; }
+    if (newId && HotRect(newId, &rb)) {
+        if (!has) { u = rb; has = TRUE; }
+        else {
+            u.left   = ra.left   < rb.left   ? ra.left   : rb.left;
+            u.top    = ra.top    < rb.top    ? ra.top    : rb.top;
+            u.right  = ra.right  > rb.right  ? ra.right  : rb.right;
+            u.bottom = ra.bottom > rb.bottom ? ra.bottom : rb.bottom;
+        }
+    }
+    if (!has) { InvalidateRect(hwnd, NULL, FALSE); return; }
+    u = Expand(u, PX(10));
+    InvalidateRect(hwnd, &u, FALSE);
+}
+
 /* ------------------------------------------------------------- 窗口过程 */
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -631,7 +702,44 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_accent = g_accentTo;
         BackendInit();
         g_cats = BuildCatalog();
+        /* 还原本窗口上次的位置和尺寸（超出屏幕时退回居中） */
+        if (g_winW > 0 && g_winH > 0) {
+            RECT want = { 0, 0, 0, 0 };
+            RECT work = { 0, 0, 0, 0 };
+            MONITORINFO mi;
+            HMONITOR mon;
+            int w = g_winW, h = g_winH;
+            if (w < PX(1000)) w = PX(1000);
+            if (h < PX(660)) h = PX(660);
+            want.left = (g_winX == INT_MIN) ? 0 : g_winX;
+            want.top = (g_winY == INT_MIN) ? 0 : g_winY;
+            want.right = want.left + w;
+            want.bottom = want.top + h;
+            mon = MonitorFromRect(&want, MONITOR_DEFAULTTONULL);
+            if (mon) {
+                ZeroMemory(&mi, sizeof(mi));
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+                if (want.right > work.right) OffsetRect(&want, work.right - want.right, 0);
+                if (want.bottom > work.bottom) OffsetRect(&want, 0, work.bottom - want.bottom);
+                if (want.left < work.left) OffsetRect(&want, work.left - want.left, 0);
+                if (want.top < work.top) OffsetRect(&want, 0, work.top - want.top);
+                SetWindowPos(hwnd, NULL, want.left, want.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
         SetTimer(hwnd, 11, 16, NULL);
+        return 0;
+
+    case WM_DPICHANGED:
+        {
+            RECT *prc = (RECT *)lParam;
+            ApplyDpi(hwnd);
+            RebuildFonts();
+            if (prc) SetWindowPos(hwnd, NULL, prc->left, prc->top,
+                                  prc->right - prc->left, prc->bottom - prc->top,
+                                  SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
         return 0;
 
     case WM_GETMINMAXINFO:
@@ -730,8 +838,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         {
             int hit = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             if (hit != g_hover) {
+                int old = g_hover;
                 g_hover = hit;
-                InvalidateRect(hwnd, NULL, FALSE);
+                InvalidateHotPair(hwnd, old, hit);
             }
             {
                 TRACKMOUSEEVENT tme;
@@ -746,8 +855,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_MOUSELEAVE:
         if (g_hover) {
+            int old = g_hover;
             g_hover = ID_NONE;
-            InvalidateRect(hwnd, NULL, FALSE);
+            InvalidateHotPair(hwnd, old, ID_NONE);
         }
         return 0;
 
@@ -872,21 +982,38 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_SCANDONE:
         {
             ScanPack *pack = (ScanPack *)lParam;
+            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
             if (pack) {
-                if (!pack->cats.empty()) g_cats = pack->cats;
+                if (pack->ids.empty()) {
+                    if (!pack->cats.empty()) g_cats = pack->cats;
+                    RefreshSelectionDefaults();
+                } else {
+                    /* 局部重测：按分类下标回填，其余分类保持原值 */
+                    for (size_t k = 0; k < pack->ids.size() && k < pack->cats.size(); k++) {
+                        int idx = pack->ids[k];
+                        if (idx < 0 || idx >= (int)g_cats.size()) continue;
+                        g_cats[idx] = pack->cats[k];
+                        if (!g_cats[idx].available || g_cats[idx].size <= 0) g_sel[idx] = false;
+                    }
+                }
                 g_scanDone = TRUE;
                 g_scanning = FALSE;
                 g_scanPct = 100;
-                g_scannedAt = CurrentTimeTag();
-                RefreshSelectionDefaults();
+                g_scannedAt = pack->scannedAt;
                 {
                     i64 total = 0;
                     for (size_t i = 0; i < g_cats.size(); i++) {
                         if (!g_cats[i].safe) continue;
                         if (g_cats[i].available) total += g_cats[i].size;
                     }
-                    SetStatus(total > 0 ? (L"扫描完成，可安全清理 " + FmtBytes(total)) : L"扫描完成，磁盘很干净", total > 0 ? 0 : 0);
-                }
+                    SetStatus(g_cancelRequest ? L"扫描已取消"
+                              : (total > 0 ? (L"扫描完成，可安全清理 " + FmtBytes(total)) : L"扫描完成，磁盘很干净"), 0);
+                    if (!g_cancelRequest && g_scanStartTick) {
+                        DWORD ms = GetTickCount() - g_scanStartTick;
+                        wchar_t sec[32];
+                        swprintf(sec, 32, L"%.1f", (double)ms / 1000.0);
+                        SetStatus(g_statusText + L" · 用时 " + sec + L" 秒", 0);
+                    }                }
                 delete pack;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -896,20 +1023,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_CLEANDONE:
         {
             CleanPack *pack = (CleanPack *)lParam;
+            std::vector<int> ids;
+            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
             if (pack) {
                 g_result = pack->result;
+                ids = pack->ids;
                 g_hasResult = TRUE;
                 g_resultMode = g_mode;
                 g_cleaning = FALSE;
                 g_cleanPct = 100;
                 SetStatus(L"清理完成，释放 " + FmtBytes(g_result.freed), g_result.failed ? 2 : 0);
                 delete pack;
-                /* 清理后刷新体积数据 */
-                g_scanDone = FALSE;
+                /* 只重测刚清理过的几类，不再整轮扫描（原来要再跑一次全量） */
                 g_scanning = TRUE;
                 g_scanPct = 0;
                 g_scanText = L"正在更新体积数据…";
-                StartScan(hwnd);
+                if (ids.empty()) StartScan(hwnd);
+                else StartScanSubset(hwnd, ids);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
         }
@@ -918,6 +1048,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_TGTDONE:
         {
             TargetPack *pack = (TargetPack *)lParam;
+            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
             if (pack) {
                 g_roots = pack->roots;
                 g_tgtBase = pack->baseDir;
@@ -944,6 +1075,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_TRASHDONE:
         {
             TrashResult *res = (TrashResult *)lParam;
+            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
             if (res) {
                 g_trashResult = *res;
                 g_hasTrashResult = TRUE;
@@ -977,6 +1109,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_CLOSE:
+        /* 扫描/清理中关窗：先请求取消并等后台线程收尾，避免目录删到一半就被杀进程 */
+        if (g_scanning || g_cleaning || g_tgtScanning || g_tgtTrashing) {
+            RequestCancel();
+            WaitWorkerDone(4000);
+            g_scanning = g_cleaning = g_tgtScanning = g_tgtTrashing = false;
+        }
         SaveSettings();
         ReleaseResources();
         DestroyWindow(hwnd);
@@ -1052,7 +1190,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
         pDwm(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &pref, sizeof(pref));
     }
 
-    ShowWindow(hwnd, nShow);
+    ShowWindow(hwnd, g_winMax ? SW_MAXIMIZE : nShow);
     UpdateWindow(hwnd);
 
     /* 启动后自动扫描一次，界面立即有内容 */

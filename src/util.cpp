@@ -12,12 +12,81 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 namespace fs = std::filesystem;
+using Microsoft::WRL::ComPtr;
 
 namespace qy {
 
 namespace {
+
+// 调用 WIC 的线程未必初始化过 COM：按需初始化，已初始化（含 MTA）时直接沿用
+class ComScope {
+ public:
+  ComScope() { owned_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)); }
+  ~ComScope() {
+    if (owned_) CoUninitialize();
+  }
+  ComScope(const ComScope&) = delete;
+  ComScope& operator=(const ComScope&) = delete;
+
+ private:
+  bool owned_ = false;
+};
+
+ComPtr<IWICImagingFactory> createWicFactory() {
+  ComPtr<IWICImagingFactory> factory;
+  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.GetAddressOf()));
+  if (FAILED(hr)) return nullptr;
+  return factory;
+}
+
+bool encodePngWic(IWICImagingFactory* factory, IWICBitmapSource* source, UINT width, UINT height,
+                  const std::wstring& outPath) {
+  if (!factory || !source || width == 0 || height == 0) return false;
+  ensureDir(parentDir(outPath));
+
+  // 先写 .tmp 再替换：中途失败也不会把已有的 icon.png 截成 0 字节
+  std::wstring tempPath = outPath + L".tmp";
+  ComPtr<IWICStream> stream;
+  if (FAILED(factory->CreateStream(stream.GetAddressOf()))) return false;
+  if (FAILED(stream->InitializeFromFilename(tempPath.c_str(), GENERIC_WRITE))) return false;
+
+  ComPtr<IWICBitmapEncoder> encoder;
+  if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf()))) {
+    return false;
+  }
+  if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
+
+  ComPtr<IWICBitmapFrameEncode> frame;
+  ComPtr<IPropertyBag2> properties;
+  if (FAILED(encoder->CreateNewFrame(frame.GetAddressOf(), properties.GetAddressOf()))) return false;
+  if (FAILED(frame->Initialize(properties.Get()))) return false;
+  if (FAILED(frame->SetSize(width, height))) return false;
+
+  WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+  if (FAILED(frame->SetPixelFormat(&format))) return false;
+  if (FAILED(frame->WriteSource(source, nullptr))) return false;
+  if (FAILED(frame->Commit())) return false;
+  bool committed = SUCCEEDED(encoder->Commit());
+
+  stream.Reset();  // 释放文件句柄后才能替换目标文件
+  encoder.Reset();
+  frame.Reset();
+
+  if (!committed) {
+    DeleteFileW(tempPath.c_str());
+    return false;
+  }
+  if (!MoveFileExW(tempPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DeleteFileW(tempPath.c_str());
+    return false;
+  }
+  return true;
+}
 
 std::wstring errorText(DWORD code) {
   wchar_t* buffer = nullptr;
@@ -34,47 +103,6 @@ std::wstring errorText(DWORD code) {
   }
   LocalFree(buffer);
   return text;
-}
-
-uint32_t crcTable[256];
-bool crcReady = false;
-
-void initCrc() {
-  if (crcReady) return;
-  for (uint32_t n = 0; n < 256; ++n) {
-    uint32_t c = n;
-    for (int k = 0; k < 8; ++k) {
-      c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-    }
-    crcTable[n] = c;
-  }
-  crcReady = true;
-}
-
-uint32_t crc32(const unsigned char* data, size_t length) {
-  initCrc();
-  uint32_t c = 0xFFFFFFFFu;
-  for (size_t i = 0; i < length; ++i) {
-    c = crcTable[(c ^ data[i]) & 0xFF] ^ (c >> 8);
-  }
-  return c ^ 0xFFFFFFFFu;
-}
-
-void pushBe32(std::vector<unsigned char>& out, uint32_t v) {
-  out.push_back(static_cast<unsigned char>((v >> 24) & 0xFF));
-  out.push_back(static_cast<unsigned char>((v >> 16) & 0xFF));
-  out.push_back(static_cast<unsigned char>((v >> 8) & 0xFF));
-  out.push_back(static_cast<unsigned char>(v & 0xFF));
-}
-
-void pushChunk(std::vector<unsigned char>& png, const char type[4],
-               const std::vector<unsigned char>& data) {
-  pushBe32(png, static_cast<uint32_t>(data.size()));
-  size_t crcStart = png.size();
-  png.insert(png.end(), type, type + 4);
-  png.insert(png.end(), data.begin(), data.end());
-  uint32_t crc = crc32(png.data() + crcStart, png.size() - crcStart);
-  pushBe32(png, crc);
 }
 
 }  // namespace
@@ -187,19 +215,6 @@ std::vector<std::wstring> listFiles(const std::wstring& dir) {
   return out;
 }
 
-std::vector<std::wstring> listFilesRecursive(const std::wstring& dir) {
-  std::vector<std::wstring> out;
-  std::error_code code;
-  fs::recursive_directory_iterator it(fs::path(dir), fs::directory_options::skip_permission_denied,
-                                      code);
-  if (code) return out;
-  for (const auto& entry : it) {
-    std::error_code entryCode;
-    if (entry.is_regular_file(entryCode)) out.push_back(entry.path().wstring());
-  }
-  return out;
-}
-
 size_t fileSize(const std::wstring& path) {
   std::error_code code;
   auto size = fs::file_size(fs::path(path), code);
@@ -283,6 +298,14 @@ std::string randomId() {
 void appendLog(const std::wstring& dir, const std::string& name, const std::string& message) {
   ensureDir(dir);
   std::wstring file = joinPath(dir, toWide(name) + L".log");
+  // 单文件超过 1 MB 就滚动成 .log.1（只保留一个历史文件），避免日志无限增长
+  const size_t kMaxBytes = 1024 * 1024;
+  if (fileSize(file) > kMaxBytes) {
+    std::wstring backup = file + L".1";
+    std::error_code code;
+    fs::remove(fs::path(backup), code);
+    fs::rename(fs::path(file), fs::path(backup), code);
+  }
   std::ofstream stream(fs::path(file), std::ios::binary | std::ios::app);
   if (!stream) return;
   stream << "[" << nowIso() << "] " << message << "\n";
@@ -334,73 +357,122 @@ bool readFileBytes(const std::wstring& path, std::vector<unsigned char>* out) {
   return static_cast<bool>(stream) || stream.gcount() == size;
 }
 
-bool writePng(const std::wstring& path, const std::vector<unsigned char>& rgba, int width,
-              int height) {
-  if (width <= 0 || height <= 0) return false;
-  if (rgba.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 4) return false;
-  if (rgba.empty()) return false;
+bool scaleImageToPng(const std::wstring& source, const std::wstring& outPath, int size) {
+  if (size <= 0 || !fileExists(source)) return false;
 
-  // 原始扫描线：每行前面加 filter 字节 0
-  std::vector<unsigned char> raw;
-  raw.reserve(static_cast<size_t>(height) * (static_cast<size_t>(width) * 4 + 1));
-  for (int y = 0; y < height; ++y) {
-    raw.push_back(0);
-    const unsigned char* row = rgba.data() + static_cast<size_t>(y) * width * 4;
-    raw.insert(raw.end(), row, row + static_cast<size_t>(width) * 4);
+  ComScope com;
+  auto factory = createWicFactory();
+  if (!factory) return false;
+
+  ComPtr<IWICBitmapDecoder> decoder;
+  HRESULT hr = factory->CreateDecoderFromFilename(source.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnDemand,
+                                                  decoder.GetAddressOf());
+  if (FAILED(hr)) return false;
+
+  ComPtr<IWICBitmapFrameDecode> frame;
+  // ICO 是多帧的（16/32/48/256 各一张），得挑最大的那帧，否则会被缩到 16px 糊成一片
+  UINT frameCount = 0;
+  if (SUCCEEDED(decoder->GetFrameCount(&frameCount)) && frameCount > 1) {
+    UINT bestArea = 0;
+    for (UINT i = 0; i < frameCount; ++i) {
+      ComPtr<IWICBitmapFrameDecode> candidate;
+      UINT candidateWidth = 0;
+      UINT candidateHeight = 0;
+      if (FAILED(decoder->GetFrame(i, candidate.GetAddressOf()))) continue;
+      if (FAILED(candidate->GetSize(&candidateWidth, &candidateHeight))) continue;
+      UINT area = candidateWidth * candidateHeight;
+      if (area > bestArea) {
+        bestArea = area;
+        frame = candidate;
+      }
+    }
+    if (!frame) {
+      if (FAILED(decoder->GetFrame(0, frame.GetAddressOf()))) return false;
+    }
+  } else if (FAILED(decoder->GetFrame(0, frame.GetAddressOf()))) {
+    return false;
   }
 
-  // zlib：全部使用 stored 块，避免引入第三方压缩库
-  std::vector<unsigned char> zlibStream;
-  zlibStream.push_back(0x78);
-  zlibStream.push_back(0x01);
-  size_t offset = 0;
-  while (offset < raw.size()) {
-    size_t chunk = raw.size() - offset;
-    if (chunk > 65535) chunk = 65535;
-    bool final = offset + chunk >= raw.size();
-    zlibStream.push_back(static_cast<unsigned char>(final ? 1 : 0));
-    zlibStream.push_back(static_cast<unsigned char>(chunk & 0xFF));
-    zlibStream.push_back(static_cast<unsigned char>((chunk >> 8) & 0xFF));
-    zlibStream.push_back(static_cast<unsigned char>((~chunk) & 0xFF));
-    zlibStream.push_back(static_cast<unsigned char>(((~chunk) >> 8) & 0xFF));
-    zlibStream.insert(zlibStream.end(), raw.begin() + offset, raw.begin() + offset + chunk);
-    offset += chunk;
-    if (final) break;
-  }
-  uint32_t adlerA = 1, adlerB = 0;
-  for (unsigned char c : raw) {
-    adlerA = (adlerA + c) % 65521;
-    adlerB = (adlerB + adlerA) % 65521;
-  }
-  pushBe32(zlibStream, (adlerB << 16) | adlerA);
+  UINT width = 0;
+  UINT height = 0;
+  if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0) return false;
 
-  std::vector<unsigned char> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
-  std::vector<unsigned char> ihdr;
-  pushBe32(ihdr, static_cast<uint32_t>(width));
-  pushBe32(ihdr, static_cast<uint32_t>(height));
-  ihdr.push_back(8);   // bit depth
-  ihdr.push_back(6);   // color type: RGBA
-  ihdr.push_back(0);
-  ihdr.push_back(0);
-  ihdr.push_back(0);
-  pushChunk(png, "IHDR", ihdr);
-  pushChunk(png, "IDAT", zlibStream);
-  pushChunk(png, "IEND", {});
+  // 等比缩到 size 见方；本身已够小的图不放大，避免糊掉
+  UINT longest = width > height ? width : height;
+  UINT target = static_cast<UINT>(size);
+  UINT outWidth = width;
+  UINT outHeight = height;
+  if (longest > target) {
+    outWidth = static_cast<UINT>((static_cast<unsigned long long>(width) * target + longest - 1) /
+                                 longest);
+    outHeight = static_cast<UINT>((static_cast<unsigned long long>(height) * target + longest - 1) /
+                                  longest);
+    if (outWidth == 0) outWidth = 1;
+    if (outHeight == 0) outHeight = 1;
+  }
 
-  ensureDir(parentDir(path));
-  std::ofstream stream(fs::path(path), std::ios::binary | std::ios::trunc);
-  if (!stream) return false;
-  stream.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
-  return static_cast<bool>(stream);
+  ComPtr<IWICBitmapScaler> scaler;
+  if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf()))) return false;
+  hr = scaler->Initialize(frame.Get(), outWidth, outHeight, WICBitmapInterpolationModeFant);
+  if (FAILED(hr)) return false;
+
+  return encodePngWic(factory.Get(), scaler.Get(), outWidth, outHeight, outPath);
+}
+
+bool writePngFromHicon(HICON icon, const std::wstring& outPath, int maxSize) {
+  if (!icon) return false;
+
+  ComScope com;
+  auto factory = createWicFactory();
+  if (!factory) return false;
+
+  // 注意：不能用「CreateDIBSection + DrawIconEx」取像素。
+  // 老式图标（只有颜色位图 + AND 掩码、没有 32bpp alpha）画到 32 位 DIB 上时
+  // GDI 不会补 alpha，取出来整张 alpha=0，页面就显示成空白方块。
+  // WIC 的 CreateBitmapFromHICON 会正确合成掩码并生成 alpha，两类图标都能用。
+  ComPtr<IWICBitmap> bitmap;
+  if (FAILED(factory->CreateBitmapFromHICON(icon, bitmap.GetAddressOf()))) return false;
+
+  UINT width = 0;
+  UINT height = 0;
+  if (FAILED(bitmap->GetSize(&width, &height)) || width == 0 || height == 0) return false;
+
+  UINT longest = width > height ? width : height;
+  UINT target = static_cast<UINT>(maxSize);
+  if (longest <= target) {
+    return encodePngWic(factory.Get(), bitmap.Get(), width, height, outPath);
+  }
+
+  // 只缩不放：32px 的老图标放大只会糊，保持原尺寸让浏览器自己缩
+  UINT outWidth =
+      static_cast<UINT>((static_cast<unsigned long long>(width) * target + longest - 1) / longest);
+  UINT outHeight =
+      static_cast<UINT>((static_cast<unsigned long long>(height) * target + longest - 1) / longest);
+  if (outWidth == 0) outWidth = 1;
+  if (outHeight == 0) outHeight = 1;
+
+  ComPtr<IWICBitmapScaler> scaler;
+  if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf()))) return false;
+  if (FAILED(scaler->Initialize(bitmap.Get(), outWidth, outHeight, WICBitmapInterpolationModeFant))) {
+    return false;
+  }
+  return encodePngWic(factory.Get(), scaler.Get(), outWidth, outHeight, outPath);
 }
 
 bool extractIconPng(const std::wstring& source, const std::wstring& outPath, int size) {
-  HICON icon = nullptr;
+  // 图片文件（png/jpg/ico/bmp）直接解码缩放，别去走 shell 图标
+  std::wstring extension = fileExtension(source);
+  for (auto& ch : extension) ch = static_cast<wchar_t>(towlower(ch));
+  if (extension == L"png" || extension == L"jpg" || extension == L"jpeg" || extension == L"ico" ||
+      extension == L"bmp") {
+    if (scaleImageToPng(source, outPath, size)) return true;
+  }
 
+  HICON icon = nullptr;
   HICON candidates[4] = {nullptr, nullptr, nullptr, nullptr};
-  int sizes[4] = {size, 128, 64, 32};
+  int sizes[4] = {256, 128, 64, 32};
   for (int i = 0; i < 4; ++i) {
-    if (sizes[i] <= 0) continue;
     HICON found = nullptr;
     UINT count = PrivateExtractIconsW(source.c_str(), 0, sizes[i], sizes[i], &found, nullptr, 1, 0);
     if (count > 0 && found) {
@@ -409,7 +481,7 @@ bool extractIconPng(const std::wstring& source, const std::wstring& outPath, int
     }
   }
   if (!icon) {
-    // 目录或特殊文件：退回系统文件夹图标
+    // 快捷方式、目录或特殊文件：交给 shell 拿关联图标
     SHFILEINFOW info{};
     if (SHGetFileInfoW(source.c_str(), 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON)) {
       icon = info.hIcon;
@@ -417,45 +489,226 @@ bool extractIconPng(const std::wstring& source, const std::wstring& outPath, int
   }
   if (!icon) return false;
 
-  int target = size;
-  BITMAPINFO bmi{};
-  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-  bmi.bmiHeader.biWidth = target;
-  bmi.bmiHeader.biHeight = -target;
-  bmi.bmiHeader.biPlanes = 1;
-  bmi.bmiHeader.biBitCount = 32;
-  bmi.bmiHeader.biCompression = BI_RGB;
-
-  void* pixels = nullptr;
-  HDC screen = GetDC(nullptr);
-  HDC memory = CreateCompatibleDC(screen);
-  HBITMAP bitmap = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &pixels, nullptr, 0);
-  bool ok = false;
-  if (bitmap && pixels) {
-    HGDIOBJ old = SelectObject(memory, bitmap);
-    std::vector<unsigned char> rgba(static_cast<size_t>(target) * target * 4, 0);
-    std::memset(pixels, 0, rgba.size());
-    DrawIconEx(memory, 0, 0, icon, target, target, 0, nullptr, DI_NORMAL);
-
-    unsigned char* source32 = static_cast<unsigned char*>(pixels);
-    for (size_t i = 0; i < rgba.size(); i += 4) {
-      rgba[i + 0] = source32[i + 2];
-      rgba[i + 1] = source32[i + 1];
-      rgba[i + 2] = source32[i + 0];
-      rgba[i + 3] = source32[i + 3];
-    }
-    ok = writePng(outPath, rgba, target, target);
-    SelectObject(memory, old);
-  }
-  if (bitmap) DeleteObject(bitmap);
-  DeleteDC(memory);
-  ReleaseDC(nullptr, screen);
+  bool ok = writePngFromHicon(icon, outPath, size);
 
   if (icon) DestroyIcon(icon);
   for (HICON candidate : candidates) {
     if (candidate && candidate != icon) DestroyIcon(candidate);
   }
   return ok;
+}
+
+namespace {
+
+// 取解码器里面积最大的一帧（ICO 内是 16/32/48/256 多帧）
+ComPtr<IWICBitmapFrameDecode> decodeLargestFrame(IWICImagingFactory* factory,
+                                                 const std::wstring& source) {
+  ComPtr<IWICBitmapDecoder> decoder;
+  if (FAILED(factory->CreateDecoderFromFilename(source.c_str(), nullptr, GENERIC_READ,
+                                                WICDecodeMetadataCacheOnDemand,
+                                                decoder.GetAddressOf()))) {
+    return nullptr;
+  }
+  UINT frameCount = 0;
+  if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0) return nullptr;
+
+  ComPtr<IWICBitmapFrameDecode> best;
+  UINT bestArea = 0;
+  for (UINT i = 0; i < frameCount; ++i) {
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT width = 0;
+    UINT height = 0;
+    if (FAILED(decoder->GetFrame(i, frame.GetAddressOf()))) continue;
+    if (FAILED(frame->GetSize(&width, &height))) continue;
+    UINT area = width * height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = frame;
+    }
+  }
+  return best;
+}
+
+// 生成一帧 ICO 内嵌位图：BITMAPINFOHEADER + 倒序 32bpp BGRA + 全零 AND 掩码（alpha 已表达透明）
+bool buildIcoDibEntry(IWICImagingFactory* factory, IWICBitmapSource* source, UINT size,
+                      std::vector<unsigned char>* out) {
+  if (!out || size == 0) return false;
+
+  ComPtr<IWICBitmapScaler> scaler;
+  if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf()))) return false;
+  if (FAILED(scaler->Initialize(source, size, size, WICBitmapInterpolationModeFant))) return false;
+
+  ComPtr<IWICFormatConverter> converter;
+  if (FAILED(factory->CreateFormatConverter(converter.GetAddressOf()))) return false;
+  if (FAILED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppBGRA,
+                                   WICBitmapDitherTypeNone, nullptr, 0.0,
+                                   WICBitmapPaletteTypeCustom))) {
+    return false;
+  }
+
+  UINT stride = size * 4;
+  std::vector<unsigned char> pixels(static_cast<size_t>(stride) * size);
+  if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()),
+                                   pixels.data()))) {
+    return false;
+  }
+
+  UINT maskStride = ((size + 31) / 32) * 4;
+  std::vector<unsigned char> mask(static_cast<size_t>(maskStride) * size, 0);
+
+  BITMAPINFOHEADER header{};
+  header.biSize = sizeof(BITMAPINFOHEADER);
+  header.biWidth = static_cast<LONG>(size);
+  header.biHeight = static_cast<LONG>(size * 2);  // XOR + AND 高度翻倍
+  header.biPlanes = 1;
+  header.biBitCount = 32;
+  header.biCompression = BI_RGB;
+  header.biSizeImage = stride * size;
+
+  out->assign(sizeof(BITMAPINFOHEADER) + pixels.size() + mask.size(), 0);
+  std::memcpy(out->data(), &header, sizeof(header));
+  unsigned char* cursor = out->data() + sizeof(header);
+  for (UINT row = 0; row < size; ++row) {
+    // DIB 是自下而上存储
+    const unsigned char* srcRow = pixels.data() + static_cast<size_t>(size - 1 - row) * stride;
+    std::memcpy(cursor, srcRow, stride);
+    cursor += stride;
+  }
+  std::memcpy(cursor, mask.data(), mask.size());
+  return true;
+}
+
+}  // namespace
+
+bool writeIcoFromImage(const std::wstring& source, const std::wstring& outPath) {
+  if (!fileExists(source) || outPath.empty()) return false;
+
+  ComScope com;
+  auto factory = createWicFactory();
+  if (!factory) return false;
+
+  auto frame = decodeLargestFrame(factory.Get(), source);
+  if (!frame) return false;
+
+  const UINT sizes[] = {16, 24, 32, 48, 64, 128, 256};
+  struct Entry {
+    UINT size = 0;
+    std::vector<unsigned char> bytes;
+  };
+  std::vector<Entry> entries;
+  entries.reserve(ARRAYSIZE(sizes));
+  for (UINT size : sizes) {
+    Entry entry;
+    entry.size = size;
+    if (!buildIcoDibEntry(factory.Get(), frame.Get(), size, &entry.bytes)) return false;
+    entries.push_back(std::move(entry));
+  }
+
+  std::vector<unsigned char> file;
+  UINT headerBytes = 6 + 16 * static_cast<UINT>(entries.size());
+  file.reserve(headerBytes + 256 * 256 * 5);
+
+  auto put16 = [&file](unsigned value) {
+    file.push_back(static_cast<unsigned char>(value & 0xFF));
+    file.push_back(static_cast<unsigned char>((value >> 8) & 0xFF));
+  };
+  auto put32 = [&file](unsigned value) {
+    file.push_back(static_cast<unsigned char>(value & 0xFF));
+    file.push_back(static_cast<unsigned char>((value >> 8) & 0xFF));
+    file.push_back(static_cast<unsigned char>((value >> 16) & 0xFF));
+    file.push_back(static_cast<unsigned char>((value >> 24) & 0xFF));
+  };
+
+  put16(0);  // reserved
+  put16(1);  // type: icon
+  put16(static_cast<unsigned>(entries.size()));
+
+  UINT offset = headerBytes;
+  for (const Entry& entry : entries) {
+    unsigned char dimension = static_cast<unsigned char>(entry.size >= 256 ? 0 : entry.size);
+    file.push_back(dimension);
+    file.push_back(dimension);
+    file.push_back(0);  // color count
+    file.push_back(0);  // reserved
+    put16(1);           // planes
+    put16(32);          // bit count
+    put32(static_cast<unsigned>(entry.bytes.size()));
+    put32(offset);
+    offset += static_cast<UINT>(entry.bytes.size());
+  }
+  for (const Entry& entry : entries) {
+    file.insert(file.end(), entry.bytes.begin(), entry.bytes.end());
+  }
+
+  ensureDir(parentDir(outPath));
+  std::wstring tempPath = outPath + L".tmp";
+  {
+    std::ofstream stream(tempPath.c_str(), std::ios::binary | std::ios::trunc);
+    if (!stream) return false;
+    stream.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    stream.close();
+    if (!stream) {
+      DeleteFileW(tempPath.c_str());
+      return false;
+    }
+  }
+  if (!MoveFileExW(tempPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DeleteFileW(tempPath.c_str());
+    return false;
+  }
+  return true;
+}
+
+namespace {
+
+const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+// 值名按 exe 名区分，避免和别的工具的 "QingYan" 撞车
+const wchar_t* const kAutoStartValue = L"QingYanLauncher";
+
+}  // namespace
+
+bool setAutoStart(bool enabled, const std::wstring& command, std::wstring* error) {
+  HKEY key = nullptr;
+  LONG status = RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                                nullptr);
+  if (status != ERROR_SUCCESS) {
+    if (error) *error = errorText(static_cast<DWORD>(status));
+    return false;
+  }
+
+  bool ok = true;
+  if (enabled) {
+    // REG_SZ 必须带上结尾的 L'\0'，否则部分系统会把最后一位吃掉
+    DWORD bytes = static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t));
+    status = RegSetValueExW(key, kAutoStartValue, 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(command.c_str()), bytes);
+    if (status != ERROR_SUCCESS) {
+      ok = false;
+      if (error) *error = errorText(static_cast<DWORD>(status));
+    }
+  } else {
+    status = RegDeleteValueW(key, kAutoStartValue);
+    // 本来就不存在也算成功
+    if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) {
+      ok = false;
+      if (error) *error = errorText(static_cast<DWORD>(status));
+    }
+  }
+  RegCloseKey(key);
+  return ok;
+}
+
+bool isAutoStartEnabled() {
+  HKEY key = nullptr;
+  LONG status = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &key);
+  if (status != ERROR_SUCCESS) return false;
+
+  DWORD type = 0;
+  DWORD bytes = 0;
+  status = RegQueryValueExW(key, kAutoStartValue, nullptr, &type, nullptr, &bytes);
+  bool exists = status == ERROR_SUCCESS && type == REG_SZ && bytes > sizeof(wchar_t);
+  RegCloseKey(key);
+  return exists;
 }
 
 bool shellOpen(const std::wstring& target, std::wstring* error) {
@@ -488,38 +741,6 @@ bool shellReveal(const std::wstring& path) {
   info.lpParameters = command.c_str();
   info.nShow = SW_SHOWNORMAL;
   return ShellExecuteExW(&info) != 0;
-}
-
-bool shellRunElevatedHidden(const std::wstring& file, const std::wstring& args,
-                            const std::wstring& cwd) {
-  SHELLEXECUTEINFOW info{};
-  info.cbSize = sizeof(info);
-  info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-  info.lpVerb = L"open";
-  info.lpFile = file.c_str();
-  info.lpParameters = args.empty() ? nullptr : args.c_str();
-  info.lpDirectory = cwd.empty() ? nullptr : cwd.c_str();
-  info.nShow = SW_HIDE;
-  if (!ShellExecuteExW(&info)) return false;
-  if (info.hProcess) CloseHandle(info.hProcess);
-  return true;
-}
-
-HANDLE shellExecute(const std::wstring& file, const std::wstring& args, const std::wstring& cwd,
-                    std::wstring* error) {
-  SHELLEXECUTEINFOW info{};
-  info.cbSize = sizeof(info);
-  info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-  info.lpVerb = L"open";
-  info.lpFile = file.c_str();
-  info.lpParameters = args.empty() ? nullptr : args.c_str();
-  info.lpDirectory = cwd.empty() ? nullptr : cwd.c_str();
-  info.nShow = SW_SHOWNORMAL;
-  if (!ShellExecuteExW(&info)) {
-    if (error) *error = errorText(GetLastError());
-    return nullptr;
-  }
-  return info.hProcess;
 }
 
 HANDLE spawnProcess(const std::wstring& exe, const std::wstring& arguments, const std::wstring& cwd,

@@ -211,6 +211,42 @@ class NavigationHandler : public ICoreWebView2NavigationCompletedEventHandler {
   LONG ref_ = 1;
 };
 
+// TrySuspend 的完成回调：只记录结果，挂起状态以 get_IsSuspended 为准
+class TrySuspendHandler : public ICoreWebView2TrySuspendCompletedHandler {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2TrySuspendCompletedHandler)) {
+      *ppv = static_cast<ICoreWebView2TrySuspendCompletedHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, BOOL isSuccessful) override {
+    char buffer[160];
+    std::snprintf(buffer, sizeof(buffer), "suspend hr=0x%08lX ok=%d",
+                  static_cast<unsigned long>(errorCode), isSuccessful ? 1 : 0);
+    qy::appendLog(gPaths.logsDir, "webview2", buffer);
+    Release();
+    return S_OK;
+  }
+
+ private:
+  LONG ref_ = 1;
+};
+
 }  // namespace
 
 WebViewHost::~WebViewHost() { stop(); }
@@ -312,7 +348,6 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
 
   if (!bootScript_.empty()) {
     webview_->AddScriptToExecuteOnDocumentCreated(bootScript_.c_str(), nullptr);
-    bootScript_.clear();
   }
 
   std::string bridgeScript = qy::readTextFile(qy::joinPath(pageDir_, L"bridge.js"));
@@ -344,6 +379,48 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
         return TRUE;
       },
       reinterpret_cast<LPARAM>(&childWindow_));
+
+  // 重建控制器时窗口已经是现有尺寸，先按当前客户区摆好，避免首帧尺寸为 0
+  RECT client{};
+  GetClientRect(window_, &client);
+  controller->put_Bounds(client);
+  return true;
+}
+
+void WebViewHost::closeView() {
+  if (webview_) {
+    webview_->Stop();
+    webview_->Release();
+    webview_ = nullptr;
+  }
+  if (controller_) {
+    controller_->Close();
+    controller_->Release();
+    controller_ = nullptr;
+  }
+  childWindow_ = nullptr;
+  suspended_ = false;
+  qy::appendLog(gPaths.logsDir, "webview2", "webview closed for idle");
+}
+
+bool WebViewHost::reopen(HWND window, std::wstring* error) {
+  if (!environment_) {
+    if (error) *error = L"WebView2 环境不可用";
+    return false;
+  }
+  if (controller_ || webview_) return true;
+
+  window_ = window;
+  HRESULT hr = environment_->CreateCoreWebView2Controller(window_, new ControllerHandler(this));
+  if (FAILED(hr)) {
+    char buffer[128];
+    std::snprintf(buffer, sizeof(buffer), "reopen controller failed hr=0x%08lX",
+                  static_cast<unsigned long>(hr));
+    qy::appendLog(gPaths.logsDir, "webview2", buffer);
+    if (error) *error = L"重建 WebView2 失败";
+    return false;
+  }
+  qy::appendLog(gPaths.logsDir, "webview2", "webview reopen requested");
   return true;
 }
 
@@ -362,6 +439,61 @@ void WebViewHost::stop() {
     environment_->Release();
     environment_ = nullptr;
   }
+}
+
+void WebViewHost::setSuspended(bool suspended) {
+  if (suspendUnsupported_ || !controller_ || !webview_) return;
+  if (suspended == suspended_) return;
+
+  ICoreWebView2Controller2* controller2 = nullptr;
+  ICoreWebView2_3* webview3 = nullptr;
+  auto releaseAll = [&]() {
+    if (webview3) webview3->Release();
+    if (controller2) controller2->Release();
+  };
+
+  if (FAILED(controller_->QueryInterface(IID_ICoreWebView2Controller2,
+                                         reinterpret_cast<void**>(&controller2))) ||
+      !controller2) {
+    suspendUnsupported_ = true;
+    releaseAll();
+    qy::appendLog(gPaths.logsDir, "webview2", "controller2 unavailable, suspend disabled");
+    return;
+  }
+  if (FAILED(webview_->QueryInterface(IID_ICoreWebView2_3,
+                                      reinterpret_cast<void**>(&webview3))) ||
+      !webview3) {
+    suspendUnsupported_ = true;
+    releaseAll();
+    qy::appendLog(gPaths.logsDir, "webview2", "corewebview2_3 unavailable, suspend disabled");
+    return;
+  }
+
+  if (suspended) {
+    // TrySuspend 只对不可见的 WebView 生效，先隐藏再挂起
+    controller2->put_IsVisible(FALSE);
+    TrySuspendHandler* handler = new TrySuspendHandler();
+    HRESULT hr = webview3->TrySuspend(handler);
+    if (SUCCEEDED(hr)) {
+      suspended_ = true;
+    } else {
+      handler->Release();
+      char buffer[128];
+      std::snprintf(buffer, sizeof(buffer), "TrySuspend failed hr=0x%08lX",
+                    static_cast<unsigned long>(hr));
+      qy::appendLog(gPaths.logsDir, "webview2", buffer);
+      controller2->put_IsVisible(TRUE);
+    }
+  } else {
+    if (suspended_) {
+      webview3->Resume();
+      suspended_ = false;
+      qy::appendLog(gPaths.logsDir, "webview2", "webview resumed");
+    }
+    controller2->put_IsVisible(TRUE);
+  }
+
+  releaseAll();
 }
 
 void WebViewHost::setBounds(int width, int height) {

@@ -14,7 +14,10 @@
     scanning: false,
     shown: 0,
     threshold: 5,
+    videoThreshold: 3,
+    recycle: true,
     recursive: true,
+    minSize: 0,
     batch: 50,
     pane: 'list',
     startedAt: 0
@@ -110,17 +113,24 @@
   /* ---------------------------------------------------------- 配置与目录 */
 
   // 阈值 0 是合法取值，不能用 || 兜底
-  function normalizeThreshold(value) {
+  function normalizeThreshold(value, max) {
     var number = Number(value);
     if (value === null || value === undefined || value === '' || isNaN(number)) return 5;
-    return Math.min(10, Math.max(0, Math.round(number)));
+    return Math.min(max || 10, Math.max(0, Math.round(number)));
   }
 
-  function thresholdText(value) {
-    if (value === 0) return '0 = 只找几乎完全相同';
-    if (value <= 4) return value + ' = 严格比对';
-    if (value <= 7) return value + ' = 宽松比对';
-    return value + ' = 非常宽松';
+  function thresholdText(value, isVideo) {
+    if (value === 0) return isVideo ? '0 = 每帧几乎一致' : '0 = 只找几乎完全相同';
+    if (value <= 2) return value + ' = 严格比对';
+    if (value <= 6) return value + ' = 标准比对';
+    if (value <= 9) return value + ' = 宽松比对';
+    if (value <= 12) return value + ' = 非常宽松';
+    return value + ' = 极易误判';
+  }
+
+  function updateThresholdHint() {
+    el.thresholdHint.textContent = '图片 ' + thresholdText(S.threshold, false) +
+      ' · 视频 ' + thresholdText(S.videoThreshold, true);
   }
 
   function collectDirs() {
@@ -144,8 +154,11 @@
   function persistConfig() {
     api.saveConfig({
       lastDirectory: collectDirs()[0] || '',
-      threshold: S.threshold,
-      recursive: S.recursive
+      imageThreshold: S.threshold,
+      videoThreshold: S.videoThreshold,
+      useRecycleBin: S.recycle,
+      recursive: S.recursive,
+      minFileSize: S.minSize
     }).catch(function () {});
   }
 
@@ -231,7 +244,9 @@
 
   function groupReclaim(group) {
     if (typeof group.reclaim === 'number') return group.reclaim;
-    return (group.dups || []).reduce(function (sum, item) { return sum + (Number(item.size) || 0); }, 0);
+    return (group.dups || []).reduce(function (sum, item) {
+      return sum + (item.hardlink ? 0 : (Number(item.size) || 0));
+    }, 0);
   }
 
   function fileRow(item, isKeep, mode) {
@@ -241,6 +256,10 @@
       ? '<img loading="lazy" src="' + esc(fileUrl(item.path)) + '" alt="" onerror="this.parentNode.innerHTML=\'<span class=&quot;glyph&quot;>🖼</span>\'">'
       : '<span class="glyph">' + glyph + '</span>';
     var keep = isKeep ? '<span class="keep-badge">默认保留</span>' : '';
+    // 硬链接：同一份文件多一个名字，删掉不释放空间，删之前得让用户知道
+    var link = item.hardlink
+      ? '<span class="link-badge" title="与保留文件是同一份物理数据（硬链接），删除不会释放空间">硬链接</span>'
+      : '';
     return (
       '<div class="file">' +
         '<input type="checkbox" data-select="' + esc(item.path) + '"' + checked + '>' +
@@ -250,7 +269,7 @@
           '<div class="file-meta">' + esc(formatMeta(item, mode)) + '</div>' +
           '<div class="file-path">' + esc(dirOf(item.path)) + '</div>' +
         '</div>' +
-        '<div class="file-side">' + keep +
+        '<div class="file-side">' + keep + link +
           '<button class="icon-btn" data-action="reveal" data-path="' + esc(item.path) + '" title="在资源管理器中显示">📂</button>' +
           '<button class="icon-btn danger" data-action="delete" data-path="' + esc(item.path) + '" title="删除">🗑</button>' +
         '</div>' +
@@ -279,8 +298,16 @@
   function groupCard(group, index) {
     var total = groupTotal(group);
     var reclaim = groupReclaim(group);
+    var dups = group.dups || [];
+    // 单个大组（同一张图几百份副本）整组展开会把 DOM 撑爆，先折叠只显示前几条
+    var collapsed = !group._expanded && dups.length > 5;
     var rows = [fileRow(group.keep, true, S.mode)];
-    (group.dups || []).forEach(function (item) { rows.push(fileRow(item, false, S.mode)); });
+    var visible = collapsed ? dups.slice(0, 4) : dups;
+    visible.forEach(function (item) { rows.push(fileRow(item, false, S.mode)); });
+    var fold = collapsed
+      ? '<div class="group-actions fold-actions"><button class="mini" data-action="expand-group" data-group="' +
+        index + '">展开其余 ' + (dups.length - 4) + ' 个</button></div>'
+      : '';
     return (
       '<div class="group" data-group="' + index + '">' +
         '<div class="group-head">' +
@@ -294,6 +321,7 @@
           '</div>' +
         '</div>' +
         rows.join('') +
+        fold +
       '</div>'
     );
   }
@@ -342,15 +370,19 @@
       return;
     }
     var size = 0;
+    var links = 0;
     for (var i = 0; i < S.groups.length; i += 1) {
       var group = S.groups[i];
-      if (S.selected.has(group.keep.path)) size += Number(group.keep.size) || 0;
+      if (S.selected.has(group.keep.path)) {
+        if (group.keep.hardlink) links += 1; else size += Number(group.keep.size) || 0;
+      }
       (group.dups || []).forEach(function (item) {
-        if (S.selected.has(item.path)) size += Number(item.size) || 0;
+        if (!S.selected.has(item.path)) return;
+        if (item.hardlink) links += 1; else size += Number(item.size) || 0;
       });
     }
     el.selectedInfo.textContent = count
-      ? '已选择: ' + count + ' 个 · ' + fmtSize(size)
+      ? '已选择: ' + count + ' 个 · ' + fmtSize(size) + (links ? '（' + links + ' 个硬链接不释放空间）' : '')
       : '已选择: 0 个文件';
   }
 
@@ -385,7 +417,8 @@
       }
       if (!dups.length) return;
       groups.push({ keep: keep, dups: dups, reclaim: dups.reduce(function (sum, item) {
-        return sum + (Number(item.size) || 0);
+        // 硬链接只是同一份文件多一个名字，删掉不释放空间，不计入可释放体积
+        return sum + (item.hardlink ? 0 : (Number(item.size) || 0));
       }, 0) });
     });
     S.groups = groups;
@@ -407,8 +440,14 @@
       });
     }
     var body = kind === 'folder'
-      ? ('即将删除 ' + paths.length + ' 个空文件夹。\n删除后不可恢复，确认继续？')
-      : ('即将永久删除 ' + paths.length + ' 个文件' + (size ? '，共 ' + fmtSize(size) : '') + '。\n此操作不可恢复，确认继续？');
+      ? (S.recycle
+          ? ('即将把 ' + paths.length + ' 个空文件夹移到回收站，之后可从回收站还原。')
+          : ('即将永久删除 ' + paths.length + ' 个空文件夹。\n删除后不可恢复，确认继续？'))
+      : (S.recycle
+          ? ('即将把 ' + paths.length + ' 个文件' + (size ? '（共 ' + fmtSize(size) + '）' : '') +
+             '移到回收站，之后可从回收站还原。')
+          : ('即将永久删除 ' + paths.length + ' 个文件' + (size ? '，共 ' + fmtSize(size) : '') +
+             '。\n此操作不可恢复，确认继续？'));
 
     var ok = await confirmDialog({
       title: kind === 'folder' ? '确认删除空文件夹' : '确认删除文件',
@@ -440,8 +479,13 @@
       updateSelectionInfo();
       renderStats();
       if (S.pane === 'log') refreshLog();
-      toast('已删除 ' + (result.deletedCount || 0) + ' 个' + (kind === 'folder' ? '文件夹' : '文件') +
-        (result.failedCount ? ('，' + result.failedCount + ' 个失败') : ''));
+      var failed = result.failed || [];
+      var reason = failed.length && failed[0] && failed[0].message ? ('：' + failed[0].message) : '';
+      var fallback = Number(result.permanentFallback) || 0;
+      var tip = '已删除 ' + (result.deletedCount || 0) + ' 个' + (kind === 'folder' ? '文件夹' : '文件');
+      if (fallback) tip += '，其中 ' + fallback + ' 个路径过长已永久删除（不可还原）';
+      if (failed.length) tip += '，' + failed.length + ' 个失败' + reason;
+      toast(tip, failed.length > 0 || fallback > 0);
     } catch (error) {
       toast('删除失败: ' + error.message, true);
     }
@@ -552,7 +596,12 @@
       renderList();
       var duplicateCount = 0;
       S.groups.forEach(function (group) { duplicateCount += (group.dups || []).length; });
-      setStatus('发现 ' + S.groups.length + ' 组重复，共 ' + duplicateCount + ' 个副本（用时 ' + elapsed + ' 秒）');
+      var suffix = '';
+      if (result.hardlinkDups > 0) suffix += '，其中 ' + result.hardlinkDups + ' 个是硬链接（删除不省空间）';
+      if (result.skipped > 0) suffix += '，另有 ' + result.skipped + ' 个文件读不了已跳过';
+      setStatus('发现 ' + S.groups.length + ' 组重复，共 ' + duplicateCount + ' 个副本（用时 ' +
+        elapsed + ' 秒）' + suffix);
+      if (result.skipped > 0) toast(result.skipped + ' 个文件被占用或无权限，已跳过', true);
     }
 
     updateSelectionInfo();
@@ -585,7 +634,9 @@
         mode: mode,
         dirs: dirs,
         recursive: S.recursive,
-        threshold: S.threshold
+        threshold: S.threshold,
+        videoThreshold: S.videoThreshold,
+        minSize: S.minSize
       });
       handleResult(result);
     } catch (error) {
@@ -630,15 +681,34 @@
     };
 
     el.threshold.oninput = function () {
-      S.threshold = normalizeThreshold(el.threshold.value);
+      S.threshold = normalizeThreshold(el.threshold.value, 15);
       el.thresholdValue.textContent = String(S.threshold);
-      el.thresholdHint.textContent = thresholdText(S.threshold);
+      updateThresholdHint();
       clearTimeout(el.threshold._timer);
       el.threshold._timer = setTimeout(persistConfig, 500);
     };
 
+    el.videoThreshold.oninput = function () {
+      S.videoThreshold = normalizeThreshold(el.videoThreshold.value, 10);
+      el.videoThresholdValue.textContent = String(S.videoThreshold);
+      updateThresholdHint();
+      clearTimeout(el.videoThreshold._timer);
+      el.videoThreshold._timer = setTimeout(persistConfig, 500);
+    };
+
+    el.recycleCheck.onchange = function () {
+      S.recycle = el.recycleCheck.checked;
+      persistConfig();
+    };
+
     el.recursiveCheck.onchange = function () {
       S.recursive = el.recursiveCheck.checked;
+      persistConfig();
+    };
+
+    el.minSizeCheck.onchange = function () {
+      // 勾上就跳过 1KB 以下的文件：缩略图、占位文件互相判重没有意义
+      S.minSize = el.minSizeCheck.checked ? 1024 : 0;
       persistConfig();
     };
 
@@ -707,6 +777,11 @@
         removeGroupFromSelection(Number(actionEl.getAttribute('data-group')));
         refreshCheckboxes();
         updateSelectionInfo();
+      } else if (action === 'expand-group') {
+        var targetGroup = S.groups[Number(actionEl.getAttribute('data-group'))];
+        if (targetGroup) targetGroup._expanded = true;
+        renderList();
+        refreshCheckboxes();
       }
     });
 
@@ -776,8 +851,12 @@
     el.multiCheck = document.getElementById('multiCheck');
     el.threshold = document.getElementById('threshold');
     el.thresholdValue = document.getElementById('thresholdValue');
+    el.videoThreshold = document.getElementById('videoThreshold');
+    el.videoThresholdValue = document.getElementById('videoThresholdValue');
     el.thresholdHint = document.getElementById('thresholdHint');
+    el.recycleCheck = document.getElementById('recycleCheck');
     el.recursiveCheck = document.getElementById('recursiveCheck');
+    el.minSizeCheck = document.getElementById('minSizeCheck');
     el.cancelBtn = document.getElementById('cancelBtn');
     el.progressFill = document.getElementById('progressFill');
     el.status = document.getElementById('status');
@@ -807,12 +886,21 @@
     var config = boot && boot.lastDirectory !== undefined ? boot : await api.config();
     S.config = config || {};
     S.batch = Math.max(10, Number(config.batchSize) || 50);
-    S.threshold = normalizeThreshold(config.threshold);
+    S.threshold = normalizeThreshold(
+      config.imageThreshold !== undefined ? config.imageThreshold : config.threshold, 15);
+    S.videoThreshold = normalizeThreshold(
+      config.videoThreshold !== undefined ? config.videoThreshold : 3, 10);
+    S.recycle = config.useRecycleBin !== false;
     S.recursive = config.recursive !== false;
+    S.minSize = Number(config.minFileSize) > 0 ? Number(config.minFileSize) : 0;
 
     el.threshold.value = String(S.threshold);
     el.thresholdValue.textContent = String(S.threshold);
-    el.thresholdHint.textContent = thresholdText(S.threshold);
+    el.videoThreshold.value = String(S.videoThreshold);
+    el.videoThresholdValue.textContent = String(S.videoThreshold);
+    el.recycleCheck.checked = S.recycle;
+    el.minSizeCheck.checked = S.minSize > 0;
+    updateThresholdHint();
     el.recursiveCheck.checked = S.recursive;
     el.formats.textContent = config.formatsText || '支持格式: 加载失败';
 

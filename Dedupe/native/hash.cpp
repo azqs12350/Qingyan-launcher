@@ -1,6 +1,7 @@
 #include "hash.h"
 
 #define _USE_MATH_DEFINES
+#include <bcrypt.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -133,6 +134,58 @@ std::string md5Finish(Md5State& state) {
   return std::string(out, 32);
 }
 
+// BCrypt 的 MD5 是系统优化实现（有硬件加速版本），比自写循环快一个量级；
+// 老系统上没有 BCrypt 的 MD5 provider 时自动退回自写实现，摘要结果完全一致。
+class Md5Digest {
+ public:
+  Md5Digest() {
+    if (BCryptOpenAlgorithmProvider(&algorithm_, BCRYPT_MD5_ALGORITHM, nullptr, 0) == 0) {
+      if (BCryptCreateHash(algorithm_, &hash_, nullptr, 0, nullptr, 0, 0) == 0) {
+        native_ = true;
+      } else {
+        BCryptCloseAlgorithmProvider(algorithm_, 0);
+        algorithm_ = nullptr;
+      }
+    }
+  }
+
+  ~Md5Digest() {
+    if (hash_) BCryptDestroyHash(hash_);
+    if (algorithm_) BCryptCloseAlgorithmProvider(algorithm_, 0);
+  }
+
+  Md5Digest(const Md5Digest&) = delete;
+  Md5Digest& operator=(const Md5Digest&) = delete;
+
+  void update(const void* data, size_t length) {
+    if (length == 0) return;
+    if (native_) {
+      // BCrypt 的入参不是 const，但接口约定只读，这里的 const_cast 是安全的
+      BCryptHashData(hash_, static_cast<PUCHAR>(const_cast<void*>(data)),
+                     static_cast<ULONG>(length), 0);
+      return;
+    }
+    md5Update(state_, static_cast<const unsigned char*>(data), length);
+  }
+
+  std::string hex() {
+    if (!native_) return md5Finish(state_);
+    unsigned char digest[16] = {0};
+    if (BCryptFinishHash(hash_, digest, sizeof(digest), 0) != 0) return std::string();
+    BCryptDestroyHash(hash_);
+    hash_ = nullptr;
+    char out[33] = {0};
+    for (int i = 0; i < 16; ++i) std::snprintf(out + i * 2, 3, "%02x", digest[i]);
+    return std::string(out, 32);
+  }
+
+ private:
+  BCRYPT_ALG_HANDLE algorithm_ = nullptr;
+  BCRYPT_HASH_HANDLE hash_ = nullptr;
+  bool native_ = false;
+  Md5State state_;
+};
+
 /* --------------------------------------------------------------- 灰度/DCT */
 
 // DCT-II（scipy.fftpack.dct 的默认归一化），只取左上角 8×8 低频块
@@ -169,14 +222,20 @@ uint64_t hashFromGray(const unsigned char gray[kSampleSize * kSampleSize]) {
   double low[kHashSize][kHashSize];
   dctLowFreq(gray, low);
 
-  double values[kHashSize * kHashSize];
-  for (int i = 0; i < kHashSize * kHashSize; ++i) values[i] = low[i / kHashSize][i % kHashSize];
-  std::sort(values, values + kHashSize * kHashSize);
-  double median = (values[31] + values[32]) / 2.0;
+  // 直流分量 low[0][0] 是整幅图的平均亮度，量级远大于其余 63 个交流系数。
+  // 把它一起算中位数会把门槛整体抬高、让 bit 分布偏向 0，所以只用交流系数求中位数，
+  // 并输出 63 位有效指纹（第 64 位恒为 0，不影响汉明距离）。
+  const int kCoefficients = kHashSize * kHashSize - 1;
+  double values[kCoefficients];
+  for (int i = 1; i < kHashSize * kHashSize; ++i) {
+    values[i - 1] = low[i / kHashSize][i % kHashSize];
+  }
+  std::sort(values, values + kCoefficients);
+  double median = values[kCoefficients / 2];
 
   uint64_t hash = 0;
-  for (int i = 0; i < kHashSize * kHashSize; ++i) {
-    if (low[i / kHashSize][i % kHashSize] > median) hash |= (uint64_t(1) << i);
+  for (int i = 1; i < kHashSize * kHashSize; ++i) {
+    if (low[i / kHashSize][i % kHashSize] > median) hash |= (uint64_t(1) << (i - 1));
   }
   return hash;
 }
@@ -192,6 +251,48 @@ IWICImagingFactory* wicFactory() {
                      IID_IWICImagingFactory, reinterpret_cast<void**>(&factory));
   }
   return factory;
+}
+
+// 一帧解码 → 32×32 灰度。失败返回 false（矢量图、缺编解码器等）。
+bool decodeFrameGray(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
+                     unsigned char gray[kSampleSize * kSampleSize], ImageMeta* meta) {
+  UINT width = 0;
+  UINT height = 0;
+  frame->GetSize(&width, &height);
+  if (!width || !height) return false;
+  if (meta) {
+    meta->width = static_cast<int>(width);
+    meta->height = static_cast<int>(height);
+  }
+
+  IWICFormatConverter* converter = nullptr;
+  IWICBitmapScaler* scaler = nullptr;
+  bool ok = false;
+  do {
+    if (FAILED(factory->CreateFormatConverter(&converter)) || !converter) break;
+    if (FAILED(converter->Initialize(frame, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,
+                                     nullptr, 0, WICBitmapPaletteTypeCustom))) {
+      break;
+    }
+    if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler) break;
+    if (FAILED(scaler->Initialize(converter, kSampleSize, kSampleSize,
+                                  WICBitmapInterpolationModeFant))) {
+      break;
+    }
+
+    unsigned char pixels[kSampleSize * kSampleSize * 3];
+    if (FAILED(scaler->CopyPixels(nullptr, kSampleSize * 3, sizeof(pixels), pixels))) break;
+
+    for (int i = 0; i < kSampleSize * kSampleSize; ++i) {
+      const unsigned char* bgr = pixels + i * 3;
+      gray[i] = static_cast<unsigned char>(0.114 * bgr[0] + 0.587 * bgr[1] + 0.299 * bgr[2]);
+    }
+    ok = true;
+  } while (false);
+
+  if (scaler) scaler->Release();
+  if (converter) converter->Release();
+  return ok;
 }
 
 /* --------------------------------------------------------------------- MF */
@@ -270,6 +371,30 @@ bool readFrameGray(IMFSourceReader* reader, UINT32 width, UINT32 height, int str
   return ok;
 }
 
+/* ------------------------------------------------------------------ 文件读 */
+
+// 与 engine.cpp 的 withLongPath 同一规则：绝对路径加 \\?\ 前缀，越过 MAX_PATH
+std::wstring longForm(const std::wstring& raw) {
+  if (raw.empty()) return raw;
+  if (raw.size() >= 4 && raw.compare(0, 4, L"\\\\?\\") == 0) return raw;
+  std::wstring path = raw;
+  for (auto& c : path) {
+    if (c == L'/') c = L'\\';
+  }
+  while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+  if (path.size() >= 2 && path[1] == L':') return L"\\\\?\\" + path;
+  if (path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+    return L"\\\\?\\UNC\\" + path.substr(2);
+  }
+  return L"\\\\?\\" + path;
+}
+
+bool openReadFile(const std::wstring& path, HANDLE* file) {
+  *file = CreateFileW(longForm(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  return *file != INVALID_HANDLE_VALUE;
+}
+
 }  // namespace
 
 int hamming64(uint64_t a, uint64_t b) {
@@ -280,68 +405,56 @@ int hamming64(uint64_t a, uint64_t b) {
 #endif
 }
 
-bool imagePhash(const std::wstring& path, uint64_t* hash, ImageMeta* meta, int* frameCount) {
+bool imageFrameHashes(const std::wstring& path, int maxFrames, std::vector<uint64_t>* hashes,
+                      ImageMeta* meta, int* frameCount) {
   IWICImagingFactory* factory = wicFactory();
   if (!factory) return false;
 
   IWICBitmapDecoder* decoder = nullptr;
-  if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+  if (FAILED(factory->CreateDecoderFromFilename(longForm(path).c_str(), nullptr, GENERIC_READ,
                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
       !decoder) {
     return false;
   }
 
+  UINT count = 1;
+  decoder->GetFrameCount(&count);
+  if (count == 0) count = 1;
+  if (frameCount) *frameCount = static_cast<int>(count);
+
+  // 静态图只解一帧；动图/多页图取首帧、中间帧、末帧三帧，覆盖帧序列变化
+  std::vector<UINT> picks;
+  if (maxFrames <= 1 || count <= 1) {
+    picks.push_back(0);
+  } else {
+    picks.push_back(0);
+    if (count > 2) picks.push_back(count / 2);
+    if (count > 1) picks.push_back(count - 1);
+    std::sort(picks.begin(), picks.end());
+    picks.erase(std::unique(picks.begin(), picks.end()), picks.end());
+  }
+
   bool ok = false;
-  IWICBitmapFrameDecode* frame = nullptr;
-  IWICFormatConverter* converter = nullptr;
-  IWICBitmapScaler* scaler = nullptr;
-
-  do {
-    UINT count = 0;
-    if (frameCount) {
-      decoder->GetFrameCount(&count);
-      *frameCount = static_cast<int>(count);
+  unsigned char gray[kSampleSize * kSampleSize];
+  for (UINT pick : picks) {
+    IWICBitmapFrameDecode* frame = nullptr;
+    if (FAILED(decoder->GetFrame(pick, &frame)) || !frame) continue;
+    if (decodeFrameGray(factory, frame, gray, hashes->empty() ? meta : nullptr) && hashes) {
+      hashes->push_back(hashFromGray(gray));
+      ok = true;
     }
-    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) break;
+    frame->Release();
+  }
 
-    UINT width = 0;
-    UINT height = 0;
-    frame->GetSize(&width, &height);
-    if (!width || !height) break;
-    if (meta) {
-      meta->width = static_cast<int>(width);
-      meta->height = static_cast<int>(height);
-    }
-
-    if (FAILED(factory->CreateFormatConverter(&converter)) || !converter) break;
-    if (FAILED(converter->Initialize(frame, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,
-                                     nullptr, 0, WICBitmapPaletteTypeCustom))) {
-      break;
-    }
-    if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler) break;
-    if (FAILED(scaler->Initialize(converter, kSampleSize, kSampleSize,
-                                  WICBitmapInterpolationModeFant))) {
-      break;
-    }
-
-    unsigned char pixels[kSampleSize * kSampleSize * 3];
-    if (FAILED(scaler->CopyPixels(nullptr, kSampleSize * 3, sizeof(pixels), pixels))) break;
-
-    unsigned char gray[kSampleSize * kSampleSize];
-    for (int i = 0; i < kSampleSize * kSampleSize; ++i) {
-      const unsigned char* bgr = pixels + i * 3;
-      gray[i] = static_cast<unsigned char>(0.114 * bgr[0] + 0.587 * bgr[1] + 0.299 * bgr[2]);
-    }
-
-    if (hash) *hash = hashFromGray(gray);
-    ok = true;
-  } while (false);
-
-  if (scaler) scaler->Release();
-  if (converter) converter->Release();
-  if (frame) frame->Release();
   decoder->Release();
   return ok;
+}
+
+bool imagePhash(const std::wstring& path, uint64_t* hash, ImageMeta* meta, int* frameCount) {
+  std::vector<uint64_t> hashes;
+  if (!imageFrameHashes(path, 1, &hashes, meta, frameCount) || hashes.empty()) return false;
+  if (hash) *hash = hashes.front();
+  return true;
 }
 
 bool videoFrameHashes(const std::wstring& path, int frames, std::vector<uint64_t>* hashes,
@@ -358,6 +471,11 @@ bool videoFrameHashes(const std::wstring& path, int frames, std::vector<uint64_t
     attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
   }
   bool created = SUCCEEDED(MFCreateSourceReaderFromURL(path.c_str(), attributes, &reader)) && reader;
+  // 超长路径的 URL 形式常常打不开，退回 \\?\ 形式再试一次
+  if (!created && path.size() > 255) {
+    created = SUCCEEDED(MFCreateSourceReaderFromURL(longForm(path).c_str(), attributes, &reader)) &&
+              reader;
+  }
   if (attributes) attributes->Release();
   if (!created) {
     if (reader) reader->Release();
@@ -418,13 +536,25 @@ bool videoFrameHashes(const std::wstring& path, int frames, std::vector<uint64_t
       info->fps = fps;
     }
 
+    // 短视频多取几帧（几秒的片子里 5 帧可能全落在同一个静止镜头上），
+    // 长视频补到 7 帧，避免两小时的内容只靠开头几帧定生死
+    int pickCount = frames;
+    if (seconds > 0.5) {
+      if (seconds <= 60) {
+        pickCount = std::max(pickCount, 8);
+      } else if (seconds >= 1800) {
+        pickCount = std::max(pickCount, 7);
+      }
+      pickCount = std::min(pickCount, 10);
+    }
+
     std::vector<unsigned char> gray(kSampleSize * kSampleSize);
-    for (int i = 0; i < frames; ++i) {
+    for (int i = 0; i < pickCount; ++i) {
       if (seconds > 0.05) {
         PROPVARIANT position;
         PropVariantInit(&position);
         position.vt = VT_I8;
-        double ratio = static_cast<double>(i + 1) / (frames + 1);
+        double ratio = static_cast<double>(i + 1) / (pickCount + 1);
         position.hVal.QuadPart = static_cast<LONGLONG>(seconds * 10000000.0 * ratio);
         reader->SetCurrentPosition(GUID_NULL, position);
         PropVariantClear(&position);
@@ -443,27 +573,74 @@ bool videoFrameHashes(const std::wstring& path, int frames, std::vector<uint64_t
 }
 
 std::string md5File(const std::wstring& path) {
-  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return std::string();
+  HANDLE file = INVALID_HANDLE_VALUE;
+  if (!openReadFile(path, &file)) return std::string();
 
-  Md5State state;
-  unsigned char chunk[64 * 1024];
+  Md5Digest digest;
+  thread_local std::vector<unsigned char> chunk;
+  if (chunk.empty()) chunk.resize(1024 * 1024);
+
   DWORD read = 0;
   bool healthy = true;
   while (true) {
-    if (!ReadFile(file, chunk, sizeof(chunk), &read, nullptr)) {
+    if (!ReadFile(file, chunk.data(), static_cast<DWORD>(chunk.size()), &read, nullptr)) {
       // 读到文件末尾时 ReadFile 也会返回 FALSE（ERROR_HANDLE_EOF），那是正常结束
       if (GetLastError() != ERROR_HANDLE_EOF) healthy = false;
       break;
     }
     if (read == 0) break;
-    md5Update(state, chunk, read);
+    digest.update(chunk.data(), read);
   }
   CloseHandle(file);
   // 中途读失败时不能把“部分数据”的摘要当成文件指纹，否则会误判成重复
   if (!healthy) return std::string();
-  return md5Finish(state);
+  return digest.hex();
+}
+
+std::string sampleDigest(const std::wstring& path, uint64_t size) {
+  HANDLE file = INVALID_HANDLE_VALUE;
+  if (!openReadFile(path, &file)) return std::string();
+
+  const uint64_t kPiece = 16 * 1024;
+  Md5Digest digest;
+  thread_local std::vector<unsigned char> buffer;
+  if (buffer.empty()) buffer.resize(static_cast<size_t>(kPiece));
+
+  bool healthy = true;
+  if (size <= kPiece * 3) {
+    // 小文件整份读完，采样就等于全量，不必再走 MD5
+    uint64_t remaining = size;
+    while (remaining > 0) {
+      DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, buffer.size()));
+      DWORD read = 0;
+      if (!ReadFile(file, buffer.data(), want, &read, nullptr) || read == 0) {
+        healthy = false;
+        break;
+      }
+      digest.update(buffer.data(), read);
+      remaining -= read;
+    }
+  } else {
+    const uint64_t offsets[3] = {0, size / 2 - kPiece / 2, size - kPiece};
+    for (int i = 0; i < 3 && healthy; ++i) {
+      LARGE_INTEGER position;
+      position.QuadPart = static_cast<LONGLONG>(offsets[i]);
+      if (!SetFilePointerEx(file, position, nullptr, FILE_BEGIN)) {
+        healthy = false;
+        break;
+      }
+      DWORD read = 0;
+      if (!ReadFile(file, buffer.data(), static_cast<DWORD>(kPiece), &read, nullptr) ||
+          read != static_cast<DWORD>(kPiece)) {
+        healthy = false;
+        break;
+      }
+      digest.update(buffer.data(), read);
+    }
+  }
+  CloseHandle(file);
+  if (!healthy) return std::string();
+  return digest.hex();
 }
 
 }  // namespace dd

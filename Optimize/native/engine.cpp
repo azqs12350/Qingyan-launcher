@@ -712,46 +712,53 @@ static bool StepUninstall(const Params &p)
 
         wchar_t tmpDir[MAX_PATH];
         GetTempPathW(MAX_PATH, tmpDir);
-        std::wstring tmpFile = std::wstring(tmpDir) + L"qingyan_optimize_appx.ps1";
-        HANDLE h = CreateFileW(tmpFile.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            /* 纯 ASCII 脚本：直接按 UTF-8（与 ASCII 等价）写入，无 BOM */
-            std::string utf8;
-            int need = WideCharToMultiByte(CP_UTF8, 0, script.c_str(),
-                                           (int)script.size(), nullptr, 0, nullptr, nullptr);
-            if (need > 0) {
-                utf8.resize((size_t)need);
-                WideCharToMultiByte(CP_UTF8, 0, script.c_str(), (int)script.size(),
-                                    &utf8[0], need, nullptr, nullptr);
-                DWORD written = 0;
-                WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
-            }
-            CloseHandle(h);
-
-            std::wstring ps = L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-            CmdOut r = RunCmd(L"\"" + ps + L"\" -NoProfile -ExecutionPolicy Bypass -File \""
-                              + tmpFile + L"\"", 180000);
-            /* 逐行汇报匹配到的包 */
-            size_t pos = 0;
-            while (pos <= r.out.size()) {
-                size_t nl = r.out.find(L'\n', pos);
-                std::wstring line = Trim(r.out.substr(pos, nl == std::wstring::npos
-                                                              ? std::wstring::npos
-                                                              : nl - pos));
-                if (!line.empty() && line != L"OK" &&
-                    line.compare(0, 7, L"Appx: no") != 0)
-                    logMsg(LV_OK, L"  " + line);
-                if (nl == std::wstring::npos) break;
-                pos = nl + 1;
-            }
-            if (r.code == 0 && r.out.find(L"OK") != std::wstring::npos)
-                logMsg(LV_OK, L"  Appx 清理完成");
-            else
-                logMsg(LV_WARN, L"  Appx 部分失败（需管理员 / 应用被占用）");
-            DeleteFileW(tmpFile.c_str());
-        } else {
+        wchar_t tmpFile[MAX_PATH];
+        /* 用系统生成的不重复文件名，别用固定名：固定名等于给提权留了可预测的落点 */
+        if (!GetTempFileNameW(tmpDir, L"qyo", 0, tmpFile)) {
             logMsg(LV_WARN, L"  无法创建临时脚本，跳过 Appx 清理");
+            tmpFile[0] = 0;
+        }
+        if (tmpFile[0]) {
+            HANDLE h = CreateFileW(tmpFile, GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                logMsg(LV_WARN, L"  临时脚本无法写入，跳过 Appx 清理");
+            } else {
+                /* 纯 ASCII 脚本：直接按 UTF-8（与 ASCII 等价）写入，无 BOM */
+                std::string utf8;
+                int need = WideCharToMultiByte(CP_UTF8, 0, script.c_str(),
+                                               (int)script.size(), nullptr, 0, nullptr, nullptr);
+                if (need > 0) {
+                    utf8.resize((size_t)need);
+                    WideCharToMultiByte(CP_UTF8, 0, script.c_str(), (int)script.size(),
+                                        &utf8[0], need, nullptr, nullptr);
+                    DWORD written = 0;
+                    WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+                }
+                CloseHandle(h);
+
+                std::wstring ps = L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+                CmdOut r = RunCmd(L"\"" + ps + L"\" -NoProfile -ExecutionPolicy Bypass -File \""
+                                  + std::wstring(tmpFile) + L"\"", 180000);
+                /* 逐行汇报匹配到的包 */
+                size_t pos = 0;
+                while (pos <= r.out.size()) {
+                    size_t nl = r.out.find(L'\n', pos);
+                    std::wstring line = Trim(r.out.substr(pos, nl == std::wstring::npos
+                                                                  ? std::wstring::npos
+                                                                  : nl - pos));
+                    if (!line.empty() && line != L"OK" &&
+                        line.compare(0, 7, L"Appx: no") != 0)
+                        logMsg(LV_OK, L"  " + line);
+                    if (nl == std::wstring::npos) break;
+                    pos = nl + 1;
+                }
+                if (r.code == 0 && r.out.find(L"OK") != std::wstring::npos)
+                    logMsg(LV_OK, L"  Appx 清理完成");
+                else
+                    logMsg(LV_WARN, L"  Appx 部分失败（需管理员 / 应用被占用）");
+                DeleteFileW(tmpFile);
+            }
         }
     }
 

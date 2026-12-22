@@ -50,6 +50,8 @@ target_link_libraries(QingYan PRIVATE
   shlwapi
   comctl32
   dwmapi
+  windowscodecs
+  advapi32
 )
 
 set_target_properties(QingYan PROPERTIES

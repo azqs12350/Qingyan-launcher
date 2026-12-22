@@ -96,9 +96,9 @@
         "name": "Gradle 缓存",
         "category": "构建工具",
         "type": "缓存",
-        "advice": "safe",
-        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
-        "description": "Gradle 的依赖缓存、守护进程与构建缓存。"
+        "advice": "caution",
+        "reason": "体积常有数 GB，清空后现有工程下次构建要重新下载依赖，耗时可能十几分钟；确认暂时不编译安卓/Flutter 工程再清理。",
+        "description": "Gradle 的依赖缓存（caches\\modules-2）、守护进程与 wrapper 发行包。"
       },
       ".m2": {
         "name": "Maven 本地仓库",
@@ -168,12 +168,13 @@
         "risk": "caution"
       },
       ".cache": {
-        "name": "通用缓存目录",
+        "name": "开发工具缓存目录",
         "category": "缓存",
         "type": "缓存",
-        "advice": "safe",
-        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
-        "description": "各类开发工具共享的 XDG 缓存目录。"
+        "advice": "caution",
+        "reason": "同一目录里既有可再生缓存，也有工具自身安装的运行时（如 opencode 的 exe），整目录删除等于卸载工具。",
+        "description": "各类开发工具共享的 XDG 缓存目录，内容混杂；只建议清理明确标为 cache 的子目录。",
+        "risk": "caution"
       },
       ".local": {
         "name": "用户级程序数据",

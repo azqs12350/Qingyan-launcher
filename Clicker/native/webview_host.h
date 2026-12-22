@@ -14,6 +14,9 @@ struct ICoreWebView2Environment;
 
 namespace cl {
 
+// 渲染进程崩溃后由 COM 回调发给窗口线程的重载请求
+inline constexpr UINT kWebViewReloadMessage = WM_APP + 7;
+
 class WebViewHost {
  public:
   using RequestHandler =
@@ -25,6 +28,9 @@ class WebViewHost {
   bool start(HWND window, const std::wstring& pageDir, const std::wstring& userDataDir,
              const std::wstring& bootScript, std::wstring* error);
   void stop();
+  // 渲染进程崩溃后重载页面，连续崩溃超过阈值就不再重试
+  void onProcessFailed(int kind);
+  void reload();
 
   void setRequestHandler(RequestHandler handler) { requestHandler_ = std::move(handler); }
 
@@ -41,7 +47,7 @@ class WebViewHost {
   bool onEnvironment(ICoreWebView2Environment* environment);
   bool onController(ICoreWebView2Controller* controller);
   void onWebMessage(const std::string& payload);
-
+  void onNavigationCompleted();
  private:
   bool attachWebView(ICoreWebView2Controller* controller);
   void logFailure(const char* stage, HRESULT hr);
@@ -54,6 +60,7 @@ class WebViewHost {
   std::wstring pageDir_;
   std::wstring bootScript_;
   RequestHandler requestHandler_;
+  int reloadCount_ = 0;
 };
 
 }  // namespace cl

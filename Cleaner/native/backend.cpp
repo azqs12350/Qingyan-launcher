@@ -4,6 +4,7 @@
  * ==========================================================================*/
 #include "app.h"
 #include <shlobj.h>
+#include <shobjidl.h>
 
 #ifndef CSIDL_DOWNLOADS
 #define CSIDL_DOWNLOADS 0x0018
@@ -12,6 +13,50 @@
 #include <process.h>
 #include <map>
 #include <set>
+#include <cwctype>
+
+/* 全局取消标志：关窗/取消按钮置位后，各遍历循环尽快退出 */
+volatile LONG g_cancelRequest = 0;
+HANDLE g_workerThread = NULL;
+DWORD  g_scanStartTick = 0;
+
+void RequestCancel(void)
+{
+    InterlockedExchange(&g_cancelRequest, 1);
+}
+
+bool WaitWorkerDone(DWORD ms)
+{
+    HANDLE h = (HANDLE)InterlockedCompareExchangePointer((PVOID *)&g_workerThread, NULL, g_workerThread);
+    if (!h) return true;
+    bool ok = WaitForSingleObject(h, ms) == WAIT_OBJECT_0;
+    CloseHandle(h);
+    return ok;
+}
+
+/* 长路径：>=248 字符时补 \\?\ 前缀，FindFirst/属性/删除全部走这里 */
+static std::wstring FsPath(const std::wstring &p)
+{
+    if (p.size() < 248) return p;
+    if (p.size() >= 4 && p.compare(0, 4, L"\\\\?\\") == 0) return p;
+    if (p.size() >= 2 && p[1] == L':') return L"\\\\?\\" + p;
+    return p;
+}
+
+/* 排除名单（实现见文件后半段）：命中前缀的路径扫描置灰、清理跳过 */
+bool ExcludeHit(const std::wstring &path);
+int  ExcludeCount(void);
+std::wstring ExcludeFile(void);
+void ExcludeEnsureFile(void);
+
+/* 批量目录枚举：信息级别降到 BASIC（不取短名），并启用大缓冲读取 */
+static HANDLE FindFirstEx(const std::wstring &pattern, WIN32_FIND_DATAW *fd)
+{
+    HANDLE h = FindFirstFileExW(FsPath(pattern).c_str(), FindExInfoBasic, fd,
+                                FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h != INVALID_HANDLE_VALUE) return h;
+    return FindFirstFileW(FsPath(pattern).c_str(), fd);
+}
 
 /* ------------------------------------------------------------------ 路径 */
 static std::wstring GetEnvStr(const wchar_t *name, const std::wstring &def)
@@ -44,7 +89,7 @@ static bool PathExists(const std::wstring &p)
 {
     DWORD attr;
     if (p.empty()) return false;
-    attr = GetFileAttributesW(p.c_str());
+    attr = GetFileAttributesW(FsPath(p).c_str());
     return attr != INVALID_FILE_ATTRIBUTES;
 }
 
@@ -52,7 +97,7 @@ static bool PathIsDir(const std::wstring &p)
 {
     DWORD attr;
     if (p.empty()) return false;
-    attr = GetFileAttributesW(p.c_str());
+    attr = GetFileAttributesW(FsPath(p).c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
@@ -70,35 +115,47 @@ static std::wstring BaseName(const std::wstring &p)
     return i == std::wstring::npos ? p : p.substr(i + 1);
 }
 
-/* 个人目录白名单：这些目录及其内部一律不清理 */
-static std::vector<std::wstring> ProtectedDirs(void)
+/* 个人目录白名单：这些目录及其内部一律不清理
+   SHGetFolderPath 一次要好几毫秒，以前每次判定都重跑一遍，这里只算一次。
+   用 INIT_ONCE 初始化：扫描是多线程的，函数内静态变量的守卫在 MinGW 下不可靠 */
+static std::vector<std::wstring> g_protectedDirList;
+static INIT_ONCE g_protOnce = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK ProtectedDirsInit(PINIT_ONCE, PVOID, PVOID *)
 {
     struct { int csidl; } items[] = {
         { CSIDL_PERSONAL }, { CSIDL_DESKTOPDIRECTORY }, { CSIDL_DOWNLOADS }
     };
-    std::vector<std::wstring> out;
     for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
         wchar_t buf[MAX_PATH * 2] = {0};
-        if (SHGetFolderPathW(NULL, items[i].csidl | CSIDL_FLAG_CREATE, NULL, 0, buf) == S_OK)
-            out.push_back(LowerCase(buf));
+        if (SHGetFolderPathW(NULL, items[i].csidl, NULL, 0, buf) == S_OK)
+            g_protectedDirList.push_back(LowerCase(buf));
     }
     /* 图片 / 视频 / 音乐：CSIDL 里没有独立项，按约定目录补上 */
-    wchar_t myPics[MAX_PATH * 2] = {0};
-    if (SHGetFolderPathW(NULL, CSIDL_MYPICTURES, NULL, 0, myPics) == S_OK) {
-        std::wstring pic = LowerCase(myPics);
-        out.push_back(pic);
-        std::wstring parent = pic.substr(0, pic.find_last_of(L'\\'));
-        out.push_back(JoinPath(parent, L"videos"));
-        out.push_back(JoinPath(parent, L"music"));
-        out.push_back(JoinPath(parent, L"视频"));
-        out.push_back(JoinPath(parent, L"音乐"));
+    {
+        wchar_t myPics[MAX_PATH * 2] = {0};
+        if (SHGetFolderPathW(NULL, CSIDL_MYPICTURES, NULL, 0, myPics) == S_OK) {
+            std::wstring pic = LowerCase(myPics);
+            std::wstring parent = pic.substr(0, pic.find_last_of(L'\\'));
+            g_protectedDirList.push_back(pic);
+            g_protectedDirList.push_back(JoinPath(parent, L"videos"));
+            g_protectedDirList.push_back(JoinPath(parent, L"music"));
+            g_protectedDirList.push_back(JoinPath(parent, L"视频"));
+            g_protectedDirList.push_back(JoinPath(parent, L"音乐"));
+        }
     }
-    return out;
+    return TRUE;
+}
+
+static const std::vector<std::wstring> &ProtectedDirs(void)
+{
+    InitOnceExecuteOnce(&g_protOnce, ProtectedDirsInit, NULL, NULL);
+    return g_protectedDirList;
 }
 
 static bool IsProtectedPath(const std::wstring &dir)
 {
-    std::vector<std::wstring> list = ProtectedDirs();
+    const std::vector<std::wstring> &list = ProtectedDirs();
     std::wstring target = LowerCase(dir);
     for (size_t i = 0; i < list.size(); i++) {
         if (target == list[i]) return true;
@@ -120,32 +177,139 @@ struct MeasureInfo {
 
 #define MAX_ENTRIES 200000
 
+/* ------------------------------------------------------------ 测量结果缓存
+   同一进程内，目录根的「最后写入时间」没变且距上次测量不到 3 分钟，直接复用。
+   .gradle（5 GB）、浏览器缓存这类大目录第二次扫描就不用再走一遍遍历。 */
+struct MeasCacheEntry {
+    FILETIME mtime;
+    DWORD    stamp;
+    i64      size, files;
+    int      errors;
+    bool     truncated;
+};
+
+static std::map<std::wstring, MeasCacheEntry> g_measCache;
+static CRITICAL_SECTION g_measLock;
+static INIT_ONCE g_measOnce = INIT_ONCE_STATIC_INIT;
+static volatile LONG g_measEpoch = 0;      /* 清理后 +1，让旧条目整体失效 */
+
+static BOOL CALLBACK MeasCacheInit(PINIT_ONCE, PVOID, PVOID *)
+{
+    InitializeCriticalSection(&g_measLock);
+    return TRUE;
+}
+
+static void MeasLock(void)
+{
+    InitOnceExecuteOnce(&g_measOnce, MeasCacheInit, NULL, NULL);
+    EnterCriticalSection(&g_measLock);
+}
+
+static void MeasUnlock(void)
+{
+    LeaveCriticalSection(&g_measLock);
+}
+
+/* 取目录根的写入时间：拿不到就返回 FALSE（调用方跳过缓存） */
+static bool RootStamp(const std::wstring &root, FILETIME *ft)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(FsPath(root).c_str(), GetFileExInfoStandard, &fad)) return false;
+    *ft = fad.ftLastWriteTime;
+    return true;
+}
+
+static bool CacheLookup(const std::wstring &root, const FILETIME &ft, MeasureInfo *out)
+{
+    std::map<std::wstring, MeasCacheEntry>::iterator it;
+    bool hit = false;
+    DWORD now = GetTickCount();
+
+    MeasLock();
+    it = g_measCache.find(root);
+    if (it != g_measCache.end()) {
+        const MeasCacheEntry &e = it->second;
+        if (e.mtime.dwLowDateTime == ft.dwLowDateTime &&
+            e.mtime.dwHighDateTime == ft.dwHighDateTime &&
+            (DWORD)(now - e.stamp) < 180000u) {
+            out->size = e.size; out->files = e.files;
+            out->errors = e.errors; out->truncated = e.truncated;
+            hit = true;
+        }
+    }
+    MeasUnlock();
+    return hit;
+}
+
+static void CacheStore(const std::wstring &root, const FILETIME &ft, const MeasureInfo &m)
+{
+    MeasCacheEntry e;
+    e.mtime = ft;
+    e.stamp = GetTickCount();
+    e.size = m.size; e.files = m.files;
+    e.errors = m.errors; e.truncated = m.truncated;
+
+    MeasLock();
+    g_measCache[root] = e;
+    // 条目数控制：超过 4000 条直接清空，避免长时间挂机无限增长
+    if (g_measCache.size() > 4000) g_measCache.clear();
+    MeasUnlock();
+}
+
+/* 清理后调用：把指定前缀下的缓存条目全部丢掉，避免局部重测读到旧值 */
+static void DropMeasureCache(const std::wstring &prefixLower)
+{
+    std::map<std::wstring, MeasCacheEntry>::iterator it;
+    MeasLock();
+    for (it = g_measCache.begin(); it != g_measCache.end();) {
+        std::wstring key = it->first;
+        std::transform(key.begin(), key.end(), key.begin(), towlower);
+        if (!prefixLower.empty() && key.compare(0, prefixLower.size(), prefixLower) == 0)
+            g_measCache.erase(it++);
+        else ++it;
+    }
+    MeasUnlock();
+}
+
 static MeasureInfo MeasureDir(const std::wstring &root)
 {
     MeasureInfo m;
     std::vector<std::wstring> stack;
+    std::wstring full;
     int entries = 0;
+    FILETIME stamp;
+    bool haveStamp = false;
+
+    if (!g_cancelRequest && RootStamp(root, &stamp)) {
+        if (CacheLookup(root, stamp, &m)) return m;
+        haveStamp = true;
+    }
+
     stack.push_back(root);
 
     while (!stack.empty()) {
         std::wstring dir = stack.back();
         stack.pop_back();
+        if (g_cancelRequest) { m.errors++; return m; }
 
         WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+        HANDLE h = FindFirstEx(JoinPath(dir, L"*"), &fd);
         if (h == INVALID_HANDLE_VALUE) {
             m.errors++;
             continue;
         }
         do {
-            std::wstring name = fd.cFileName;
-            if (name == L"." || name == L"..") continue;
+            const wchar_t *cname = fd.cFileName;
+            if (cname[0] == L'.' && (cname[1] == 0 || (cname[1] == L'.' && cname[2] == 0))) continue;
             entries++;
             if (entries > MAX_ENTRIES) { m.truncated = true; break; }
 
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;   /* 跳过链接/联接 */
+            full.assign(dir);
+            if (!full.empty() && full[full.size() - 1] != L'\\') full.push_back(L'\\');
+            full.append(cname);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                stack.push_back(JoinPath(dir, name));
+                stack.push_back(full);
             } else {
                 m.size += (i64)fd.nFileSizeLow + ((i64)fd.nFileSizeHigh << 32);
                 m.files++;
@@ -154,6 +318,10 @@ static MeasureInfo MeasureDir(const std::wstring &root)
         FindClose(h);
         if (m.truncated) break;
     }
+    /* 截断的部分统计也缓存：它同样是「这个 mtime 下的稳定结果」，
+       3 分钟内重复扫描不必再去啃那几十万条子项 */
+    if (haveStamp && m.errors == 0 && !g_cancelRequest)
+        CacheStore(root, stamp, m);
     return m;
 }
 
@@ -161,9 +329,11 @@ static void MeasureFilesIn(const std::wstring &dir, const std::wstring &prefixA,
                            const std::wstring &prefixB, const std::wstring &suffix, MeasureInfo &m)
 {
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+    HANDLE h = FindFirstEx(JoinPath(dir, L"*"), &fd);
     if (h == INVALID_HANDLE_VALUE) { m.errors++; return; }
+    bool useFilter = !prefixA.empty() || !prefixB.empty() || !suffix.empty();
     do {
+        if (g_cancelRequest) break;
         std::wstring name = fd.cFileName;
         std::wstring lower;
         if (name == L"." || name == L"..") continue;
@@ -171,7 +341,7 @@ static void MeasureFilesIn(const std::wstring &dir, const std::wstring &prefixA,
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 
         lower = LowerCase(name);
-        bool hit = false;
+        bool hit = !useFilter;
         if (!prefixA.empty() && lower.compare(0, prefixA.size(), prefixA) == 0) hit = true;
         if (!prefixB.empty() && lower.compare(0, prefixB.size(), prefixB) == 0) hit = true;
         if (!hit) continue;
@@ -186,15 +356,41 @@ static void MeasureFilesIn(const std::wstring &dir, const std::wstring &prefixA,
 }
 
 /* --------------------------------------------------------------- 回收站 */
-/* 走 shell32 原生接口：不用起 PowerShell（原来每条都要几百毫秒到几秒） */
-static bool MeasureRecycle(i64 &sizeOut)
+/* 走 shell32 原生接口：不用起 PowerShell（原来每条都要几百毫秒到几秒）
+   逐盘查询，顺带给出「C: 1.0 MB · D: 3.0 MB」的分盘明细 */
+static bool MeasureRecycle(i64 &sizeOut, std::wstring *detail = NULL)
 {
     SHQUERYRBINFO info;
-    ZeroMemory(&info, sizeof(info));
-    info.cbSize = sizeof(info);
+    i64 total = 0;
+    wchar_t root[8] = { 0, L':', L'\\', 0, 0, 0, 0, 0 };
+    int c;
+
     sizeOut = 0;
-    if (FAILED(SHQueryRecycleBinW(NULL, &info))) return false;
-    sizeOut = (i64)info.i64Size;
+    if (detail) detail->clear();
+    for (c = L'A'; c <= L'Z'; c++) {
+        DWORD type;
+        root[0] = (wchar_t)c;
+        type = GetDriveTypeW(root);
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+        ZeroMemory(&info, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (FAILED(SHQueryRecycleBinW(root, &info))) continue;
+        if (info.i64Size <= 0) continue;
+        total += (i64)info.i64Size;
+        if (detail) {
+            if (!detail->empty()) *detail += L"　·　";
+            detail->append(root, 2);
+            *detail += L" " + FmtBytes((i64)info.i64Size);
+        }
+    }
+    if (total == 0) {
+        /* 分盘查询拿不到时退回整机查询 */
+        ZeroMemory(&info, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (FAILED(SHQueryRecycleBinW(NULL, &info))) return false;
+        total = (i64)info.i64Size;
+    }
+    sizeOut = total;
     return true;
 }
 
@@ -213,10 +409,17 @@ static bool EmptyRecycle(std::wstring &err)
 
 /* ------------------------------------------------------------------ 目录 */
 static void DeleteTree(const std::wstring &dir, CleanReport &rep,
-                       std::vector<std::pair<std::wstring, std::wstring> > &failures)
+                       std::vector<std::pair<std::wstring, std::wstring> > &failures, int depth = 0)
 {
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+    HANDLE h;
+    if (g_cancelRequest) { if (rep.note.empty()) rep.note = L"已取消，未清理完"; return; }
+    if (depth > 128) {
+        rep.failed++;
+        if (failures.size() < 60) failures.push_back(std::make_pair(dir, L"目录层级过深，已跳过"));
+        return;
+    }
+    h = FindFirstEx(JoinPath(dir, L"*"), &fd);
     if (h == INVALID_HANDLE_VALUE) {
         rep.failed++;
         if (failures.size() < 60) failures.push_back(std::make_pair(dir, L"没有访问权限"));
@@ -227,19 +430,20 @@ static void DeleteTree(const std::wstring &dir, CleanReport &rep,
         std::wstring full;
         if (name == L"." || name == L"..") continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (g_cancelRequest) break;
 
         full = JoinPath(dir, name);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            DeleteTree(full, rep, failures);
-            SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
-            if (!RemoveDirectoryW(full.c_str()) && failures.size() < 60) {
+            DeleteTree(full, rep, failures, depth + 1);
+            SetFileAttributesW(FsPath(full).c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!RemoveDirectoryW(FsPath(full).c_str()) && failures.size() < 60) {
                 /* 目录本身没删掉：通常里面还有被占用的文件 */
                 failures.push_back(std::make_pair(full, L"目录内有文件被占用，未能删除"));
             }
         } else {
             i64 sz = (i64)fd.nFileSizeLow + ((i64)fd.nFileSizeHigh << 32);
-            SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
-            if (DeleteFileW(full.c_str())) {
+            SetFileAttributesW(FsPath(full).c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (DeleteFileW(FsPath(full).c_str())) {
                 rep.freed += sz;
                 rep.files++;
             } else {
@@ -286,7 +490,7 @@ std::vector<CleanCategory> BuildCatalog(void)
     c.desc = L"系统级临时文件与更新残留，通常由 SYSTEM 或安装程序创建。";
     c.risk = RISK_LOW; c.safe = false; c.admin = true;
     c.available = false; c.requiresAdmin = true;
-    c.size = 0; c.files = 0;
+    c.size = 0; c.files = 0; c.truncated = false;
     c.targets.clear();
     c.targets.push_back(MakeDirTarget(L"Windows\\Temp", JoinPath(SysRoot(), L"Temp"), true));
     cats.push_back(c);
@@ -338,6 +542,69 @@ std::vector<CleanCategory> BuildCatalog(void)
                                       true));
     cats.push_back(c);
 
+    /* 5. Windows 更新缓存 */
+    c.id = L"windows-update";
+    c.name = L"Windows 更新缓存";
+    c.desc = L"已下载的更新安装包，清空后需要时 Windows 会重新下载。";
+    c.risk = RISK_LOW; c.safe = false; c.admin = true;
+    c.requiresAdmin = true;
+    c.targets.clear();
+    c.targets.push_back(MakeDirTarget(L"更新下载缓存",
+                                      JoinPath(SysRoot(), L"SoftwareDistribution\\Download"), true));
+    cats.push_back(c);
+
+    /* 6. 传递优化缓存 */
+    c.id = L"delivery-optimization";
+    c.name = L"传递优化缓存";
+    c.desc = L"更新与应用下载时的点对点缓存，删除不影响已安装内容。";
+    c.risk = RISK_LOW; c.safe = true; c.admin = true;
+    c.requiresAdmin = true;
+    c.targets.clear();
+    c.targets.push_back(MakeDirTarget(L"传递优化缓存目录",
+                                      JoinPath(SysRoot(), L"ServiceProfiles\\NetworkService\\AppData\\Local\\Microsoft\\Windows\\DeliveryOptimization\\Cache"),
+                                      true));
+    cats.push_back(c);
+
+    /* 7. 崩溃转储 */
+    c.id = L"crash-dumps";
+    c.name = L"崩溃转储";
+    c.desc = L"蓝屏与程序崩溃留下的内存镜像，可能包含内存中的敏感内容。";
+    c.risk = RISK_MEDIUM; c.safe = false; c.admin = true;
+    c.requiresAdmin = true;
+    c.targets.clear();
+    {
+        CleanTarget t = MakeDirTarget(L"内存转储文件", JoinPath(SysRoot(), L"MEMORY.DMP"), true);
+        t.kind = TK_FILE;
+        c.targets.push_back(t);
+    }
+    c.targets.push_back(MakeDirTarget(L"小型转储目录", JoinPath(SysRoot(), L"Minidump"), true));
+    cats.push_back(c);
+
+    /* 8. 系统日志 */
+    c.id = L"system-logs";
+    c.name = L"系统日志缓存";
+    c.desc = L"组件服务与更新日志，排障时才需要，可安全清理。";
+    c.risk = RISK_LOW; c.safe = false; c.admin = true;   /* 体积可能很大，只放进高级模式确认 */
+    c.requiresAdmin = true;
+    c.targets.clear();
+    {
+        CleanTarget t = MakeDirTarget(L"CBS 日志", JoinPath(SysRoot(), L"Logs\\CBS"), true);
+        t.kind = TK_FILEANY;
+        c.targets.push_back(t);
+    }
+    cats.push_back(c);
+
+    /* 9. 旧版 Windows 安装 */
+    c.id = L"windows-old";
+    c.name = L"旧版 Windows 安装";
+    c.desc = L"系统升级后保留的上一版系统目录，删除后无法回滚到旧版本。";
+    c.risk = RISK_HIGH; c.safe = false; c.admin = true;
+    c.requiresAdmin = true;
+    c.targets.clear();
+    c.targets.push_back(MakeDirTarget(L"Windows.old",
+                                      JoinPath(SysRoot(), L"..\\Windows.old"), true));
+    cats.push_back(c);
+
     /* 5. 浏览器缓存（动态展开） */
     c.id = L"browser-cache";
     c.name = L"浏览器缓存";
@@ -362,12 +629,17 @@ static void AppendBrowserTargets(CleanCategory &c)
     roots.push_back({ L"Edge", JoinPath(JoinPath(LocalDir(), L"Microsoft"), L"Edge\\User Data") });
     roots.push_back({ L"Brave", JoinPath(JoinPath(LocalDir(), L"BraveSoftware"), L"Brave-Browser\\User Data") });
     roots.push_back({ L"Chromium", JoinPath(LocalDir(), L"Chromium\\User Data") });
+    roots.push_back({ L"360 极速浏览器", JoinPath(LocalDir(), L"360Chrome\\Chrome\\User Data") });
+    roots.push_back({ L"360 安全浏览器", JoinPath(LocalDir(), L"360ChromeX\\Chrome\\User Data") });
+    roots.push_back({ L"QQ 浏览器", JoinPath(JoinPath(LocalDir(), L"Tencent"), L"QQBrowser\\User Data") });
+    roots.push_back({ L"Vivaldi", JoinPath(LocalDir(), L"Vivaldi\\User Data") });
+    roots.push_back({ L"搜狗浏览器", JoinPath(LocalDir(), L"SogouExplorer\\User Data") });
 
     for (i = 0; i < (int)roots.size(); i++) {
         WIN32_FIND_DATAW fd;
         HANDLE h;
         if (!PathIsDir(roots[i].dir)) continue;
-        h = FindFirstFileW(JoinPath(roots[i].dir, L"*").c_str(), &fd);
+        h = FindFirstEx(JoinPath(roots[i].dir, L"*"), &fd);
         if (h == INVALID_HANDLE_VALUE) continue;
         do {
             std::wstring profile = fd.cFileName;
@@ -405,7 +677,7 @@ static void AppendBrowserTargets(CleanCategory &c)
         WIN32_FIND_DATAW fd;
         HANDLE h;
         if (PathIsDir(ff)) {
-            h = FindFirstFileW(JoinPath(ff, L"*").c_str(), &fd);
+            h = FindFirstEx(JoinPath(ff, L"*"), &fd);
             if (h != INVALID_HANDLE_VALUE) {
                 do {
                     std::wstring prof = fd.cFileName;
@@ -438,11 +710,29 @@ static void MeasureTarget(CleanTarget &t)
 
     if (t.kind == TK_RECYCLE) {
         i64 sz = 0;
+        std::wstring detail;
         t.exists = true;
-        if (MeasureRecycle(sz)) t.size = sz;
-        else { t.errors = 1; t.note = L"无法统计回收站占用"; }
+        if (MeasureRecycle(sz, &detail)) {
+            t.size = sz;
+            t.path = detail.empty() ? L"所有本地磁盘" : detail;
+        } else {
+            t.errors = 1;
+            t.note = L"无法统计回收站占用";
+            t.path = L"所有本地磁盘";
+        }
         return;
     }
+
+    if (t.kind == TK_FILE) {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (t.path.empty() || !GetFileAttributesExW(FsPath(t.path).c_str(), GetFileExInfoStandard, &fad))
+            return;
+        t.exists = true;
+        t.size = (i64)fad.nFileSizeLow + ((i64)fad.nFileSizeHigh << 32);
+        t.files = 1;
+        return;
+    }
+
     if (t.path.empty() || IsProtectedPath(t.path) || !PathIsDir(t.path)) return;
 
     t.exists = true;
@@ -450,45 +740,61 @@ static void MeasureTarget(CleanTarget &t)
         MeasureInfo m;
         MeasureFilesIn(t.path, L"thumbcache_", L"iconcache_", L".db", m);
         t.size = m.size; t.files = m.files; t.errors = m.errors;
+    } else if (t.kind == TK_FILEANY) {
+        MeasureInfo m;
+        MeasureFilesIn(t.path, L"", L"", L"", m);
+        t.size = m.size; t.files = m.files; t.errors = m.errors;
     } else {
         MeasureInfo m = MeasureDir(t.path);
         t.size = m.size; t.files = m.files; t.errors = m.errors; t.truncated = m.truncated;
     }
 }
 
-static CleanCategory ScanCategory(CleanCategory def)
+/* 扫描前展开动态目标（浏览器缓存按已安装的浏览器/配置展开） */
+static void ExpandTargets(CleanCategory &def)
 {
-    int i;
-    i64 totalSize = 0, totalFiles = 0;
-    bool anyAdmin = false;
-
     if (def.id == L"browser-cache") {
         def.targets.clear();
         AppendBrowserTargets(def);
     }
+    /* 排除名单：命中的目标直接摘掉，卡片体积也就不会把它们算进来 */
+    if (ExcludeCount() > 0) {
+        std::vector<CleanTarget> keep;
+        size_t i;
+        for (i = 0; i < def.targets.size(); i++)
+            if (!ExcludeHit(def.targets[i].path)) keep.push_back(def.targets[i]);
+        if (keep.size() != def.targets.size()) def.targets.swap(keep);
+    }
+}
+
+/* 把各 target 的统计结果汇总回分类 */
+static void AggregateCategory(CleanCategory &def)
+{
+    int i;
+    i64 totalSize = 0, totalFiles = 0;
+    bool anyAdmin = false, avail = false, truncated = false;
 
     for (i = 0; i < (int)def.targets.size(); i++) {
-        MeasureTarget(def.targets[i]);
-        if (def.targets[i].exists) {
-            totalSize += def.targets[i].size;
-            totalFiles += def.targets[i].files;
-            if (def.targets[i].admin) anyAdmin = true;
-        }
+        const CleanTarget &t = def.targets[i];
+        if (!t.exists) continue;
+        avail = true;
+        totalSize += t.size;
+        totalFiles += t.files;
+        if (t.admin) anyAdmin = true;
+        if (t.truncated) truncated = true;
     }
-
     def.size = totalSize;
     def.files = totalFiles;
     def.requiresAdmin = anyAdmin;
-    def.available = false;
-    for (i = 0; i < (int)def.targets.size(); i++)
-        if (def.targets[i].exists) { def.available = true; break; }
-    return def;
+    def.available = avail;
+    def.truncated = truncated;
 }
 
 /* --------------------------------------------------------------- 干净清理 */
 static void CleanOneTarget(CleanTarget &t, CleanReport &rep)
 {
     if (t.admin && !g_admin) { rep.note = L"需要管理员权限，已跳过"; return; }
+    if (ExcludeHit(t.path)) { rep.note = L"在排除名单中，已跳过"; return; }
 
     if (t.kind == TK_RECYCLE) {
         i64 before = 0, after = 0;
@@ -505,11 +811,31 @@ static void CleanOneTarget(CleanTarget &t, CleanReport &rep)
         return;
     }
 
+    if (t.kind == TK_FILE) {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        i64 sz;
+        if (t.path.empty() || !GetFileAttributesExW(FsPath(t.path).c_str(), GetFileExInfoStandard, &fad)) {
+            rep.note = L"文件不存在";
+            return;
+        }
+        sz = (i64)fad.nFileSizeLow + ((i64)fad.nFileSizeHigh << 32);
+        SetFileAttributesW(FsPath(t.path).c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (DeleteFileW(FsPath(t.path).c_str())) { rep.freed += sz; rep.files++; }
+        else {
+            rep.failed++;
+            if (rep.failures.size() < 60) rep.failures.push_back(std::make_pair(t.path, L"文件被占用或无权限"));
+        }
+        return;
+    }
+
     if (!PathIsDir(t.path) || IsProtectedPath(t.path)) { rep.note = L"目录不存在"; return; }
 
-    if (t.kind == TK_FILES) {
+    if (t.kind == TK_FILES || t.kind == TK_FILEANY) {
         WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW(JoinPath(t.path, L"*").c_str(), &fd);
+        HANDLE h;
+        bool filter = (t.kind == TK_FILES);
+
+        h = FindFirstEx(JoinPath(t.path, L"*"), &fd);
         if (h == INVALID_HANDLE_VALUE) {
             rep.failed++;
             if (rep.failures.size() < 60) rep.failures.push_back(std::make_pair(t.path, L"没有访问权限"));
@@ -518,18 +844,24 @@ static void CleanOneTarget(CleanTarget &t, CleanReport &rep)
         do {
             std::wstring name = fd.cFileName, lower;
             std::wstring full;
+            if (g_cancelRequest) break;
             if (name == L"." || name == L"..") continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 
-            lower = LowerCase(name);
-            bool hit = (lower.compare(0, 11, L"thumbcache_") == 0 || lower.compare(0, 10, L"iconcache_") == 0);
-            if (!hit) continue;
-            if (lower.size() < 3 || lower.compare(lower.size() - 3, 3, L".db") != 0) continue;
+            if (filter) {
+                lower = LowerCase(name);
+                bool hit = (lower.compare(0, 11, L"thumbcache_") == 0 ||
+                            lower.compare(0, 10, L"iconcache_") == 0);
+                if (!hit) continue;
+                if (lower.size() < 3 || lower.compare(lower.size() - 3, 3, L".db") != 0) continue;
+            }
 
             full = JoinPath(t.path, name);
             {
                 i64 sz = (i64)fd.nFileSizeLow + ((i64)fd.nFileSizeHigh << 32);
-                if (DeleteFileW(full.c_str())) { rep.freed += sz; rep.files++; }
+                SetFileAttributesW(FsPath(full).c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (DeleteFileW(FsPath(full).c_str())) { rep.freed += sz; rep.files++; }
                 else {
                     rep.failed++;
                     if (rep.failures.size() < 60)
@@ -691,7 +1023,7 @@ static bool JsonValue(const std::wstring &t, size_t &i, JVal &v, int depth)
 
 static bool ReadFileUtf8(const std::wstring &path, std::wstring &out)
 {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+    HANDLE h = CreateFileW(FsPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     std::string bytes;
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -713,9 +1045,142 @@ static bool ReadFileUtf8(const std::wstring &path, std::wstring &out)
     return true;
 }
 
-static std::wstring DirMapPath(void)
+/* ------------------------------------------------------------ 排除名单
+   %LOCALAPPDATA%\CleanerNative\exclude.txt，一行一个路径，# 开头是注释。
+   命中前缀的目录：指定清除列表置灰、扫描与清理一律跳过。 */
+static CRITICAL_SECTION g_exclLock;
+static INIT_ONCE g_exclOnce = INIT_ONCE_STATIC_INIT;
+static std::vector<std::wstring> g_exclList;
+static std::wstring g_exclStamp;
+
+static BOOL CALLBACK ExclInit(PINIT_ONCE, PVOID, PVOID *)
 {
-    /* 优先用原生版自带的 data 目录，其次退回原 Electron 工程的数据 */
+    InitializeCriticalSection(&g_exclLock);
+    return TRUE;
+}
+
+std::wstring ExcludeFile(void)
+{
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2);
+    std::wstring dir;
+    if (n == 0 || n >= MAX_PATH * 2) return std::wstring();
+    dir = std::wstring(buf) + L"\\CleanerNative";
+    CreateDirectoryW(dir.c_str(), NULL);
+    return dir + L"\\exclude.txt";
+}
+
+void ExcludeEnsureFile(void)
+{
+    std::wstring f = ExcludeFile();
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    HANDLE h;
+    DWORD wrote = 0;
+
+    if (f.empty()) return;
+    if (GetFileAttributesExW(FsPath(f).c_str(), GetFileExInfoStandard, &fad)) return;
+
+    /* 模板故意只用 ASCII 注释，避免不同编辑器的编码问题 */
+    static const char tplAscii[] =
+        "# QingXia exclude list - one path per line, lines starting with # are comments.\r\n"
+        "# Any directory under these paths is greyed out in the target page and is never cleaned.\r\n"
+        "# Example:\r\n"
+        "# E:\\projects\r\n"
+        "# C:\\Users\\Administrator\\.gradle\r\n";
+    h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    WriteFile(h, tplAscii, (DWORD)strlen(tplAscii), &wrote, NULL);
+    CloseHandle(h);
+}
+
+/* 调用前必须已持有 g_exclLock */
+static void ExcludeRefresh(void)
+{
+    std::wstring f = ExcludeFile();
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    std::wstring stamp;
+
+    if (f.empty() || !GetFileAttributesExW(FsPath(f).c_str(), GetFileExInfoStandard, &fad)) {
+        g_exclList.clear();
+        g_exclStamp.clear();
+        return;
+    }
+    stamp = std::to_wstring((i64)fad.ftLastWriteTime.dwLowDateTime) + L"/" +
+            std::to_wstring((i64)fad.ftLastWriteTime.dwHighDateTime) + L"/" +
+            std::to_wstring((i64)fad.nFileSizeLow);
+    if (stamp == g_exclStamp) return;
+    g_exclStamp = stamp;
+    g_exclList.clear();
+
+    {
+        std::wstring text;
+        size_t start = 0, len;
+        if (!ReadFileUtf8(f, text)) return;
+        while (start < text.size()) {
+            size_t nl = text.find(L'\n', start);
+            if (nl == std::wstring::npos) nl = text.size();
+            len = nl - start;
+            std::wstring line = text.substr(start, len);
+            start = nl + 1;
+
+            /* 去首尾空白与引号 */
+            while (!line.empty() && (line[0] == L' ' || line[0] == L'\t' ||
+                                     line[0] == L'\r' || line[0] == L'"')) line.erase(0, 1);
+            while (!line.empty() && (line[line.size() - 1] == L' ' || line[line.size() - 1] == L'\t' ||
+                                     line[line.size() - 1] == L'\r' || line[line.size() - 1] == L'"'))
+                line.erase(line.size() - 1);
+            if (line.empty() || line[0] == L'#') continue;
+            if (line.size() < 3 || line[1] != L':') continue;      /* 只认绝对路径 */
+
+            line = LowerCase(line);
+            while (!line.empty() && line[line.size() - 1] == L'\\' && line.size() > 3)
+                line.erase(line.size() - 1);
+            g_exclList.push_back(line);
+        }
+    }
+}
+
+static int ExcludeHitLocked(const std::wstring &path)
+{
+    size_t i;
+    std::wstring low;
+    if (path.empty() || g_exclList.empty()) return 0;
+    low = LowerCase(path);
+    for (i = 0; i < g_exclList.size(); i++) {
+        const std::wstring &p = g_exclList[i];
+        if (low.size() < p.size()) continue;
+        if (low.compare(0, p.size(), p) != 0) continue;
+        /* 前缀必须落在目录边界上，避免 C:\abc 命中 C:\abcd */
+        if (low.size() == p.size() || low[p.size()] == L'\\' || p[p.size() - 1] == L'\\') return 1;
+    }
+    return 0;
+}
+
+bool ExcludeHit(const std::wstring &path)
+{
+    int hit;
+    if (path.empty()) return false;
+    InitOnceExecuteOnce(&g_exclOnce, ExclInit, NULL, NULL);
+    EnterCriticalSection(&g_exclLock);
+    ExcludeRefresh();
+    hit = ExcludeHitLocked(path);
+    LeaveCriticalSection(&g_exclLock);
+    return hit != 0;
+}
+
+int ExcludeCount(void)
+{
+    int n;
+    InitOnceExecuteOnce(&g_exclOnce, ExclInit, NULL, NULL);
+    EnterCriticalSection(&g_exclLock);
+    ExcludeRefresh();
+    n = (int)g_exclList.size();
+    LeaveCriticalSection(&g_exclLock);
+    return n;
+}
+
+static std::wstring DirMapPath(void)
+{    /* 优先用原生版自带的 data 目录，其次退回原 Electron 工程的数据 */
     static const wchar_t *cands[] = {
         L"data\\dir-map.json",
         L"..\\data\\dir-map.json",
@@ -745,12 +1210,12 @@ static std::wstring DirMapPath(void)
     return JoinPath(dir, L"data\\dir-map.json");
 }
 
-static void LoadDirMap(DirMap &map)
+static void LoadDirMapRaw(DirMap &map, const std::wstring &file)
 {
     JVal root;
     std::wstring text;
-    map.file = DirMapPath();
-    if (!ReadFileUtf8(map.file, text)) return;
+    map.file = file;
+    if (!ReadFileUtf8(file, text)) return;
     {
         size_t i = 0;
         if (!JsonValue(text, i, root, 0) || root.type != JVal::OBJ) return;
@@ -827,6 +1292,49 @@ static void LoadDirMap(DirMap &map)
     }
 }
 
+/* 映射表进程内缓存：文件没变就不重复解析（136 KB JSON 解析一次约几十毫秒） */
+static INIT_ONCE      g_mapOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_mapCs;
+static DirMap         g_mapCache;
+static bool           g_mapLoaded = false;
+static std::wstring   g_mapFile;
+static FILETIME       g_mapTime;
+
+static BOOL CALLBACK MapInitOnce(PINIT_ONCE, PVOID, PVOID *)
+{
+    InitializeCriticalSection(&g_mapCs);
+    return TRUE;
+}
+
+static void LoadDirMap(DirMap &map)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    std::wstring file;
+    BOOL fresh = FALSE;
+
+    InitOnceExecuteOnce(&g_mapOnce, MapInitOnce, NULL, NULL);
+    file = DirMapPath();
+    EnterCriticalSection(&g_mapCs);
+    if (g_mapLoaded && file == g_mapFile) {
+        if (GetFileAttributesExW(FsPath(file).c_str(), GetFileExInfoStandard, &fad))
+            fresh = (fad.ftLastWriteTime.dwLowDateTime == g_mapTime.dwLowDateTime &&
+                     fad.ftLastWriteTime.dwHighDateTime == g_mapTime.dwHighDateTime) ? TRUE : FALSE;
+        else
+            fresh = TRUE;    /* 文件读不到但之前成功加载过，沿用缓存 */
+    }
+    if (!fresh) {
+        g_mapCache = DirMap();
+        LoadDirMapRaw(g_mapCache, file);
+        g_mapLoaded = true;
+        g_mapFile = file;
+        ZeroMemory(&g_mapTime, sizeof(g_mapTime));
+        if (GetFileAttributesExW(FsPath(file).c_str(), GetFileExInfoStandard, &fad))
+            g_mapTime = fad.ftLastWriteTime;
+    }
+    map = g_mapCache;
+    LeaveCriticalSection(&g_mapCs);
+}
+
 static std::map<std::wstring, std::wstring> BuildProtectedNameMap(const DirMap &map)
 {
     std::map<std::wstring, std::wstring> out = map.protectedNames;
@@ -897,28 +1405,113 @@ static void PostProgress(HWND hwnd, int kind, int percent, const std::wstring &t
     PostMessageW(hwnd, WM_APP_PROGRESS, 0, (LPARAM)m);
 }
 
-struct ScanCtx { HWND hwnd; };
+struct ScanCtx { HWND hwnd; std::vector<int> ids; };
+
+struct ScanItem { int cat, tgt; };
+
+struct ScanJob {
+    std::vector<CleanCategory> *defs;
+    std::vector<ScanItem> *items;
+    LONG *cursor, *done;
+    HWND hwnd;
+    int total;
+};
+
+/* 进度节流：所有统计线程共用一个时间戳，避免每统计一个目录就全窗重绘一次 */
+static volatile LONG g_progTick = 0;
+
+static bool ProgressDue(int ms)
+{
+    DWORD now = (DWORD)GetTickCount();
+    LONG prev = g_progTick;
+    if ((DWORD)(now - (DWORD)prev) < (DWORD)ms) return false;
+    return InterlockedCompareExchange(&g_progTick, (LONG)now, prev) == prev;
+}
+
+static unsigned __stdcall ScanWorker(void *param)
+{
+    ScanJob *job = (ScanJob *)param;
+    int i;
+
+    while ((i = (int)InterlockedIncrement(job->cursor) - 1) < job->total) {
+        ScanItem it;
+        LONG d;
+        if (g_cancelRequest) break;
+        it = (*job->items)[i];
+        /* 每个 target 是独立对象，多线程写不同下标不会打架 */
+        MeasureTarget((*job->defs)[it.cat].targets[it.tgt]);
+        d = InterlockedIncrement(job->done);
+        if (ProgressDue(120))
+            PostProgress(job->hwnd, 0, (int)((double)d * 100.0 / (double)job->total),
+                         L"正在统计：" + (*job->defs)[it.cat].name);
+    }
+    return 0;
+}
 
 static unsigned __stdcall ScanThread(void *param)
 {
     ScanCtx *ctx = (ScanCtx *)param;
     ScanPack *pack = new ScanPack();
     std::vector<CleanCategory> defs = BuildCatalog();
-    int i;
+    std::vector<ScanItem> items;
+    std::vector<int> ids;
+    bool subset = !ctx->ids.empty();
+    int i, t;
 
+    g_scanStartTick = GetTickCount();
     for (i = 0; i < (int)defs.size(); i++) {
-        PostProgress(ctx->hwnd, 0, (int)((float)i / (float)defs.size() * 100.0f),
-                     L"正在扫描：" + defs[i].name + L"（" +
-                     std::to_wstring(i + 1) + L"/" + std::to_wstring(defs.size()) + L"）");
-        try {
-            pack->cats.push_back(ScanCategory(defs[i]));
-        } catch (...) {
-            CleanCategory c = defs[i];
-            c.available = false;
-            pack->cats.push_back(c);
+        bool want = !subset;
+        if (subset) {
+            for (size_t k = 0; k < ctx->ids.size(); k++)
+                if (ctx->ids[k] == i) { want = true; break; }
+        }
+        if (!want) continue;
+        ExpandTargets(defs[i]);
+        if (subset) ids.push_back(i);
+        for (size_t k = 0; k < defs[i].targets.size(); k++) {
+            ScanItem it;
+            it.cat = i;
+            it.tgt = (int)k;
+            items.push_back(it);
         }
     }
-    PostProgress(ctx->hwnd, 0, 100, L"扫描完成");
+
+    if (!items.empty()) {
+        LONG cursor = 0, done = 0;
+        ScanJob job;
+        HANDLE hs[4];
+        int made = 0, nt = (int)items.size();
+
+        job.defs = &defs;
+        job.items = &items;
+        job.cursor = &cursor;
+        job.done = &done;
+        job.hwnd = ctx->hwnd;
+        job.total = nt;
+        if (nt > 4) nt = 4;
+        for (t = 0; t < nt; t++) {
+            HANDLE h = (HANDLE)_beginthreadex(NULL, 0, ScanWorker, &job, 0, NULL);
+            if (h) hs[made++] = h;
+        }
+        if (made == 0) ScanWorker(&job);
+        for (t = 0; t < made; t++) {
+            WaitForSingleObject(hs[t], INFINITE);
+            CloseHandle(hs[t]);
+        }
+    }
+
+    for (i = 0; i < (int)defs.size(); i++) {
+        if (subset) {
+            bool want = false;
+            for (size_t k = 0; k < ids.size(); k++) if (ids[k] == i) { want = true; break; }
+            if (!want) continue;
+        }
+        AggregateCategory(defs[i]);
+        pack->cats.push_back(defs[i]);
+    }
+    pack->ids = ids;
+    pack->scannedAt = CurrentTimeTag();
+    PostProgress(ctx->hwnd, 0, 100, g_cancelRequest ? L"扫描已取消" : L"扫描完成");
     PostMessageW(ctx->hwnd, WM_APP_SCANDONE, 0, (LPARAM)pack);
     delete ctx;
     return 0;
@@ -936,19 +1529,20 @@ static unsigned __stdcall CleanThread(void *param)
     std::vector<CleanCategory> defs = BuildCatalog();
     int i, k;
 
+    /* 清理会改动磁盘，测量缓存全部作废，后面局部重测拿的是真数据 */
+    DropMeasureCache(L"");
+
     for (k = 0; k < (int)ctx->ids.size(); k++) {
         int idx = ctx->ids[k];
         if (idx < 0 || idx >= (int)defs.size()) continue;
         CleanCategory def = defs[idx];
+        if (g_cancelRequest) break;
 
         PostProgress(ctx->hwnd, 1, (int)((float)k / (float)ctx->ids.size() * 100.0f),
                      L"正在清理：" + def.name + L"（" + std::to_wstring(k + 1) + L"/" +
                      std::to_wstring(ctx->ids.size()) + L"）");
 
-        if (def.id == L"browser-cache") {
-            def.targets.clear();
-            AppendBrowserTargets(def);
-        }
+        ExpandTargets(def);
 
         CleanReport rep;
         rep.name = def.name;
@@ -958,6 +1552,7 @@ static unsigned __stdcall CleanThread(void *param)
 
         for (i = 0; i < (int)def.targets.size(); i++) {
             CleanReport one;
+            if (g_cancelRequest) break;
             one.name = def.targets[i].label;
             one.freed = 0; one.files = 0; one.failed = 0;
             CleanOneTarget(def.targets[i], one);
@@ -978,7 +1573,8 @@ static unsigned __stdcall CleanThread(void *param)
         pack->result.reports.push_back(rep);
     }
     pack->result.cleanedAt = CurrentTimeTag();
-    PostProgress(ctx->hwnd, 1, 100, L"清理完成");
+    pack->ids = ctx->ids;
+    PostProgress(ctx->hwnd, 1, 100, g_cancelRequest ? L"清理已取消" : L"清理完成");
     PostMessageW(ctx->hwnd, WM_APP_CLEANDONE, 0, (LPARAM)pack);
     delete ctx;
     return 0;
@@ -1001,6 +1597,7 @@ static unsigned __stdcall MeasureWorker(void *param)
     int i;
     while ((i = (int)InterlockedIncrement(job->cursor) - 1) < job->total) {
         DirEntry &e = (*job->list)[i];
+        if (g_cancelRequest) break;
         if (e.blocked) {
             e.size = 0;
             e.files = 0;
@@ -1015,9 +1612,10 @@ static unsigned __stdcall MeasureWorker(void *param)
         }
         {
             LONG d = InterlockedIncrement(job->done);
-            PostProgress(job->hwnd, 2, job->slotBase + (int)((double)d * 25.0 / (double)job->total),
-                         job->label + L" 已识别 " + std::to_wstring(d) + L"/" +
-                         std::to_wstring(job->total) + L"：" + e.name);
+            if (ProgressDue(120) || d == job->total)
+                PostProgress(job->hwnd, 2, job->slotBase + (int)((double)d * 25.0 / (double)job->total),
+                             job->label + L" 已识别 " + std::to_wstring(d) + L"/" +
+                             std::to_wstring(job->total) + L"：" + e.name);
         }
     }
     return 0;
@@ -1062,7 +1660,7 @@ static unsigned __stdcall TargetThread(void *param)
                      scope == L"home" ? L"正在统计主目录下目录大小…"
                                       : L"正在读取 " + root.label + L" 下子目录…");
 
-        h = FindFirstFileW(JoinPath(base, L"*").c_str(), &fd);
+        h = FindFirstEx(JoinPath(base, L"*"), &fd);
         if (h == INVALID_HANDLE_VALUE) {
             root.error = L"无法读取 " + base;
             pack->roots.push_back(root);
@@ -1116,6 +1714,13 @@ static unsigned __stdcall TargetThread(void *param)
                 }
                 e.blocked = (e.risk == RK_PROTECTED || e.risk == RK_SENSITIVE || e.advice == ADV_AVOID);
                 if (e.risk == RK_PROTECTED) e.blocked = true;
+            }
+            /* 用户自己的排除名单：直接置灰并说明，免得每次都要手动跳过 */
+            if (ExcludeHit(JoinPath(base, name))) {
+                e.blocked = true;
+                e.risk = RK_PROTECTED;
+                e.reason = L"在排除名单中，不会被清理";
+                e.description = L"这条目录写在 exclude.txt 里，扫描与清理都会跳过。";
             }
             list.push_back(e);
             pack->totalDirs++;
@@ -1174,6 +1779,53 @@ struct TrashCtx {
     std::vector<std::wstring> names;
 };
 
+/* 移入回收站：优先走 IFileOperation（支持长路径，也不再依赖已废弃的 SHFileOperation） */
+static bool RecycleItem(const std::wstring &full, std::wstring &err)
+{
+    IFileOperation *op = NULL;
+    IShellItem *item = NULL;
+    HRESULT hr = E_FAIL;
+    BOOL aborted = FALSE;
+
+    hr = CoCreateInstance(CLSID_FileOperation, NULL, CLSCTX_ALL, IID_PPV_ARGS(&op));
+    if (SUCCEEDED(hr) && op) {
+        hr = op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
+        if (SUCCEEDED(hr))
+            hr = SHCreateItemFromParsingName(full.c_str(), NULL, IID_PPV_ARGS(&item));
+        if (SUCCEEDED(hr) && item) hr = op->DeleteItem(item, NULL);
+        if (SUCCEEDED(hr)) hr = op->PerformOperations();
+        if (SUCCEEDED(hr)) {
+            op->GetAnyOperationsAborted(&aborted);
+            if (!aborted) {
+                item->Release();
+                op->Release();
+                return true;
+            }
+        }
+        if (item) item->Release();
+        op->Release();
+    }
+
+    /* 退回老接口：个别系统上 IFileOperation 不可用时至少还能挪走 */
+    {
+        SHFILEOPSTRUCTW sop;
+        std::wstring doubleNull = full;
+        doubleNull.push_back(0);
+        doubleNull.push_back(0);
+        ZeroMemory(&sop, sizeof(sop));
+        sop.wFunc = FO_DELETE;
+        sop.pFrom = doubleNull.c_str();
+        sop.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        if (SHFileOperationW(&sop) == 0 && !sop.fAnyOperationsAborted) return true;
+    }
+    {
+        wchar_t buf[96];
+        swprintf(buf, 96, L"移入回收站失败（0x%08X）", (unsigned)hr);
+        err = buf;
+    }
+    return false;
+}
+
 static unsigned __stdcall TrashThread(void *param)
 {
     TrashCtx *ctx = (TrashCtx *)param;
@@ -1182,6 +1834,7 @@ static unsigned __stdcall TrashThread(void *param)
     std::map<std::wstring, std::wstring> protNames;
     std::wstring base = ScopeDir(ctx->scope);
     int i;
+    bool comReady = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
 
     LoadDirMap(map);
     protNames = BuildProtectedNameMap(map);
@@ -1196,6 +1849,8 @@ static unsigned __stdcall TrashThread(void *param)
         std::wstring name = ctx->names[i];
         std::wstring full;
         bool bad = false;
+
+        if (g_cancelRequest) break;
 
         PostProgress(ctx->hwnd, 3, (int)((float)(i + 1) / (float)ctx->names.size() * 100.0f),
                      L"正在移入回收站 · " + name + L"（" + std::to_wstring(i + 1) + L"/" +
@@ -1224,17 +1879,11 @@ static unsigned __stdcall TrashThread(void *param)
         }
 
         {
-            i64 sz = MeasureDir(full).size;
-            SHFILEOPSTRUCTW op;
-            std::wstring doubleNull = full;
-            doubleNull.push_back(0);
-            doubleNull.push_back(0);
-
-            ZeroMemory(&op, sizeof(op));
-            op.wFunc = FO_DELETE;
-            op.pFrom = doubleNull.c_str();
-            op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-            if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
+            i64 sz;
+            std::wstring err;
+            if (g_cancelRequest) break;
+            sz = MeasureDir(full).size;
+            if (RecycleItem(full, err)) {
                 DirEntry t;
                 t.name = name;
                 t.displayName = name;
@@ -1245,13 +1894,14 @@ static unsigned __stdcall TrashThread(void *param)
                 res->trashed.push_back(t);
             } else {
                 res->failed++;
-                res->failures.push_back(std::make_pair(name, L"移入回收站失败"));
+                res->failures.push_back(std::make_pair(name, err.empty() ? L"移入回收站失败" : err));
             }
         }
         (void)bad;
     }
 
     PostMessageW(ctx->hwnd, WM_APP_TRASHDONE, 0, (LPARAM)res);
+    if (comReady) CoUninitialize();
     delete ctx;
     return 0;
 }
@@ -1260,6 +1910,9 @@ static unsigned __stdcall TrashThread(void *param)
 void BackendInit(void)
 {
     g_admin = DetectAdmin();
+    ProtectedDirs();        /* 在起工作线程前先建好静态表，避免多线程首次初始化竞争 */
+    DirMap warm;
+    LoadDirMap(warm);       /* 映射表同样预热一次 */
 }
 
 bool DetectAdmin(void)
@@ -1296,17 +1949,40 @@ void ElevateToAdmin(HWND hwnd)
 
 void OpenPath(const std::wstring &path)
 {
+    if (path.empty() || path == L"所有本地磁盘") { OpenRecycleBin(); return; }
     if (!PathExists(path)) { SetStatus(L"目录不存在", 2); return; }
     ShellExecuteW(NULL, L"open", path.c_str(), NULL, NULL, SW_SHOWNORMAL);
 }
 
-/* _beginthreadex 返回的句柄不用就得关掉，否则每扫一次漏一个内核句柄 */
+void OpenRecycleBin(void)
+{
+    ShellExecuteW(NULL, L"open", L"shell:RecycleBinFolder", NULL, NULL, SW_SHOWNORMAL);
+}
+
+/* _beginthreadex 返回的句柄交给 WaitWorkerDone 统一关闭，关窗时才等得到线程退出 */
+static HANDLE SpawnWorker(unsigned (__stdcall *fn)(void *), void *ctx)
+{
+    HANDLE h, old;
+    InterlockedExchange(&g_cancelRequest, 0);
+    h = (HANDLE)_beginthreadex(NULL, 0, fn, ctx, 0, NULL);
+    if (!h) return NULL;
+    /* 理论上不会并发起两个后台任务；真出现就把旧句柄关掉，避免堆积 */
+    old = (HANDLE)InterlockedExchangePointer((PVOID *)&g_workerThread, h);
+    if (old && old != h) CloseHandle(old);
+    return h;
+}
+
 void StartScan(HWND hwnd)
+{
+    StartScanSubset(hwnd, std::vector<int>());
+}
+
+void StartScanSubset(HWND hwnd, const std::vector<int> &ids)
 {
     ScanCtx *ctx = new ScanCtx();
     ctx->hwnd = hwnd;
-    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, ScanThread, ctx, 0, NULL);
-    if (h) CloseHandle(h); else { delete ctx; }
+    ctx->ids = ids;
+    if (!SpawnWorker(ScanThread, ctx)) delete ctx;
 }
 
 void StartClean(HWND hwnd, const std::vector<int> &ids)
@@ -1314,16 +1990,14 @@ void StartClean(HWND hwnd, const std::vector<int> &ids)
     CleanCtx *ctx = new CleanCtx();
     ctx->hwnd = hwnd;
     ctx->ids = ids;
-    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, CleanThread, ctx, 0, NULL);
-    if (h) CloseHandle(h); else { delete ctx; }
+    if (!SpawnWorker(CleanThread, ctx)) delete ctx;
 }
 
 void StartTargetScan(HWND hwnd)
 {
     TargetCtx *ctx = new TargetCtx();
     ctx->hwnd = hwnd;
-    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, TargetThread, ctx, 0, NULL);
-    if (h) CloseHandle(h); else { delete ctx; }
+    if (!SpawnWorker(TargetThread, ctx)) delete ctx;
 }
 
 void StartTrash(HWND hwnd, const std::wstring &scope, const std::vector<std::wstring> &names)
@@ -1332,6 +2006,5 @@ void StartTrash(HWND hwnd, const std::wstring &scope, const std::vector<std::wst
     ctx->hwnd = hwnd;
     ctx->scope = scope;
     ctx->names = names;
-    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, TrashThread, ctx, 0, NULL);
-    if (h) CloseHandle(h); else { delete ctx; }
+    if (!SpawnWorker(TrashThread, ctx)) delete ctx;
 }

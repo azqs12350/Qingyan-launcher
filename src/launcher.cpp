@@ -87,6 +87,17 @@ std::string stemOfPath(const std::string& path) {
   return toUtf8(fileStem(toWide(path)));
 }
 
+// 渲染层传来的条目 id 直接拼进路径，必须先过白名单，
+// 否则 "..\\..\\x" 之类的值能让 meta 写/删到 apps 目录之外
+bool isSafeId(const std::string& id) {
+  if (id.size() < 4 || id.size() > 64) return false;
+  for (char c : id) {
+    bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 Launcher::Launcher() { resolveRoots(); }
@@ -104,7 +115,9 @@ void Launcher::resolveRoots() {
   rendererDir_ = joinPath(joinPath(appRoot_, L"src"), L"renderer");
   assetsDir_ = joinPath(appRoot_, L"assets");
   toolsDir_ = joinPath(appRoot_, L"tools");
-  dataDir_ = joinPath(appDataDir(), kAppName);
+  // 便携包：appRoot\data 存在时把数据写在包内，不动用户的 %APPDATA%
+  std::wstring portableData = joinPath(appRoot_, L"data");
+  dataDir_ = dirExists(portableData) ? portableData : joinPath(appDataDir(), kAppName);
   appsDir_ = joinPath(dataDir_, L"apps");
   logDir_ = joinPath(dataDir_, L"logs");
   runtimeDir_ = joinPath(appRoot_, L"runtime");
@@ -229,7 +242,6 @@ void Launcher::removeApp(const std::string& id) {
   std::wstring base = lowerWide(absolutePath(appsDir_));
   if (!startsWithW(lowerWide(absolutePath(target)), base)) return;
   removeTree(target);
-  iconCache_.erase(id);
 }
 
 /* ------------------------------------------------------------------ 图标 */
@@ -247,25 +259,35 @@ void Launcher::cacheIconForSource(const std::string& id, const std::wstring& dir
                                           joinPath(joinPath(dir, L"assets"), L"icon.png"),
                                           joinPath(dir, L"icon.png")};
   for (const auto& candidate : candidates) {
-    if (fileExists(candidate)) {
-      ensureDir(appDir(id));
-      if (copyFileTo(candidate, iconFile(id))) return;
-    }
+    if (!fileExists(candidate)) continue;
+    ensureDir(appDir(id));
+    // 源图标往往是 1024px 原画（单张 1 MB 以上），落盘前统一缩到 128px
+    if (scaleImageToPng(candidate, iconFile(id), 128)) return;
   }
   cacheIcon(id, dir);
 }
 
-std::string Launcher::iconDataUrl(const std::string& id) {
-  auto cached = iconCache_.find(id);
-  if (cached != iconCache_.end()) return cached->second;
+// 图标走 https 虚拟主机（appsDir 映射成 icons.qingyan.local），页面自己缓存
+std::string Launcher::iconUrl(const std::string& id) const {
+  if (!fileExists(iconFile(id))) return std::string();
+  return "https://icons.qingyan.local/" + id + "/icon.png";
+}
 
-  std::vector<unsigned char> bytes;
-  std::string dataUrl;
-  if (readFileBytes(iconFile(id), &bytes) && !bytes.empty()) {
-    dataUrl = "data:image/png;base64," + base64Encode(bytes);
+void Launcher::compactIcons(size_t maxBytes) {
+  for (const auto& entry : loadApps()) {
+    std::wstring file = iconFile(entry.id);
+    size_t before = fileExists(file) ? fileSize(file) : 0;
+    // 两种情况都要重建：图标缺失（条目加进来时抓取失败），或还是 1024px 原画留下的巨图
+    if (before != 0 && before <= maxBytes) continue;
+    std::wstring target = toWide(entry.path);
+    if (dirExists(target)) {
+      cacheIconForSource(entry.id, target);
+    } else {
+      cacheIcon(entry.id, target);
+    }
+    size_t after = fileSize(iconFile(entry.id));
+    appendLogF(logDir_, "icon", "compact %s: %zu -> %zu bytes", entry.name.c_str(), before, after);
   }
-  iconCache_[id] = dataUrl;
-  return dataUrl;
 }
 
 std::wstring Launcher::iconPngPath(const std::string& iconId) const {
@@ -273,6 +295,22 @@ std::wstring Launcher::iconPngPath(const std::string& iconId) const {
   return joinPath(joinPath(assetsDir_, L"icons"), toWide(safe) + L".png");
 }
 
+std::wstring Launcher::mainIconPath() const { return joinPath(dataDir_, L"icon.ico"); }
+
+bool Launcher::syncMainIcon(const std::string& iconId) {
+  std::wstring png = iconPngPath(iconId);
+  if (!fileExists(png)) {
+    appendLogF(logDir_, "icon", "main icon png missing: %s", toUtf8(png).c_str());
+    return false;
+  }
+  std::wstring out = mainIconPath();
+  if (!writeIcoFromImage(png, out)) {
+    appendLogF(logDir_, "icon", "main icon pack failed: %s", toUtf8(png).c_str());
+    return false;
+  }
+  appendLogF(logDir_, "icon", "main icon -> %s", toUtf8(png).c_str());
+  return true;
+}
 /* ------------------------------------------------------------------ 序列化 */
 
 Json Launcher::appToJson(const AppEntry& entry) {
@@ -294,7 +332,7 @@ Json Launcher::appToJson(const AppEntry& entry) {
   item.set("order", entry.order);
   item.set("missing", !pathExists(toWide(entry.path)));
 
-  std::string icon = iconDataUrl(entry.id);
+  std::string icon = iconUrl(entry.id);
   if (icon.empty()) {
     item.setNull("icon");
   } else {
@@ -324,14 +362,21 @@ int Launcher::addPrograms(const std::vector<std::wstring>& paths) {
     if (known.count(lowerWide(target)) > 0) continue;
 
     if (dirExists(target)) {
-      if (!fileExists(joinPath(target, L"package.json"))) continue;
-      bool ok = false;
-      Json package = Json::parse(readTextFile(joinPath(target, L"package.json")), &ok);
+      // 工具都已原生化，目录不再有 package.json：认 bin\<同名>.exe 或目录里任意 exe
+      std::wstring stem = fileName(target);
+      bool hasExe = fileExists(joinPath(joinPath(target, L"bin"), stem + L".exe"));
+      if (!hasExe) {
+        for (const auto& file : listFiles(target)) {
+          if (fileExtension(file) == L"exe") {
+            hasExe = true;
+            break;
+          }
+        }
+      }
+      if (!hasExe) continue;
       AppEntry entry;
       entry.id = randomId();
-      entry.name = package.strAt("productName");
-      if (entry.name.empty()) entry.name = package.strAt("name");
-      if (entry.name.empty()) entry.name = toUtf8(fileName(target));
+      entry.name = toUtf8(stem);
       entry.path = toUtf8(target);
       entry.launchType = "source";
       entry.addedAt = nowIso();
@@ -363,14 +408,13 @@ int Launcher::addPrograms(const std::vector<std::wstring>& paths) {
   return added;
 }
 
-Json Launcher::choosePrograms() {
-  Json result = Json::object();
+std::vector<std::wstring> Launcher::pickPrograms(HWND owner) {
+  std::vector<std::wstring> selected;
 
   HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   IFileOpenDialog* dialog = nullptr;
   HRESULT created = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                      IID_IFileOpenDialog, reinterpret_cast<void**>(&dialog));
-  std::vector<std::wstring> selected;
   if (SUCCEEDED(created) && dialog) {
     DWORD options = 0;
     dialog->GetOptions(&options);
@@ -384,7 +428,7 @@ Json Launcher::choosePrograms() {
     dialog->SetTitle(L"选择要添加的程序");
     dialog->SetOkButtonLabel(L"添加到启动器");
 
-    if (SUCCEEDED(dialog->Show(owner_))) {
+    if (SUCCEEDED(dialog->Show(owner))) {
       IShellItemArray* items = nullptr;
       if (SUCCEEDED(dialog->GetResults(&items)) && items) {
         DWORD count = 0;
@@ -406,54 +450,10 @@ Json Launcher::choosePrograms() {
     dialog->Release();
   }
   if (SUCCEEDED(init)) CoUninitialize();
-
-  int added = selected.empty() ? 0 : addPrograms(selected);
-  result.set("added", added);
-  result.set("apps", resolveApps());
-  return result;
+  return selected;
 }
 
 /* -------------------------------------------------------------- 首次种子 */
-
-void Launcher::ensureSourceApp(const std::wstring& dir, const std::string& name,
-                               const std::string& note, bool favorite) {
-  if (!fileExists(joinPath(dir, L"package.json"))) return;
-  std::wstring key = lowerWide(absolutePath(dir));
-  for (const auto& entry : loadApps()) {
-    if (lowerWide(absolutePath(toWide(entry.path))) == key) return;
-  }
-  AppEntry entry;
-  entry.id = randomId();
-  entry.name = name;
-  entry.path = toUtf8(dir);
-  entry.launchType = "source";
-  entry.note = note;
-  entry.favorite = favorite;
-  entry.addedAt = nowIso();
-  entry.order = nextOrder(loadApps());
-  saveApp(entry);
-  cacheIconForSource(entry.id, dir);
-}
-
-void Launcher::ensurePythonApp(const std::wstring& dir, const std::string& name,
-                               const std::string& entryScript, const std::string& note) {
-  if (!fileExists(joinPath(dir, toWide(entryScript)))) return;
-  std::wstring key = lowerWide(absolutePath(dir));
-  for (const auto& entry : loadApps()) {
-    if (lowerWide(absolutePath(toWide(entry.path))) == key) return;
-  }
-  AppEntry entry;
-  entry.id = randomId();
-  entry.name = name;
-  entry.path = toUtf8(dir);
-  entry.launchType = "python";
-  entry.args = entryScript;
-  entry.note = note;
-  entry.addedAt = nowIso();
-  entry.order = nextOrder(loadApps());
-  saveApp(entry);
-  cacheIconForSource(entry.id, dir);
-}
 
 void Launcher::ensureNativeApp() {
   struct Option {
@@ -744,62 +744,16 @@ void Launcher::seedApps() {
   ensureExternApps();
 }
 
-/* ------------------------------------------------------------ Python 运行时 */
+/* ---------------------------------------------------------- 运行时前置检查 */
 
-std::vector<std::string> Launcher::pythonMissingDeps(const std::string& tool) {
-  static const std::map<std::string, std::vector<std::string>> deps = {
-      {"video", {"playwright"}},
-  };
-
-  std::vector<std::string> missing;
-  auto found = deps.find(tool);
-  if (found == deps.end()) return missing;
-  std::wstring site = joinPath(joinPath(joinPath(runtimeDir_, L"python"), L"Lib"),
-                               L"site-packages");
-  for (const auto& dep : found->second) {
-    if (!pathExists(joinPath(site, toWide(dep)))) missing.push_back(dep);
-  }
-  return missing;
-}
-
-bool Launcher::pythonRuntimeReady(const std::string& tool) {
-  if (!fileExists(joinPath(joinPath(runtimeDir_, L"python"), L"python.exe"))) return false;
-  if (!fileExists(joinPath(runtimeDir_, L"ready.json"))) return false;
-  if (!tool.empty() && !pythonMissingDeps(tool).empty()) return false;
-  static const char* tools[] = {"video"};
-  for (const char* name : tools) {
-    if (!pythonMissingDeps(name).empty()) return false;
-  }
-  return true;
-}
-
-Json Launcher::initPythonRuntime() {
-  Json result = Json::object();
-  std::wstring script = joinPath(runtimeDir_, L"init-runtime.ps1");
-  if (!fileExists(script)) {
-    result.set("ok", false);
-    result.set("message", "缺少 runtime\\init-runtime.ps1，无法初始化 Python 环境");
-    return result;
-  }
-
-  HANDLE process = spawnProcess(L"powershell.exe",
-                                L"-NoProfile -ExecutionPolicy Bypass -File \"" + script + L"\"",
-                                runtimeDir_, true, nullptr);
-  if (!process) {
-    result.set("ok", false);
-    result.set("message", "无法启动 PowerShell 初始化运行时");
-    return result;
-  }
-  DWORD code = 1;
-  bool finished = waitExit(process, 600000, &code);
-  CloseHandle(process);
-  if (finished && code == 0 && pythonRuntimeReady("")) {
-    result.set("ok", true);
-    return result;
-  }
-  result.set("ok", false);
-  result.set("message", "Python 运行环境初始化失败，请运行 runtime\\修复运行环境.cmd 查看详细信息");
-  return result;
+// 视频下载器的网页解析仍靠 Playwright + runtime\python。启动器不再静默下载几百 MB，
+// 缺失时只记一条日志，安装交给 runtime\init-runtime.cmd。
+void Launcher::warnMissingVideoRuntime() {
+  if (!fileExists(joinPath(joinPath(appRoot_, kVideoDir), L"playwright_parser.py"))) return;
+  std::wstring python = joinPath(joinPath(runtimeDir_, L"python"), L"python.exe");
+  if (fileExists(python) && fileExists(joinPath(runtimeDir_, L"ready.json"))) return;
+  appendLog(logDir_, "runtime",
+            "视频下载器需要 Playwright：runtime\\python 缺失，请先运行 runtime\\init-runtime.cmd");
 }
 
 /* ---------------------------------------------------------------- 启动链路 */
@@ -849,159 +803,26 @@ Json Launcher::launchFromSource(const AppEntry& entry) {
   return result;
 }
 
-Json Launcher::launchFromPython(const AppEntry& entry) {
-  Json result = Json::object();
-  std::wstring dir = toWide(entry.path);
-
-  // 注意：这里不做「bin 下的 exe 优先」。Clicker / Dedupe / Optimize / video 的 bin 里
-  // 放着打包过的 PyInstaller exe，若在这里优先跑它，会把「按源码调试」变成「跑旧打包版」。
-  // 原生化的工具（内存清理）由 ensureMemCleanApp() 把条目迁移成 source，走 launchFromSource。
-
-  std::wstring scriptName = toWide(entry.args.empty() ? std::string("main.py") : entry.args);
-  std::wstring script = joinPath(dir, scriptName);
-  std::string tool = toUtf8(fileName(dir));
-
-  std::vector<std::string> missing = pythonMissingDeps(tool);
-  appendLogF(logDir_, "python-launch", "launch request dir=%s entry=%s ready=%d missing=%zu",
-             entry.path.c_str(), entry.args.c_str(), pythonRuntimeReady(tool) ? 1 : 0,
-             missing.size());
-
-  if (!pythonRuntimeReady(tool)) {
-    appendLog(logDir_, "python-launch", "runtime not ready, running init-runtime.ps1");
-    Json ensured = initPythonRuntime();
-    if (!ensured.boolAt("ok")) return ensured;
-  }
-
-  std::wstring pythonDir = joinPath(runtimeDir_, L"python");
-  std::wstring pythonw = joinPath(pythonDir, L"pythonw.exe");
-  std::wstring python = joinPath(pythonDir, L"python.exe");
-  std::wstring exe = fileExists(pythonw) ? pythonw : python;
-
-  if (!fileExists(exe)) {
-    result.set("ok", false);
-    result.set("message", "Python 运行时缺失，请运行 runtime\\修复运行环境.cmd");
-    return result;
-  }
-  if (!fileExists(script)) {
-    result.set("ok", false);
-    result.set("message", "找不到入口脚本：" + (entry.args.empty() ? std::string("main.py") : entry.args));
-    return result;
-  }
-
-  HANDLE stdio = CreateFileW(
-      joinPath(logDir_, toWide(tool) + L"-stdio.log").c_str(), FILE_APPEND_DATA,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  appendLogF(logDir_, "python-launch", "spawn exe=%s script=%s cwd=%s", toUtf8(exe).c_str(),
-             toUtf8(script).c_str(), entry.path.c_str());
-
-  HANDLE process = spawnProcess(exe, L"\"" + script + L"\"", dir, false, stdio);
-  if (stdio) CloseHandle(stdio);
-  if (!process) {
-    result.set("ok", false);
-    result.set("message", "启动 Python 工具失败");
-    return result;
-  }
-  CloseHandle(process);
-  result.set("ok", true);
-  return result;
-}
-
-Json Launcher::launchFromPowerShell(const AppEntry& entry) {
-  Json result = Json::object();
-  std::wstring dir = toWide(entry.path);
-  std::wstring script = joinPath(dir, toWide(entry.args.empty() ? std::string("Monitor.ps1") : entry.args));
-  if (!fileExists(script)) {
-    result.set("ok", false);
-    result.set("message", "找不到 PowerShell 脚本：" +
-                              (entry.args.empty() ? std::string("Monitor.ps1") : entry.args));
-    return result;
-  }
-
-  std::wstring vbs = joinPath(dir, L"启动Monitor.vbs");
-  if (!fileExists(vbs)) {
-    result.set("ok", false);
-    result.set("message", "缺少启动引导脚本：启动Monitor.vbs");
-    return result;
-  }
-
-  // 引导脚本会把启动记录写进启动器日志目录
-  SetEnvironmentVariableW(L"QINGYAN_LAUNCH_LOG_DIR", logDir_.c_str());
-  appendLogF(logDir_, "powershell-launch", "launch vbs=%s", toUtf8(vbs).c_str());
-  std::wstring error;
-  bool opened = shellOpen(vbs, &error);
-  SetEnvironmentVariableW(L"QINGYAN_LAUNCH_LOG_DIR", nullptr);
-  if (!opened) {
-    result.set("ok", false);
-    result.set("message", toUtf8(error));
-    return result;
-  }
-  result.set("ok", true);
-  return result;
-}
-
 Json Launcher::runMemCleanSilent() {
   Json result = Json::object();
   std::wstring dir = joinPath(appRoot_, kMemCleanDir);
+
+  // 内存清理已整体原生化，只有 bin\MemClean.exe 一条链路
+  std::wstring nativeExe = nativeBinaryIn(dir);
+  if (nativeExe.empty()) {
+    result.set("ok", false);
+    result.set("message", "找不到内存清理程序（bin\\MemClean.exe），请先构建");
+    return result;
+  }
 
   DWORD pid = GetCurrentProcessId();
   std::wstring report =
       joinPath(logDir_, L"memclean-report-" + std::to_wstring(pid) + L".json");
   DeleteFileW(report.c_str());
 
-  // 原生 C++ 版：bin\MemClean.exe --clean --report <文件>
-  std::wstring nativeExe = nativeBinaryIn(dir);
-  if (!nativeExe.empty()) {
-    appendLogF(logDir_, "memclean", "silent clean start exe=%s", toUtf8(nativeExe).c_str());
-    HANDLE process = spawnProcess(nativeExe,
-                                  L"--clean --report \"" + report + L"\"", dir, true, nullptr);
-    if (!process) {
-      result.set("ok", false);
-      result.set("message", "无法启动内存清理进程");
-      return result;
-    }
-    DWORD code = 1;
-    bool finished = waitExit(process, 120000, &code);
-    if (!finished) TerminateProcess(process, 1);
-    CloseHandle(process);
-
-    bool ok = false;
-    Json payload = Json::parse(readTextFile(report), &ok);
-    DeleteFileW(report.c_str());
-    if (!ok || !payload.isObject() || !payload.find("result")) {
-      appendLogF(logDir_, "memclean", "silent clean failed code=%lu",
-                 static_cast<unsigned long>(code));
-      result.set("ok", false);
-      result.set("message", code == 0 ? "清理结果读取失败" : "清理进程退出码 " + std::to_string(code));
-      return result;
-    }
-    result.set("ok", true);
-    result.set("result", *payload.find("result"));
-    return result;
-  }
-
-  // 回退：老的 Python 入口（确认不再需要后可从目录删除）
-  std::wstring script = joinPath(dir, L"main.py");
-  if (!fileExists(script)) {
-    result.set("ok", false);
-    result.set("message", "找不到内存清理入口（bin\\MemClean.exe 或 main.py）");
-    return result;
-  }
-
-  std::wstring pythonDir = joinPath(runtimeDir_, L"python");
-  std::wstring pythonw = joinPath(pythonDir, L"pythonw.exe");
-  std::wstring python = joinPath(pythonDir, L"python.exe");
-  std::wstring exe = fileExists(pythonw) ? pythonw : python;
-  if (!fileExists(exe)) {
-    result.set("ok", false);
-    result.set("message", "Python 运行时缺失，请运行 runtime\\修复运行环境.cmd");
-    return result;
-  }
-
-  appendLogF(logDir_, "memclean", "silent clean start exe=%s entry=%s", toUtf8(exe).c_str(),
-             toUtf8(script).c_str());
-
-  HANDLE process = spawnProcess(exe, L"\"" + script + L"\" --clean --report \"" + report + L"\"", dir,
-                                true, nullptr);
+  appendLogF(logDir_, "memclean", "silent clean start exe=%s", toUtf8(nativeExe).c_str());
+  HANDLE process = spawnProcess(nativeExe, L"--clean --report \"" + report + L"\"", dir, true,
+                                nullptr);
   if (!process) {
     result.set("ok", false);
     result.set("message", "无法启动内存清理进程");
@@ -1043,8 +864,6 @@ Json Launcher::launch(const std::string& id) {
   if (!pathExists(toWide(entry.path))) {
     failure.set("ok", false);
     if (entry.launchType == "source") {
-      failure.set("message", "源码目录不存在");
-    } else if (entry.launchType == "powershell") {
       failure.set("message", "工具目录不存在");
     } else {
       failure.set("message", "源文件路径已失效");
@@ -1055,10 +874,6 @@ Json Launcher::launch(const std::string& id) {
   Json result = Json::object();
   if (entry.launchType == "source") {
     result = launchFromSource(entry);
-  } else if (entry.launchType == "python") {
-    result = launchFromPython(entry);
-  } else if (entry.launchType == "powershell") {
-    result = launchFromPowerShell(entry);
   } else if (entry.launchType == "url") {
     std::wstring error;
     if (!shellOpenUrl(toWide(entry.path), &error)) {
@@ -1090,12 +905,27 @@ Json Launcher::launch(const std::string& id) {
 /* ------------------------------------------------------------------ 分发 */
 
 Json Launcher::dispatch(const std::string& method, const Json& args) {
+  // 文件选择框是模态的：必须在 UI 线程调用，而且不能持锁，
+  // 否则对话框开着的时候其他 IPC（列表、启动）全被堵住
+  if (method == "launcher:add") {
+    std::vector<std::wstring> selected = pickPrograms(owner_);
+    std::lock_guard<std::mutex> guard(mutex_);
+    Json result = Json::object();
+    result.set("added", selected.empty() ? 0 : addPrograms(selected));
+    result.set("apps", resolveApps());
+    return result;
+  }
+
+  // 内存清理最长跑 120 秒，走独立线程；它不读写条目数据，因此不进条目锁
+  if (method == "memclean:clean") return runMemCleanSilent();
+
   std::lock_guard<std::mutex> guard(mutex_);
-  auto argString = [](const Json& value) { return value.str(); };
+  auto idArg = [&args]() {
+    std::string id = args.str();
+    return isSafeId(id) ? id : std::string();
+  };
 
   if (method == "launcher:list") return resolveApps();
-
-  if (method == "launcher:add") return choosePrograms();
 
   if (method == "launcher:add-paths") {
     std::vector<std::wstring> paths;
@@ -1111,7 +941,8 @@ Json Launcher::dispatch(const std::string& method, const Json& args) {
   }
 
   if (method == "launcher:remove") {
-    removeApp(argString(args));
+    std::string id = idArg();
+    if (!id.empty()) removeApp(id);
     return resolveApps();
   }
 
@@ -1123,7 +954,8 @@ Json Launcher::dispatch(const std::string& method, const Json& args) {
   }
 
   if (method == "launcher:favorite") {
-    std::string id = argString(args);
+    std::string id = idArg();
+    if (id.empty()) return resolveApps();
     bool ok = false;
     Json meta = Json::parse(readTextFile(metaFile(id)), &ok);
     if (ok && meta.isObject()) {
@@ -1161,13 +993,19 @@ Json Launcher::dispatch(const std::string& method, const Json& args) {
     return resolveApps();
   }
 
-  if (method == "launcher:launch") return launch(argString(args));
-
-  if (method == "memclean:clean") return runMemCleanSilent();
+  if (method == "launcher:launch") {
+    std::string id = idArg();
+    if (id.empty()) {
+      Json failure = Json::object();
+      failure.set("ok", false);
+      failure.set("message", "找不到这个程序条目");
+      return failure;
+    }
+    return launch(id);
+  }
 
   if (method == "launcher:reveal") {
-    std::string id = argString(args);
-    Json result;
+    std::string id = idArg();
     for (const auto& entry : loadApps()) {
       if (entry.id == id) {
         shellReveal(toWide(entry.path));
@@ -1178,8 +1016,10 @@ Json Launcher::dispatch(const std::string& method, const Json& args) {
   }
 
   if (method == "launcher:open-app-dir") {
+    std::string id = idArg();
+    if (id.empty()) return Json(false);
     std::wstring error;
-    shellOpen(appDir(argString(args)), &error);
+    shellOpen(appDir(id), &error);
     return Json(true);
   }
 
@@ -1194,11 +1034,30 @@ Json Launcher::dispatch(const std::string& method, const Json& args) {
     result.set("theme", settings.theme);
     result.set("icon", settings.icon);
     result.set("seedVersion", Json(settings.seedVersion));
+    // 开机启动以注册表为准，settings.json 只做展示缓存
+    result.set("autoStart", Json(isAutoStartEnabled()));
+    return result;
+  }
+
+  if (method == "settings:autostart") {
+    bool enabled = args.boolean();
+    std::wstring command = L"\"" + joinPath(exeDir(), L"QingYan.exe") + L"\" --tray";
+    std::wstring error;
+    bool ok = setAutoStart(enabled, command, &error);
+    if (!ok) {
+      appendLogF(logDir_, "launcher", "autostart failed: %s", toUtf8(error).c_str());
+    } else {
+      appendLogF(logDir_, "launcher", "autostart -> %s", enabled ? "on" : "off");
+    }
+    Json result = Json::object();
+    result.set("ok", Json(ok));
+    result.set("autoStart", Json(isAutoStartEnabled()));
+    if (!ok) result.set("message", toUtf8(error));
     return result;
   }
 
   if (method == "settings:theme") {
-    std::string theme = argString(args);
+    std::string theme = args.str();
     if (isTheme(theme)) {
       Settings settings = readSettings();
       settings.theme = theme;
@@ -1213,11 +1072,13 @@ Json Launcher::dispatch(const std::string& method, const Json& args) {
   }
 
   if (method == "settings:icon") {
-    std::string icon = argString(args);
+    std::string icon = args.str();
     if (isIconId(icon)) {
       Settings settings = readSettings();
       settings.icon = icon;
       saveSettings(settings);
+      // 选中图标必须落成一份 ICO：窗口和托盘读的是文件，不会去解码 PNG
+      syncMainIcon(settings.icon);
       if (onIconChanged_) onIconChanged_();
     }
     Settings now = readSettings();
@@ -1233,10 +1094,14 @@ Json Launcher::dispatch(const std::string& method, const Json& args) {
     for (const char* id : kIconIds) {
       Json item = Json::object();
       item.set("id", id);
-      std::vector<unsigned char> bytes;
+      // 主图标也走 https：优先用 output 里导出的 128px 缩略图，没有再退回原画
+      std::wstring thumbFile =
+          joinPath(joinPath(joinPath(assetsDir_, L"icons"), L"thumb"), toWide(id) + L".png");
       std::string thumb;
-      if (readFileBytes(iconPngPath(id), &bytes) && !bytes.empty()) {
-        thumb = "data:image/png;base64," + base64Encode(bytes);
+      if (fileExists(thumbFile)) {
+        thumb = std::string("https://assets.qingyan.local/icons/thumb/") + id + ".png";
+      } else if (fileExists(iconPngPath(id))) {
+        thumb = std::string("https://assets.qingyan.local/icons/") + id + ".png";
       }
       if (thumb.empty()) {
         item.setNull("thumb");

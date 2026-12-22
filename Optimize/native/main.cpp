@@ -816,6 +816,199 @@ static void EngineLog(int level, const wchar_t *msg)
     LogAppend(level, std::wstring(msg));
 }
 
+/* ================================ 一次性装机优化：状态与报告 ================================
+   定位是「装好系统后跑一次」：不创建任何开机启动项、不注册计划任务、不常驻。
+   跑完留一份报告 + 一个完成标记，下次打开只提示「已完成」，绝不自动重跑。 */
+
+#define REG_KEY L"Software\\QingYan\\Optimize"
+
+static bool g_hasRun = false;
+static std::wstring g_lastRunTime;
+static int g_lastOk = 0, g_lastTotal = 0;
+static std::wstring g_lastReport;
+static int g_runOk = 0, g_runTotal = 0;
+
+static bool EnsureDirTree(const std::wstring &dir)
+{
+    if (dir.empty()) return false;
+    std::wstring cur;
+    for (size_t i = 0; i < dir.size(); i++) {
+        cur += dir[i];
+        if (dir[i] == L'\\' || dir[i] == L'/') {
+            if (cur.size() > 3) CreateDirectoryW(cur.c_str(), nullptr);
+        }
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static std::wstring ReportDir()
+{
+    wchar_t buf[MAX_PATH] = { 0 };
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH)) return std::wstring();
+    return std::wstring(buf) + L"\\QingYan\\Optimize\\reports";
+}
+
+static bool WriteTextFileUtf8Bom(const std::wstring &path, const std::wstring &text)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::string utf8;
+    int need = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0,
+                                   nullptr, nullptr);
+    if (need > 0) {
+        utf8.resize((size_t)need);
+        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &utf8[0], need, nullptr,
+                            nullptr);
+    }
+    const char bom[3] = { (char)0xEF, (char)0xBB, (char)0xBF };
+    DWORD written = 0;
+    WriteFile(h, bom, 3, &written, nullptr);
+    if (!utf8.empty()) WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+    CloseHandle(h);
+    return true;
+}
+
+static void LoadRunState()
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    wchar_t buf[MAX_PATH * 2];
+    DWORD type = 0, size = sizeof(buf);
+    if (RegQueryValueExW(k, L"LastRun", nullptr, &type, (BYTE *)buf, &size) == ERROR_SUCCESS &&
+        type == REG_SZ) {
+        buf[(size / sizeof(wchar_t)) < (MAX_PATH * 2) ? size / sizeof(wchar_t) : 0] = 0;
+        g_lastRunTime = buf;
+        g_hasRun = !g_lastRunTime.empty();
+    }
+    DWORD v = 0, vs = sizeof(v);
+    if (RegQueryValueExW(k, L"LastOk", nullptr, &type, (BYTE *)&v, &vs) == ERROR_SUCCESS)
+        g_lastOk = (int)v;
+    vs = sizeof(v);
+    if (RegQueryValueExW(k, L"LastTotal", nullptr, &type, (BYTE *)&v, &vs) == ERROR_SUCCESS)
+        g_lastTotal = (int)v;
+    size = sizeof(buf);
+    if (RegQueryValueExW(k, L"LastReport", nullptr, &type, (BYTE *)buf, &size) == ERROR_SUCCESS &&
+        type == REG_SZ) {
+        buf[(size / sizeof(wchar_t)) < (MAX_PATH * 2) ? size / sizeof(wchar_t) : 0] = 0;
+        g_lastReport = buf;
+    }
+    RegCloseKey(k);
+}
+
+static void SaveRunState(int ok, int total, const std::wstring &report)
+{
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring when = FmtW(L"%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay,
+                             st.wHour, st.wMinute);
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL)
+        != ERROR_SUCCESS) return;
+    RegSetValueExW(k, L"LastRun", 0, REG_SZ, (const BYTE *)when.c_str(),
+                   (DWORD)((when.size() + 1) * sizeof(wchar_t)));
+    DWORD v = (DWORD)ok;
+    RegSetValueExW(k, L"LastOk", 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
+    v = (DWORD)total;
+    RegSetValueExW(k, L"LastTotal", 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
+    RegSetValueExW(k, L"LastReport", 0, REG_SZ, (const BYTE *)report.c_str(),
+                   (DWORD)((report.empty() ? 0 : report.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+    g_hasRun = true;
+    g_lastRunTime = when;
+    g_lastOk = ok;
+    g_lastTotal = total;
+    g_lastReport = report;
+}
+
+/* 这个工具是一次性的：如果历史版本或用户手动把 Optimize 加进了自启，启动时清掉。
+   只在值里出现 Optimize.exe 时才删，不动其它启动项。 */
+static void ClearSelfAutostart()
+{
+    const wchar_t *roots[] = {
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        L"Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"
+    };
+    int removed = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        HKEY root = pass == 0 ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+        for (size_t r = 0; r < sizeof(roots) / sizeof(roots[0]); r++) {
+            HKEY k;
+            if (RegOpenKeyExW(root, roots[r], 0, KEY_READ | KEY_SET_VALUE, &k) != ERROR_SUCCESS)
+                continue;
+            DWORD i = 0;
+            for (;;) {
+                wchar_t name[256];
+                DWORD nameLen = 256;
+                BYTE data[1024];
+                DWORD dataLen = sizeof(data), type = 0;
+                if (RegEnumValueW(k, i, name, &nameLen, nullptr, &type, data, &dataLen)
+                    != ERROR_SUCCESS)
+                    break;
+                if (type != REG_SZ && type != REG_EXPAND_SZ) { i++; continue; }
+                wchar_t *val = (wchar_t *)data;
+                val[(dataLen / sizeof(wchar_t)) < 512 ? dataLen / sizeof(wchar_t) : 511] = 0;
+                if (wcsstr(val, L"Optimize.exe")) {
+                    /* 删掉后同索引会顶上来新值，这里原地重查，不要 i++ */
+                    RegDeleteValueW(k, name);
+                    removed++;
+                    continue;
+                }
+                i++;
+            }
+            RegCloseKey(k);
+        }
+    }
+    if (removed > 0)
+        LogAppend(eng::LV_WARN, FmtW(L"已清理 %d 条指向本工具的开机启动项（本工具设计为一次性运行）",
+                                     removed));
+}
+
+static void WriteRunReport()
+{
+    std::wstring dir = ReportDir();
+    if (dir.empty() || !EnsureDirTree(dir)) {
+        LogAppend(eng::LV_WARN, L"报告目录不可用，本次不生成报告文件");
+        SaveRunState(g_runOk, g_runTotal, std::wstring());
+        return;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    std::wstring file = FmtW(L"%s\\optimize-%04d%02d%02d-%02d%02d%02d.txt", dir.c_str(),
+                             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    std::wstring text;
+    text += L"清砚 · 系统优化 — 一次性优化报告\r\n";
+    text += FmtW(L"时间：%04d-%02d-%02d %02d:%02d:%02d\r\n", st.wYear, st.wMonth, st.wDay,
+                 st.wHour, st.wMinute, st.wSecond);
+    text += std::wstring(L"权限：") + (g_isAdmin ? L"管理员\r\n" : L"普通用户（部分模块未生效）\r\n");
+    text += FmtW(L"结果：%d/%d 个模块执行成功\r\n", g_runOk, g_runTotal);
+    text += std::wstring(L"说明：本工具只适用于装机后跑一次；本次运行没有创建开机启动项或计划任务，")
+            + L"确认结果后可直接删除程序目录。\r\n\r\n";
+    text += L"──── 执行日志 ────\r\n";
+
+    EnterCriticalSection(&g_logCs);
+    for (size_t i = 0; i < g_logs.size(); i++) {
+        const LogLine &ln = g_logs[i];
+        const wchar_t *tag = L"  ";
+        if (ln.level == eng::LV_OK) tag = L"✔ ";
+        else if (ln.level == eng::LV_WARN) tag = L"⚠ ";
+        else if (ln.level == eng::LV_FAIL) tag = L"✗ ";
+        text += L"[" + ln.time + L"] " + tag + ln.text + L"\r\n";
+    }
+    LeaveCriticalSection(&g_logCs);
+
+    if (WriteTextFileUtf8Bom(file, text)) {
+        LogAppend(eng::LV_OK, L"报告已保存：" + file);
+        SaveRunState(g_runOk, g_runTotal, file);
+    } else {
+        LogAppend(eng::LV_WARN, L"报告写入失败：" + file);
+        SaveRunState(g_runOk, g_runTotal, std::wstring());
+    }
+}
+
+
 static void InitState()
 {
     for (int i = 0; i < eng::MODULE_COUNT; i++) g_sel[i] = eng::MODULES[i].defaultOn;
@@ -1196,7 +1389,9 @@ static void paintParamCard()
         RECT runBtn = mkrect(x, runTop, x + w, runTop + runH);
         RECT elevBtn = mkrect(x, elevTop, x + w, elevTop + elevH);
 
-        drawAccentButton(runBtn, g_running ? L"执行中…" : L"一键执行", ID_RUN, !g_running);
+        drawAccentButton(runBtn, g_running ? L"执行中…"
+                                        : (g_hasRun ? L"再次执行" : L"一键执行"),
+                         ID_RUN, !g_running);
         drawGhostButton(elevBtn, L"用管理员权限启动", ID_ELEVATE);
     }
 }
@@ -1666,6 +1861,8 @@ static DWORD WINAPI JobThread(LPVOID param)
     }
 
     LogAppend(eng::LV_INFO, FmtW(L"执行完成：%d/%d 成功", okCount, (int)ctx->mods.size()));
+    g_runOk = okCount;
+    g_runTotal = (int)ctx->mods.size();
     delete ctx;
     if (g_hwndMain) PostMessageW(g_hwndMain, WM_APP + 2, 0, 0);
     return 0;
@@ -1857,7 +2054,6 @@ static void doClick(HWND hwnd, int id)
 }
 
 /* ------------------------------------------------ 设置持久化 & 窗口位置 */
-#define REG_KEY L"Software\\QingYan\\Optimize"
 
 static int  g_winX, g_winY, g_winW, g_winH;
 static BOOL g_hasPlace, g_wasMax;
@@ -2403,6 +2599,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_APP + 2:
         g_running = false;
+        /* 一次性闭环：出报告 + 记完成标记，然后提示可以收工了 */
+        WriteRunReport();
+        LogAppend(eng::LV_INFO, L"本工具是一次性装机优化：确认结果后可直接关闭并删除程序目录，"
+                                 L"不会留下开机启动项或后台进程；如需重启生效请自行重启。");
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
 
@@ -2447,6 +2647,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int nShow)
 
     InitializeCriticalSection(&g_logCs);
     loadSettings();
+    LoadRunState();
     g_f = (float)g_dpi / 96.0f * (float)g_scale / 100.0f;
     rebuildFonts();
     computeTheme();
@@ -2513,6 +2714,19 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int nShow)
     SetTimer(hwnd, 2, 16, NULL);
 
     LogAppend(eng::LV_INFO, L"系统优化已就绪（原生 C++ 版）");
+    /* 一次性定位：不自动执行、不写自启，跑过就只提示 */
+    if (g_hasRun) {
+        LogAppend(eng::LV_INFO,
+                  FmtW(L"本机已于 %s 执行过一次优化（%d/%d 成功），本次不会自动重跑；"
+                       L"需要重来请手动点右侧「再次执行」",
+                       g_lastRunTime.c_str(), g_lastOk, g_lastTotal));
+        if (!g_lastReport.empty())
+            LogAppend(eng::LV_INFO, L"上次报告：" + g_lastReport);
+    } else {
+        LogAppend(eng::LV_INFO,
+                  L"这是装机后的一次性工具：装好系统完整跑一次即可，之后不需要开机启动、不需要常驻");
+    }
+    ClearSelfAutostart();
     LogAppend(g_isAdmin ? eng::LV_OK : eng::LV_WARN,
               g_isAdmin ? L"已获取管理员权限，HKLM / 服务相关模块可正常执行"
                         : L"未获取管理员权限，HKLM / 服务相关模块会失败，可点「用管理员权限启动」");
@@ -2523,3 +2737,4 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int nShow)
     }
     return (int)msg.wParam;
 }
+

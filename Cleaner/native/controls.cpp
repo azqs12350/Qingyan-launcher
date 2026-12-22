@@ -6,10 +6,11 @@
 Hot g_hot[MAXHOT];
 int g_hotN = 0, g_hover = 0, g_active = 0;
 int g_pressId = 0, g_focusId = 0;
+BOOL g_hotCollect = TRUE;
 
 void HotAdd(int id, RECT r)
 {
-    if (id == 0) return;
+    if (id == 0 || !g_hotCollect) return;
     if (g_hotN < MAXHOT) { g_hot[g_hotN].id = id; g_hot[g_hotN].r = r; g_hotN++; }
 }
 

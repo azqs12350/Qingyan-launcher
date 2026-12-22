@@ -55,10 +55,65 @@
               <option value="middle">中键</option>
             </select>
           </div>
+          <div class="row">
+            <span class="row-label">按下时长</span>
+            <label class="field">
+              <input type="number" id="holdInput" min="0" max="1000" step="1" />
+              <span class="suffix">ms</span>
+            </label>
+          </div>
+          <div class="row">
+            <span class="row-label">点击位置</span>
+            <select id="clickModeSelect" class="field select">
+              <option value="cursor">鼠标当前位置</option>
+              <option value="fixed">固定坐标</option>
+            </select>
+          </div>
+          <div class="row" id="fixedRow">
+            <span class="row-label">坐标</span>
+            <label class="field">
+              <input type="number" id="clickXInput" min="-9999" max="9999" step="1" placeholder="X" />
+            </label>
+            <label class="field">
+              <input type="number" id="clickYInput" min="-9999" max="9999" step="1" placeholder="Y" />
+            </label>
+            <button class="btn small" id="btnPickPoint">取当前位置</button>
+          </div>
+          <div class="row">
+            <span class="row-label">随机偏移</span>
+            <label class="field">
+              <input type="number" id="jitterInput" min="0" max="100" step="1" />
+              <span class="suffix">px</span>
+            </label>
+          </div>
           <div class="row last">
             <span class="row-label">最大点击次数</span>
             <label class="field">
               <input type="number" id="maxClicksInput" min="0" max="1000000" step="1" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">触发与启动</div>
+          <div class="row">
+            <span class="row-label">拦截触发键</span>
+            <label class="switch">
+              <input type="checkbox" id="swallowToggle" />
+              <span class="track"></span>
+            </label>
+          </div>
+          <div class="row">
+            <span class="row-label">仅在指定程序生效</span>
+            <label class="field grow-field">
+              <input type="text" id="processInput" placeholder="留空=全部，多个用逗号分隔" />
+            </label>
+          </div>
+          <div class="row last">
+            <span class="row-label">开机自启</span>
+            <label class="switch">
+              <input type="checkbox" id="autostartToggle" />
+              <span class="track"></span>
             </label>
           </div>
         </div>

@@ -28,6 +28,7 @@ const dom = {
   themeDots: document.getElementById('themeDots'),
   themeGrid: document.getElementById('themeGrid'),
   iconGrid: document.getElementById('iconGrid'),
+  autoStartToggle: document.getElementById('autoStartToggle'),
   brandIcon: document.getElementById('brandIcon'),
   brandGlyph: document.getElementById('brandGlyph')
 };
@@ -39,6 +40,7 @@ const state = {
   theme: 'midnight',
   icon: 'icon-01',
   icons: [],
+  autoStart: false,
   info: null
 };
 
@@ -150,6 +152,39 @@ async function chooseIcon(icon) {
   const settings = await window.qingyan.setAppIcon(icon);
   applyIcon(settings.icon);
   setStatus(`主图标已切换为 ${icon.replace('icon-', '#')}`);
+}
+
+/* -------------------------------------------------------------- 开机启动 */
+
+function applyAutoStart(enabled) {
+  state.autoStart = Boolean(enabled);
+  const toggle = dom.autoStartToggle;
+  if (!toggle) return;
+  toggle.setAttribute('aria-checked', state.autoStart ? 'true' : 'false');
+}
+
+async function toggleAutoStart() {
+  const next = !state.autoStart;
+  const toggle = dom.autoStartToggle;
+  if (toggle) toggle.disabled = true;
+  try {
+    const result = await window.qingyan.setAutoStart(next);
+    applyAutoStart(result.autoStart);
+    if (result.ok) {
+      setStatus(result.autoStart ? '已开启开机启动，登录后驻留托盘' : '已关闭开机启动');
+    } else {
+      setStatus(`设置失败：${result.message || '写入注册表被拒绝'}`, true);
+    }
+  } catch (error) {
+    setStatus(`设置失败：${error.message}`, true);
+  } finally {
+    if (toggle) toggle.disabled = false;
+  }
+}
+
+function bindAutoStart() {
+  if (!dom.autoStartToggle) return;
+  dom.autoStartToggle.addEventListener('click', toggleAutoStart);
 }
 
 /* --------------------------------------------------------------- 渲染层 */
@@ -827,9 +862,18 @@ function bindActions() {
   });
 
   document.getElementById('clearAll').addEventListener('click', async () => {
-    state.apps = await window.qingyan.clearAll();
-    render();
-    setStatus('已清空全部条目');
+    // 清空是不可撤销的：只删条目映射与图标，不影响原始程序文件
+    const confirmed = window.confirm(
+      '清空后所有程序映射都会被移除（原始程序文件不受影响）。确定继续？'
+    );
+    if (!confirmed) return;
+    try {
+      state.apps = await window.qingyan.clearAll();
+      render();
+      setStatus('已清空全部条目');
+    } catch (error) {
+      setStatus(`清空失败：${error.message}`, true);
+    }
   });
 }
 
@@ -882,13 +926,17 @@ function bindDragAndDrop() {
     const paths = files.map((file) => window.qingyan.pathForFile(file)).filter(Boolean);
     if (!paths.length) return;
 
-    const result = await window.qingyan.addPaths(paths);
-    state.apps = result.apps || [];
-    render();
-    setStatus(
-      result.added > 0 ? `已导入 ${result.added} 个程序映射` : '没有新增程序（可能已存在或格式不支持）',
-      result.added === 0
-    );
+    try {
+      const result = await window.qingyan.addPaths(paths);
+      state.apps = result.apps || [];
+      render();
+      setStatus(
+        result.added > 0 ? `已导入 ${result.added} 个程序映射` : '没有新增程序（可能已存在或格式不支持）',
+        result.added === 0
+      );
+    } catch (error) {
+      setStatus(`导入失败：${error.message}`, true);
+    }
   });
 }
 
@@ -903,25 +951,32 @@ async function init() {
   bindTooltip();
   bindActions();
   bindDragAndDrop();
+  bindAutoStart();
 
-  const [info, settings, icons] = await Promise.all([
-    window.qingyan.info(),
-    window.qingyan.settings(),
-    window.qingyan.icons()
-  ]);
-  state.info = info;
-  state.icons = Array.isArray(icons) ? icons : [];
+  // 任何一步失败都不该留下半截骨架屏：统一兜住并给出可读提示
+  try {
+    const [info, settings, icons] = await Promise.all([
+      window.qingyan.info(),
+      window.qingyan.settings(),
+      window.qingyan.icons()
+    ]);
+    state.info = info;
+    state.icons = Array.isArray(icons) ? icons : [];
 
-  dom.version.textContent = `v${info.version}`;
-  dom.dataPath.textContent = info.appsDir;
-  dom.aboutVersion.textContent = `v${info.version}`;
-  dom.aboutRuntime.textContent = runtimeLabel(info);
-  dom.aboutData.textContent = info.appsDir;
+    dom.version.textContent = `v${info.version}`;
+    dom.dataPath.textContent = info.appsDir;
+    dom.aboutVersion.textContent = `v${info.version}`;
+    dom.aboutRuntime.textContent = runtimeLabel(info);
+    dom.aboutData.textContent = info.appsDir;
 
-  applyTheme(settings.theme);
-  renderIconChoices();
-  applyIcon(settings.icon);
-  await refresh();
+    applyTheme(settings.theme);
+    renderIconChoices();
+    applyIcon(settings.icon);
+    applyAutoStart(settings.autoStart);
+    await refresh();
+  } catch (error) {
+    setStatus(`初始化失败：${error.message}`, true);
+  }
 }
 
 init();

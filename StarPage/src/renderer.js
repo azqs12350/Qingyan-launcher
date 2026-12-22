@@ -120,8 +120,39 @@
     view: DEFAULT_VIEW,
     saveTimer: null,
     listTimer: null,
+    searchTimer: null,
+    statsTimer: null,
     previewTimer: null,
     pendingDelete: null
+  }
+
+  /* 增量保存的发送账本：宿主已经知道哪些 id、它们的签名是什么。
+     needFull 为真时（启动 / 登录 / 云端覆盖）先整库发一次，之后只发改动笔记。 */
+  var sendState = { ids: {}, sig: {}, needFull: true, seq: 0, ackSeq: 0 }
+  var listNodes = {}  // 侧边栏节点复用：id → button
+
+  function noteSig(note) {
+    return [
+      note.updatedAt,
+      note.title.length,
+      note.content.length,
+      note.tags.join(','),
+      note.pinned ? 1 : 0,
+      note.starred ? 1 : 0,
+      note.archived ? 1 : 0
+    ].join('|')
+  }
+
+  function markAllSent(notes) {
+    var sig = {}
+    var ids = {}
+    for (var i = 0; i < notes.length; i++) {
+      sig[notes[i].id] = noteSig(notes[i])
+      ids[notes[i].id] = true
+    }
+    sendState.sig = sig
+    sendState.ids = ids
+    sendState.needFull = false
   }
 
   /* ---------------- 工具函数 ---------------- */
@@ -612,7 +643,6 @@
     el.sortSelect.value = state.view.sortBy + ':' + state.view.sortDir
 
     var list = computeList(q)
-    el.list.innerHTML = ''
 
     if (!list.length) {
       var empty = document.createElement('div')
@@ -620,23 +650,45 @@
       empty.textContent = q
         ? '没有匹配的笔记'
         : state.view.filter === 'all' ? '还没有笔记' : '该筛选下没有笔记'
+      listNodes = {}
+      el.list.textContent = ''
       el.list.appendChild(empty)
     } else {
+      // 节点复用：只有内容真的变了才重写 innerHTML，其余只调整顺序与选中态，
+      // 避免每 700ms 全量重建导致滚动抖动和布局抖动
+      var frag = document.createDocumentFragment()
+      var seen = {}
       list.forEach(function (n) {
-        var btn = document.createElement('button')
-        btn.className = 'note-item' + (n.id === state.activeId ? ' is-active' : '')
-        btn.dataset.id = n.id
-        btn.innerHTML =
-          '<div class="note-item__head">' +
-            '<span class="note-item__title">' + hlHTML(n.title || '无标题笔记', q) + '</span>' +
-            '<span class="note-item__meta">' +
-              '<span class="note-item__flags">' + flagsHTML(n) + '</span>' +
-              '<span class="note-item__time">' + formatTime(n.updatedAt) + '</span>' +
-            '</span>' +
-          '</div>' +
-          '<div class="note-item__snippet">' + snippetHTML(n, q) + '</div>'
-        el.list.appendChild(btn)
+        var btn = listNodes[n.id]
+        if (!btn) {
+          btn = document.createElement('button')
+          btn.className = 'note-item'
+          btn.dataset.id = n.id
+          btn.dataset.sig = ''
+        }
+        var sig = [
+          n.updatedAt, n.title.length, n.content.length, n.tags.join(','),
+          n.pinned ? 1 : 0, n.starred ? 1 : 0, n.archived ? 1 : 0, q
+        ].join('|')
+        if (btn.dataset.sig !== sig) {
+          btn.innerHTML =
+            '<div class="note-item__head">' +
+              '<span class="note-item__title">' + hlHTML(n.title || '无标题笔记', q) + '</span>' +
+              '<span class="note-item__meta">' +
+                '<span class="note-item__flags">' + flagsHTML(n) + '</span>' +
+                '<span class="note-item__time">' + formatTime(n.updatedAt) + '</span>' +
+              '</span>' +
+            '</div>' +
+            '<div class="note-item__snippet">' + snippetHTML(n, q) + '</div>'
+          btn.dataset.sig = sig
+        }
+        btn.classList.toggle('is-active', n.id === state.activeId)
+        seen[n.id] = btn
+        frag.appendChild(btn)
       })
+      listNodes = seen
+      el.list.textContent = ''
+      el.list.appendChild(frag)
 
       var current = el.list.querySelector('.note-item.is-active')
       if (current) current.scrollIntoView({ block: 'nearest' })
@@ -838,6 +890,83 @@
     }
   }
 
+  /** 增量载荷：顺序表 + 改过的笔记 + 删掉的 id，正文不再整库搬运 */
+  function deltaPayload() {
+    var ids = []
+    var notes = []
+    var removed = []
+    var current = {}
+    for (var i = 0; i < state.notes.length; i++) {
+      var n = state.notes[i]
+      ids.push(n.id)
+      current[n.id] = true
+      if (!sendState.sig[n.id] || sendState.sig[n.id] !== noteSig(n)) notes.push(n)
+    }
+    for (var id in sendState.ids) {
+      if (!current[id]) removed.push(id)
+    }
+    return {
+      ids: ids,
+      notes: notes,
+      removed: removed,
+      activeId: state.activeId,
+      mode: state.mode,
+      theme: state.theme,
+      glow: state.glow,
+      themeBg: themeOf(state.theme).bg,
+      settings: state.settings,
+      view: state.view
+    }
+  }
+
+  function snapshotSigs(notes) {
+    var sig = {}
+    for (var i = 0; i < notes.length; i++) sig[notes[i].id] = noteSig(notes[i])
+    return sig
+  }
+
+  /**
+   * 保存状态机：needFull → 整库；否则 → 增量。
+   * 宿主回 needFull（缓存对不上）时自动补一次整库，再切回增量。
+   */
+  function saveNow(sync) {
+    // 登录换库进行中：state 里还是上一个账号的内容，这时候落盘会串库
+    if (state.switching) return Promise.resolve({ ok: false, stale: true })
+    var seq = ++sendState.seq
+    if (sendState.needFull) {
+      var allNotes = state.notes.slice()
+      var allSigs = snapshotSigs(allNotes)
+      var full = sync ? api.saveStoreSync(payload()) : api.saveStore(payload())
+      return full.then(function (res) {
+        if (res && res.ok && seq >= sendState.ackSeq) {
+          sendState.ackSeq = seq
+          sendState.sig = allSigs
+          sendState.ids = {}
+          for (var i = 0; i < allNotes.length; i++) sendState.ids[allNotes[i].id] = true
+          sendState.needFull = false
+        }
+        return res
+      })
+    }
+
+    var delta = deltaPayload()
+    var sentSigs = snapshotSigs(delta.notes)
+    return api.saveStoreDelta(delta).then(function (res) {
+      if (res && res.needFull) {
+        sendState.needFull = true
+        return saveNow(sync)
+      }
+      if (res && res.ok && seq >= sendState.ackSeq) {
+        sendState.ackSeq = seq
+        sendState.ids = {}
+        for (var i = 0; i < delta.ids.length; i++) sendState.ids[delta.ids[i]] = true
+        for (var id in sentSigs) sendState.sig[id] = sentSigs[id]
+        for (var j = 0; j < delta.removed.length; j++) delete sendState.sig[delta.removed[j]]
+      }
+      return res
+    })
+  }
+
   function scheduleSave() {
     setSaveStatus('saving')
     clearTimeout(state.saveTimer)
@@ -855,7 +984,7 @@
     state.listTimer = null
     // 设置以渲染侧为唯一写入方，单向同步给主进程（托盘 / 全局快捷键 / 材质）
     api.syncSettings(state.settings)
-    api.saveStore(payload()).then(function (res) {
+    saveNow(false).then(function (res) {
       if (!res || !res.ok) { setSaveStatus('error'); return }
       // 已登录但服务器不可达 / 有冲突：明确告诉用户「本地已存、待同步」
       setSaveStatus(res.cloud && res.cloud.pending ? 'pending' : 'saved')
@@ -864,13 +993,17 @@
     })
   }
 
-  /** 同步落盘：窗口即将隐藏（关闭到托盘）时用，确保最后一段输入不丢 */
+  /** 同步落盘：窗口即将隐藏 / 退出时用，确保最后一段输入不丢；返回落盘 Promise */
   function flushSaveSync() {
     clearTimeout(state.saveTimer)
     clearTimeout(state.listTimer)
     state.saveTimer = null
     state.listTimer = null
-    api.saveStoreSync(payload())
+    try {
+      return saveNow(true)
+    } catch (err) {
+      return Promise.reject(err)
+    }
   }
 
   /* ---------------- 笔记操作 ---------------- */
@@ -957,7 +1090,9 @@
   el.search.addEventListener('input', function () {
     state.query = el.search.value
     el.searchClear.hidden = !state.query
-    renderSidebar()
+    // 搜索去抖：每个按键都全库 fuzzy 在几百条笔记时会拖慢输入
+    clearTimeout(state.searchTimer)
+    state.searchTimer = setTimeout(renderSidebar, 120)
   })
 
   el.searchClear.addEventListener('click', function () {
@@ -1045,7 +1180,9 @@
     note.content = el.content.value
     note.updatedAt = Date.now()
     scheduleSave()
-    updateStats()
+    // 字数统计要对全文跑正则，大笔记下没必要每键一次
+    clearTimeout(state.statsTimer)
+    state.statsTimer = setTimeout(updateStats, 180)
 
     clearTimeout(state.previewTimer)
     state.previewTimer = setTimeout(renderPreview, 120)
@@ -1618,6 +1755,16 @@
     flushSaveSync()
   })
 
+  // 退出：先等最后一次落盘回执再让宿主销毁窗口，避免关窗那一刻的输入丢失
+  api.onBeforeQuit(function () {
+    var settle = function () { if (api.quitReady) api.quitReady() }
+    try {
+      Promise.resolve(flushSaveSync()).then(settle, settle)
+    } catch (err) {
+      settle()
+    }
+  })
+
   api.onToggleCloseToTray(function () {
     applyCloseToTray(!state.settings.closeToTray)
   })
@@ -1739,6 +1886,11 @@
   /** 用一份 store 覆盖当前视图状态（启动、登录成功后共用） */
   function applyStore(store) {
     state.notes = normalize(store && store.notes)
+    // 整库被替换（启动 / 登录 / 云端覆盖）：缓存不再可信，下一次保存走整库
+    sendState.needFull = true
+    sendState.sig = {}
+    sendState.ids = {}
+    listNodes = {}
 
     var hasActive = store && store.activeId &&
       state.notes.some(function (n) { return n.id === store.activeId })
@@ -1807,6 +1959,8 @@
     el.loginError.hidden = true
     el.loginSubmit.disabled = true
     el.loginSubmit.textContent = '连接中…'
+    // 登录期间暂停所有保存：state 里还是旧账号的笔记
+    state.switching = true
 
     api.login(server, account).then(function (res) {
       if (!res || !res.ok) throw new Error((res && res.message) || '登录失败')
@@ -1825,6 +1979,7 @@
     }).then(function () {
       el.loginSubmit.disabled = false
       el.loginSubmit.textContent = '进入星页'
+      state.switching = false
     })
   }
 
@@ -1851,8 +2006,21 @@
     })
   }
 
+  /** 宿主拉到别的设备的改动后，重新载入库（正在输入时不打断） */
+  function reloadFromRemote() {
+    if (state.saveTimer) return
+    var active = document.activeElement
+    if (active && (active.id === 'note-title' || active.id === 'note-content')) return
+    api.loadStore().then(function (store) {
+      applyStore(store)
+      setSaveStatus('saved')
+      setHint('已同步另一台设备的改动')
+    }).catch(function () {})
+  }
+
   function initCloud() {
     api.onSyncStatus(updateCloudUI)
+    if (api.onStoreRemote) api.onStoreRemote(reloadFromRemote)
     api.onAttachBase(function (payload) {
       if (payload && payload.baseUrl) {
         window.glassImageBase = payload.baseUrl

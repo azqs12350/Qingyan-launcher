@@ -525,12 +525,23 @@ void BuildBackground(int w, int h)
     g_bgDirty = FALSE;
 }
 
-void ComposeBackground(int w, int h)
+void ComposeBackground(int w, int h, const RECT *area)
 {
     if (g_bgDirty || !g_bgBmp || g_bgW != w || g_bgH != h) BuildBackground(w, h);
-    if (g_bgPx && g_bgW == w && g_bgH == h)
-        memcpy(g_px, g_bgPx, (size_t)w * h * 4);
-    else
+    if (g_bgPx && g_bgW == w && g_bgH == h) {
+        /* 局部重绘时只搬脏区的行，整窗重绘才搬整张 */
+        if (area && area->left >= 0 && area->top >= 0 && area->right <= w && area->bottom <= h &&
+            area->right > area->left && area->bottom > area->top) {
+            int y;
+            int bytes = (area->right - area->left) * 4;
+            for (y = area->top; y < area->bottom; y++)
+                memcpy(g_px + (size_t)y * g_pitch + (size_t)area->left * 4,
+                       g_bgPx + (size_t)y * (size_t)w * 4 + (size_t)area->left * 4,
+                       (size_t)bytes);
+        } else {
+            memcpy(g_px, g_bgPx, (size_t)w * h * 4);
+        }
+    } else
         VGradFill(0, 0, w, h, g_th.bgA, g_th.bgB);
 }
 

@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "json.h"
@@ -29,6 +30,11 @@ class WebViewHost {
   void stop();
 
   void setRequestHandler(RequestHandler handler) { requestHandler_ = std::move(handler); }
+
+  // 额外的本地目录映射（图标等资源直接走 https，不再把图片塞进 IPC JSON）
+  void mapHost(const std::wstring& host, const std::wstring& dir) {
+    extraHosts_.push_back(std::make_pair(host, dir));
+  }
 
   void setBounds(int width, int height);
   void postJson(const std::string& json);
@@ -57,6 +63,7 @@ class WebViewHost {
   ICoreWebView2Controller* controller_ = nullptr;
   ICoreWebView2* webview_ = nullptr;
   std::wstring rendererDir_;
+  std::vector<std::pair<std::wstring, std::wstring>> extraHosts_;
   RequestHandler requestHandler_;
 };
 

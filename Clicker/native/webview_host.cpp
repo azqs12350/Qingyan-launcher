@@ -171,6 +171,7 @@ class MessageHandler : public ICoreWebView2WebMessageReceivedEventHandler {
 
 class NavigationHandler : public ICoreWebView2NavigationCompletedEventHandler {
  public:
+  explicit NavigationHandler(WebViewHost* host) : host_(host) {}
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
     if (IsEqualIID(riid, IID_IUnknown) ||
@@ -203,6 +204,44 @@ class NavigationHandler : public ICoreWebView2NavigationCompletedEventHandler {
       std::snprintf(buffer, sizeof(buffer), "navigation failed status=%d",
                     static_cast<int>(status));
       qy::appendLog(qy::exeDir(), "webview2", buffer);
+    } else if (host_) {
+      host_->onNavigationCompleted();
+    }
+    return S_OK;
+  }
+
+ private:
+  WebViewHost* host_ = nullptr;
+  LONG ref_ = 1;
+};
+
+/* 页面里的 window.open / target=_blank 不应该真的弹出新窗口 */
+class NewWindowHandler : public ICoreWebView2NewWindowRequestedEventHandler {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2NewWindowRequestedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2NewWindowRequestedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                   ICoreWebView2NewWindowRequestedEventArgs* args) override {
+    (void)sender;
+    if (args) {
+      args->put_Handled(TRUE);
+      args->put_NewWindow(nullptr);
     }
     return S_OK;
   }
@@ -211,9 +250,70 @@ class NavigationHandler : public ICoreWebView2NavigationCompletedEventHandler {
   LONG ref_ = 1;
 };
 
+/* 渲染进程崩溃：界面会变成白窗，但全局钩子还活着，必须重载而不是放着 */
+class ProcessFailedHandler : public ICoreWebView2ProcessFailedEventHandler {
+ public:
+  explicit ProcessFailedHandler(WebViewHost* host) : host_(host) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2ProcessFailedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2ProcessFailedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                   ICoreWebView2ProcessFailedEventArgs* args) override {
+    (void)sender;
+    COREWEBVIEW2_PROCESS_FAILED_KIND kind =
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
+    if (args) args->get_ProcessFailedKind(&kind);
+    if (host_) host_->onProcessFailed(static_cast<int>(kind));
+    return S_OK;
+  }
+
+ private:
+  WebViewHost* host_ = nullptr;
+  LONG ref_ = 1;
+};
+
 }  // namespace
 
 WebViewHost::~WebViewHost() { stop(); }
+
+void WebViewHost::onNavigationCompleted() { reloadCount_ = 0; }
+
+void WebViewHost::onProcessFailed(int kind) {
+  char buffer[160];
+  std::snprintf(buffer, sizeof(buffer), "process failed kind=%d retry=%d", kind, reloadCount_);
+  qy::appendLog(qy::exeDir(), "webview2", buffer);
+
+  // 只有渲染进程能就地重载；浏览器进程退出得重建环境，这里交给上层重启
+  if (kind != static_cast<int>(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)) return;
+  if (reloadCount_ >= 3) {
+    qy::appendLog(qy::exeDir(), "webview2", "render process failed 3 times, give up reload");
+    return;
+  }
+  ++reloadCount_;
+  // COM 回调里直接 Reload 会有重入风险，转回窗口线程执行
+  if (window_) PostMessageW(window_, kWebViewReloadMessage, 0, 0);
+}
+
+void WebViewHost::reload() {
+  if (!webview_) return;
+  HRESULT hr = webview_->Reload();
+  if (FAILED(hr)) logFailure("Reload", hr);
+}
 
 void WebViewHost::logFailure(const char* stage, HRESULT hr) {
   char buffer[160];
@@ -288,7 +388,8 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
     settings->put_IsWebMessageEnabled(TRUE);
     settings->put_AreDefaultScriptDialogsEnabled(TRUE);
     settings->put_IsStatusBarEnabled(FALSE);
-    settings->put_AreDevToolsEnabled(TRUE);
+    // 发布版关掉 DevTools：否则 F12 就能调 window.api 直接驱动连点
+    settings->put_AreDevToolsEnabled(FALSE);
     settings->put_AreDefaultContextMenusEnabled(FALSE);
     settings->put_AreHostObjectsAllowed(FALSE);
     settings->put_IsZoomControlEnabled(FALSE);
@@ -325,7 +426,13 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
   webview_->add_WebMessageReceived(new MessageHandler(this), &messageToken);
 
   EventRegistrationToken navigationToken{};
-  webview_->add_NavigationCompleted(new NavigationHandler(), &navigationToken);
+  webview_->add_NavigationCompleted(new NavigationHandler(this), &navigationToken);
+
+  EventRegistrationToken newWindowToken{};
+  webview_->add_NewWindowRequested(new NewWindowHandler(), &newWindowToken);
+
+  EventRegistrationToken processFailedToken{};
+  webview_->add_ProcessFailed(new ProcessFailedHandler(this), &processFailedToken);
 
   webview_->Navigate(std::wstring(L"https://").append(kPageHost).append(L"/index.html").c_str());
 
@@ -349,6 +456,7 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
 void WebViewHost::stop() {
   if (webview_) {
     webview_->Stop();
+    webview_->Release();
     webview_ = nullptr;
   }
   if (controller_) {

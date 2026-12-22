@@ -48,18 +48,31 @@ $arguments = @(
 ) + $sources + @(
   $resObject, '-o', $exePath,
   '-lole32', '-loleaut32', '-luuid', '-luser32', '-lgdi32',
-  '-lshell32', '-lshlwapi', '-lcomctl32', '-ldwmapi'
+  '-lshell32', '-lshlwapi', '-lcomctl32', '-ldwmapi', '-lwindowscodecs', '-ladvapi32'
 )
 
 & $gpp @arguments
 if ($LASTEXITCODE -ne 0) { throw "g++ 编译失败" }
 
-Write-Host "[3/3] 复制 WebView2Loader.dll"
+Write-Host "[3/3] 同步 WebView2Loader.dll"
 $loader = Join-Path $webview2 'build\native\x64\WebView2Loader.dll'
-if (Test-Path -LiteralPath $loader) {
-  Copy-Item -LiteralPath $loader -Destination (Join-Path $outDir 'WebView2Loader.dll') -Force
-} else {
+$destLoader = Join-Path $outDir 'WebView2Loader.dll'
+if (-not (Test-Path -LiteralPath $loader)) {
   Write-Warning "未找到 WebView2Loader.dll：$loader"
+} elseif (Test-Path -LiteralPath $destLoader) {
+  # 启动器在运行时该 DLL 被锁住，二进制一致就没必要复制，否则构建会误报失败
+  $same = (Get-FileHash -LiteralPath $loader).Hash -eq (Get-FileHash -LiteralPath $destLoader).Hash
+  if ($same) {
+    Write-Host "  WebView2Loader.dll 已是最新，跳过复制"
+  } else {
+    try {
+      Copy-Item -LiteralPath $loader -Destination $destLoader -Force -ErrorAction Stop
+    } catch {
+      Write-Warning "WebView2Loader.dll 更新失败（启动器正在运行，请关闭后重跑）：$($_.Exception.Message)"
+    }
+  }
+} else {
+  Copy-Item -LiteralPath $loader -Destination $destLoader -Force
 }
 
 Write-Host ("构建完成：" + $exePath)

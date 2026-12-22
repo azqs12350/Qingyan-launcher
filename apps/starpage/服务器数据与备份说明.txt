@@ -91,3 +91,42 @@ data 目录结构：
      覆盖前先确认新服务器 data/users 里没有需要保留的账号文件。
   3. 换服务器后如果客户端显示「待同步」，先点一下右上角同步胶囊再检查；
      确认服务器上 users\<账号>.json 的 updatedAt 是新的，就说明已经写进去了。
+
+五、增量同步与 2026-12-01 的服务端升级
+--------------------------------------
+服务端改成按「笔记粒度」同步后，server.js 有更新，必须重新上传部署一次。
+
+1）数据结构变化（对备份无影响，仍然是整个 data 目录）
+    users\<账号>.json 里多出三个字段，都是服务端自己维护的：
+      noteRevs ：每条笔记最后变更所在的版本号
+      deleted  ：已删除笔记的墓碑（id → 版本号），用来把删除同步到别的设备
+      metaRev  ：主题 / 视图 / 布局这些元信息的版本号
+    老数据第一次被访问时会自动按「版本 0」补齐，不需要手工改文件。
+    users 与 attachments 仍要一起备份，这一点没变。
+
+2）接口变化
+    新增：
+      GET /api/notes?since=<版本>   只返回该版本之后变化的笔记、删除名单、元信息
+      PUT /api/notes                请求体 { baseRevision, notes[], deleted[], meta, attachments }
+                                    服务端按 id 合并，版本号 +1；版本不符返回 409
+    保留（老客户端仍在用，行为不变）：
+      GET/PUT /api/store            整库读写
+    客户端如果在老服务端上推送增量，会收到 404 并自动退回整库 PUT，不会报错。
+
+3）上传部署步骤（在服务器上）
+   ① 先备份数据与旧程序：
+        systemctl stop starpage            # 没做成服务就 Ctrl+C 结束 start.sh
+        tar -czf /root/starpage-data-$(date +%Y%m%d).tar.gz -C /opt/starpage/server data
+        cp /opt/starpage/server/server.js /opt/starpage/server/server.js.bak
+   ② 用宝塔文件管理器把本地 apps\starpage\server\server.js 覆盖到
+        /opt/starpage/server/server.js
+   ③ 启动并确认：
+        systemctl start starpage           # 或用 ./start.sh 前台跑
+   ④ 验证新接口（在服务器上执行，应返回 {"ok":true,...}）：
+        curl -H "X-Account: xian" "http://127.0.0.1:8787/api/notes?since=0"
+   ⑤ 客户端先升级也不会报错（会走整库回退），所以两边升级顺序不限。
+
+4）回滚
+    把 server.js.bak 改回 server.js 再重启即可；data 里的新字段不影响老程序。
+    如果已经用新服务端写过数据，回滚后老程序仍能读出全部笔记（只是少了增量能力）。
+

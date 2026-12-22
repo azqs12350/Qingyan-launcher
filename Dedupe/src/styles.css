@@ -245,6 +245,8 @@ button {
 
 .chip input { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; }
 
+.chip-inline { flex: none; white-space: nowrap; padding: 3px 10px; border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.22); }
+
 .hint { font-size: 11px; color: var(--soft); }
 
 .scan-row { gap: 9px; }
@@ -252,9 +254,14 @@ button {
 /* 阈值滑杆 */
 .slider-wrap { display: flex; align-items: center; gap: 9px; }
 
+.sub-label { font-size: 11px; color: var(--soft); }
+
+/* 两个阈值并排，滑杆缩短以免整行换行 */
+.hint-row { margin-top: -2px; }
+
 input[type="range"] {
   -webkit-appearance: none;
-  width: 168px;
+  width: 132px;
   height: 5px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.157);
@@ -463,6 +470,16 @@ input[type="range"]::-webkit-slider-thumb {
   color: #6ee7b7;
   border: 1px solid rgba(16, 185, 129, 0.38);
   background: rgba(16, 185, 129, 0.12);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.link-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.12);
   border-radius: 999px;
   padding: 2px 9px;
 }

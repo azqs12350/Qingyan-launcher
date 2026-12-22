@@ -40,46 +40,59 @@ if ($needIcon) {
     throw "缺少图标源文件：$pngPath"
   }
   Add-Type -AssemblyName System.Drawing
-  # ICO 容器内嵌 256x256 PNG：Windows Vista+ 支持，windres 也能原样写入资源
-  $bitmap = New-Object System.Drawing.Bitmap 256, 256
+  # 多尺寸 ICO：每个尺寸单独缩放后以 PNG 内嵌（Vista+ 全支持），
+  # 这样 16/24/32 这些小图标用的是专门下采样过的位图，而不是让系统自己缩 256
+  $iconSizes = @(16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+  $source = [System.Drawing.Image]::FromFile($pngPath)
   try {
-    $source = [System.Drawing.Image]::FromFile($pngPath)
-    try {
-      $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $entries = @()
+    foreach ($size in $iconSizes) {
+      $bitmap = New-Object System.Drawing.Bitmap $size, $size
       try {
-        $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $graphics.Clear([System.Drawing.Color]::Transparent)
-        $graphics.DrawImage($source, 0, 0, 256, 256)
-      } finally { $graphics.Dispose() }
-    } finally { $source.Dispose() }
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+          $graphics.Clear([System.Drawing.Color]::Transparent)
+          $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+          $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+          $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+          $graphics.DrawImage($source, (New-Object System.Drawing.Rectangle 0, 0, $size, $size))
+        } finally { $graphics.Dispose() }
 
-    $pngStream = New-Object System.IO.MemoryStream
-    try {
-      $bitmap.Save($pngStream, [System.Drawing.Imaging.ImageFormat]::Png)
-      $pngBytes = $pngStream.ToArray()
-    } finally { $pngStream.Dispose() }
-  } finally { $bitmap.Dispose() }
+        $pngStream = New-Object System.IO.MemoryStream
+        try {
+          $bitmap.Save($pngStream, [System.Drawing.Imaging.ImageFormat]::Png)
+          $entries += [pscustomobject]@{ Size = $size; Bytes = $pngStream.ToArray() }
+        } finally { $pngStream.Dispose() }
+      } finally { $bitmap.Dispose() }
+    }
+  } finally { $source.Dispose() }
 
-  $ico = New-Object System.IO.MemoryStream
-  $writer = New-Object System.IO.BinaryWriter $ico
+  $icoStream = New-Object System.IO.MemoryStream
+  $writer = New-Object System.IO.BinaryWriter $icoStream
   try {
-    $writer.Write([UInt16]0)
-    $writer.Write([UInt16]1)
-    $writer.Write([UInt16]1)
-    $writer.Write([Byte]0)
-    $writer.Write([Byte]0)
-    $writer.Write([Byte]0)
-    $writer.Write([Byte]0)
-    $writer.Write([UInt16]1)
-    $writer.Write([UInt16]32)
-    $writer.Write([UInt32]$pngBytes.Length)
-    $writer.Write([UInt32]22)
-    $writer.Write($pngBytes)
-    [System.IO.File]::WriteAllBytes($iconPath, $ico.ToArray())
+    $writer.Write([UInt16]0)                       # reserved
+    $writer.Write([UInt16]1)                       # type: icon
+    $writer.Write([UInt16]$entries.Count)
+    $offset = 6 + 16 * $entries.Count
+    foreach ($entry in $entries) {
+      $dim = if ($entry.Size -ge 256) { 0 } else { $entry.Size }
+      $writer.Write([Byte]$dim)                    # width
+      $writer.Write([Byte]$dim)                    # height
+      $writer.Write([Byte]0)                       # palette
+      $writer.Write([Byte]0)                       # reserved
+      $writer.Write([UInt16]1)                     # color planes
+      $writer.Write([UInt16]32)                    # bits per pixel
+      $writer.Write([UInt32]$entry.Bytes.Length)
+      $writer.Write([UInt32]$offset)
+      $offset += $entry.Bytes.Length
+    }
+    foreach ($entry in $entries) { $writer.Write($entry.Bytes) }
+    [System.IO.File]::WriteAllBytes($iconPath, $icoStream.ToArray())
   } finally {
     $writer.Dispose()
-    $ico.Dispose()
+    $icoStream.Dispose()
   }
+  Write-Host ("  已生成 {0} 个尺寸的 ICO：{1}" -f $entries.Count, ($iconSizes -join '/'))
 }
 
 Write-Host "[2/4] 编译资源（图标 + 清单）"
@@ -110,7 +123,7 @@ $arguments = @(
   $resObject, '-o', $exePath,
   '-lole32', '-loleaut32', '-luuid', '-luser32', '-lgdi32', '-lshell32', '-lshlwapi',
   '-lcomctl32', '-ldwmapi', '-lwindowscodecs', '-lmfplat', '-lmfreadwrite', '-lmfuuid',
-  '-lpropsys', '-ladvapi32', '-static-libgcc', '-static-libstdc++'
+  '-lpropsys', '-ladvapi32', '-lbcrypt', '-static-libgcc', '-static-libstdc++'
 )
 
 & $gpp @arguments

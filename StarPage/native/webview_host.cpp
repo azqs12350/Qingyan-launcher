@@ -2,6 +2,7 @@
 
 #include <WebView2.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 
 #include <cstdio>
 #include <vector>
@@ -28,6 +29,11 @@ CreateEnvironmentFn createEnvironmentFunction() {
   if (function) return function;
 
   HMODULE module = LoadLibraryW(qy::joinPath(qy::exeDir(), L"WebView2Loader.dll").c_str());
+  if (!module) {
+    // 单文件 exe：dll 内嵌在资源里，启动时已解压出来
+    std::wstring packed = embeddedLoaderPath();
+    if (!packed.empty()) module = LoadLibraryW(packed.c_str());
+  }
   if (!module) module = LoadLibraryW(L"WebView2Loader.dll");
   if (!module) return nullptr;
 
@@ -135,6 +141,21 @@ class ControllerHandler : public ICoreWebView2CreateCoreWebView2ControllerComple
   LONG ref_ = 1;
 };
 
+// 只认本应用页面发来的消息：WebView 一旦被导航到其它站点（拖入文件、脚本跳转、
+// 未来新增的链接行为），外部页面也能往宿主发消息，这条校验是 API 的边界。
+bool isAppPageSource(const std::wstring& source) {
+  return source.rfind(std::wstring(L"https://").append(kPageHost).append(L"/"), 0) == 0;
+}
+
+void openExternal(const std::wstring& url) {
+  if (url.empty()) return;
+  if (url.rfind(L"http://", 0) != 0 && url.rfind(L"https://", 0) != 0 &&
+      url.rfind(L"mailto:", 0) != 0) {
+    return;  // 只放行常见外链协议，避免 file: / javascript: 之类被拉起来
+  }
+  ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 class MessageHandler : public ICoreWebView2WebMessageReceivedEventHandler {
  public:
   explicit MessageHandler(WebViewHost* host) : host_(host) {}
@@ -163,6 +184,17 @@ class MessageHandler : public ICoreWebView2WebMessageReceivedEventHandler {
                                    ICoreWebView2WebMessageReceivedEventArgs* args) override {
     (void)sender;
     if (!args) return S_OK;
+
+    // 消息来源必须是应用自己的页面；读不到来源（老运行时）时放行，别把功能整死
+    LPWSTR source = nullptr;
+    if (SUCCEEDED(args->get_Source(&source)) && source) {
+      std::wstring sourceText(source);
+      CoTaskMemFree(source);
+      if (!isAppPageSource(sourceText)) {
+        qy::appendLog(qy::exeDir(), "webview2", "dropped message from " + qy::toUtf8(sourceText));
+        return S_OK;
+      }
+    }
 
     // postMessage 传字符串时 get_WebMessageAsJson 会返回带引号的 JSON 字面量，
     // 因此优先按字符串读取，拿不到再退回 JSON。
@@ -225,6 +257,124 @@ class NavigationHandler : public ICoreWebView2NavigationCompletedEventHandler {
   }
 
  private:
+  LONG ref_ = 1;
+};
+
+/** 页面里的外链一律用系统浏览器打开，绝不让 WebView 自己导航走：
+    主界面被替换后就再也回不来，而且外部页面会继承注入的 bridge.js。 */
+class NavigationStartingHandler : public ICoreWebView2NavigationStartingEventHandler {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2NavigationStartingEventHandler)) {
+      *ppv = static_cast<ICoreWebView2NavigationStartingEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                   ICoreWebView2NavigationStartingEventArgs* args) override {
+    (void)sender;
+    if (!args) return S_OK;
+    LPWSTR uri = nullptr;
+    if (FAILED(args->get_Uri(&uri)) || !uri) return S_OK;
+    std::wstring target(uri);
+    CoTaskMemFree(uri);
+    if (isAppPageSource(target)) return S_OK;
+
+    args->put_Cancel(TRUE);
+    openExternal(target);
+    return S_OK;
+  }
+
+ private:
+  LONG ref_ = 1;
+};
+
+/** target="_blank" 的链接：交给系统浏览器，不在应用里开新窗 */
+class NewWindowHandler : public ICoreWebView2NewWindowRequestedEventHandler {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2NewWindowRequestedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2NewWindowRequestedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                   ICoreWebView2NewWindowRequestedEventArgs* args) override {
+    (void)sender;
+    if (!args) return S_OK;
+    LPWSTR uri = nullptr;
+    if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+      openExternal(std::wstring(uri));
+      CoTaskMemFree(uri);
+    }
+    args->put_Handled(TRUE);
+    return S_OK;
+  }
+
+ private:
+  LONG ref_ = 1;
+};
+
+class ProcessFailedHandler : public ICoreWebView2ProcessFailedEventHandler {
+ public:
+  explicit ProcessFailedHandler(WebViewHost* host) : host_(host) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2ProcessFailedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2ProcessFailedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                   ICoreWebView2ProcessFailedEventArgs* args) override {
+    (void)sender;
+    COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+    if (args) args->get_ProcessFailedKind(&kind);
+    char buffer[128];
+    std::snprintf(buffer, sizeof(buffer), "process failed kind=%d, reload", static_cast<int>(kind));
+    qy::appendLog(qy::exeDir(), "webview2", buffer);
+    host_->onProcessFailed();
+    return S_OK;
+  }
+
+ private:
+  WebViewHost* host_;
   LONG ref_ = 1;
 };
 
@@ -358,7 +508,7 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
     settings->put_IsWebMessageEnabled(TRUE);
     settings->put_AreDefaultScriptDialogsEnabled(TRUE);
     settings->put_IsStatusBarEnabled(FALSE);
-    settings->put_AreDevToolsEnabled(TRUE);
+    settings->put_AreDevToolsEnabled(FALSE);  // 发布版关闭 F12，调试时临时改 TRUE
     settings->put_AreDefaultContextMenusEnabled(FALSE);
     settings->put_AreHostObjectsAllowed(FALSE);
     settings->put_IsZoomControlEnabled(FALSE);
@@ -401,8 +551,18 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
   EventRegistrationToken messageToken{};
   webview_->add_WebMessageReceived(new MessageHandler(this), &messageToken);
 
+  EventRegistrationToken navStartToken{};
+  webview_->add_NavigationStarting(new NavigationStartingHandler(), &navStartToken);
+
+  EventRegistrationToken newWindowToken{};
+  webview_->add_NewWindowRequested(new NewWindowHandler(), &newWindowToken);
+
   EventRegistrationToken navigationToken{};
   webview_->add_NavigationCompleted(new NavigationHandler(), &navigationToken);
+
+  // 渲染进程崩溃 / 被系统杀掉后自动重载页面，否则窗口会一直白屏
+  EventRegistrationToken failedToken{};
+  webview_->add_ProcessFailed(new ProcessFailedHandler(this), &failedToken);
 
   webview_->Navigate(std::wstring(L"https://").append(kPageHost).append(L"/index.html").c_str());
 
@@ -443,6 +603,11 @@ void WebViewHost::setBounds(int width, int height) {
   if (!controller_) return;
   RECT bounds{0, 0, width, height};
   controller_->put_Bounds(bounds);
+}
+
+void WebViewHost::onProcessFailed() {
+  if (!webview_) return;
+  webview_->Reload();
 }
 
 void WebViewHost::postJson(const std::string& json) {
@@ -501,7 +666,12 @@ bool WebViewHost::createAttachResponse(const std::wstring& uri, void** response)
     dir = attachDir_;
   }
 
-  std::wstring path = name.empty() ? std::wstring() : qy::joinPath(dir, name);
+  // 只允许附件目录内的安全文件名：页面里的图片地址来自笔记正文，
+  // 不校验就可能被编码过的 ../ 之类读到目录外的文件
+  std::wstring path;
+  if (!name.empty() && isSafeAttachName(qy::toUtf8(name))) {
+    path = qy::joinPath(dir, name);
+  }
   if (path.empty() || !qy::fileExists(path)) {
     ICoreWebView2WebResourceResponse* empty = nullptr;
     environment_->CreateWebResourceResponse(nullptr, 404, L"Not Found", L"", &empty);

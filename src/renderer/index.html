@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      content="default-src 'self'; img-src 'self' data: https://icons.qingyan.local https://assets.qingyan.local; style-src 'self' 'unsafe-inline'; script-src 'self'"
     />
     <title>清砚</title>
     <link rel="stylesheet" href="styles.css" />
@@ -200,6 +200,18 @@
                 <button class="theme-card" data-theme="forest"><span class="swatch swatch-forest"></span><span class="theme-name">苔原</span></button>
                 <button class="theme-card" data-theme="neon"><span class="swatch swatch-neon"></span><span class="theme-name">霓虹</span></button>
               </div>
+            </section>
+
+            <section class="card">
+              <h3>启动</h3>
+              <div class="row">
+                <span class="row-label">开机启动</span>
+                <button class="switch" id="autoStartToggle" type="button" role="switch"
+                        aria-checked="false" title="开机后自动驻留托盘">
+                  <span class="switch-knob"></span>
+                </button>
+              </div>
+              <p class="card-text">开启后，登录 Windows 时自动启动并直接收到右下角托盘，不弹出主窗口。</p>
             </section>
 
             <section class="card">

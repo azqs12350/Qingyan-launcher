@@ -8,9 +8,11 @@
 #include <shellapi.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cwctype>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -32,6 +34,7 @@ const UINT WM_APP_REPLY = WM_APP + 3;
 const UINT WM_APP_ATTACH_CHILD = WM_APP + 4;
 const UINT WM_APP_SYNC_STATUS = WM_APP + 5;
 const UINT WM_APP_QUIT_NOW = WM_APP + 6;
+const UINT WM_APP_STORE_REMOTE = WM_APP + 7;
 
 const UINT TRAY_UID = 1;
 const UINT ID_TRAY_SHOW = 1;
@@ -55,6 +58,7 @@ bool g_quitting = false;
 bool g_trayAdded = false;
 bool g_accentApplied = false;
 bool g_fitToScreen = false;
+bool g_pendingMaximized = false;  // 上次退出时是最大化状态，建窗后补上
 bool g_closeToTray = false;
 bool g_quickNoteFocus = true;
 bool g_trayVisible = false;
@@ -66,6 +70,34 @@ RECT g_fitRect{};
 
 std::unique_ptr<sp::App> g_app;
 std::unique_ptr<sp::WebViewHost> g_view;
+
+/* ------------------------------------------------------- 异步任务计数
+   数据类请求都在临时线程里跑，它们捕获的是裸 App*。退出时必须等这些线程
+   全部结束再析构 App，否则会访问已释放对象（关闭瞬间保存/上传正在跑就会崩）。 */
+std::mutex g_taskMutex;
+std::condition_variable g_taskCv;
+int g_taskCount = 0;
+
+void taskBegin() {
+  std::lock_guard<std::mutex> lock(g_taskMutex);
+  ++g_taskCount;
+}
+
+void taskEnd() {
+  std::lock_guard<std::mutex> lock(g_taskMutex);
+  if (--g_taskCount == 0) g_taskCv.notify_all();
+}
+
+struct TaskGuard {
+  TaskGuard() = default;
+  ~TaskGuard() { taskEnd(); }
+};
+
+void waitTasks(int timeoutMs) {
+  std::unique_lock<std::mutex> lock(g_taskMutex);
+  g_taskCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                    []() { return g_taskCount == 0; });
+}
 
 /* ------------------------------------------------------------- 系统材质 */
 
@@ -228,6 +260,52 @@ void showTrayMenu() {
 
 /* -------------------------------------------------------------- 窗口行为 */
 
+/* -------------------------------------------------------- 窗口位置持久化 */
+
+std::wstring windowStateFile() {
+  return g_app ? qy::joinPath(g_app->dataDir(), L"window.json") : std::wstring();
+}
+
+/** 退出 / 拖动结束时记下窗口矩形，下次启动原地恢复，而不是每次都回到居中 */
+void saveWindowState() {
+  if (!g_app || !g_window) return;
+  RECT frame{};
+  if (g_fitToScreen) {
+    frame = g_restoreRect;
+  } else {
+    GetWindowRect(g_window, &frame);
+  }
+  if (frame.right <= frame.left || frame.bottom <= frame.top) return;
+
+  qy::Json state = qy::Json::object();
+  state.set("x", static_cast<double>(frame.left));
+  state.set("y", static_cast<double>(frame.top));
+  state.set("width", static_cast<double>(frame.right - frame.left));
+  state.set("height", static_cast<double>(frame.bottom - frame.top));
+  state.set("maximized", g_fitToScreen);
+  qy::writeTextFile(windowStateFile(), state.dump(2));
+}
+
+/** 读回上次的矩形；落在已拔掉的显示器上（MonitorFromRect 找不到）就忽略 */
+bool loadWindowState(RECT* rect, bool* maximized) {
+  *maximized = false;
+  if (windowStateFile().empty()) return false;
+  qy::Json state = qy::Json::parse(qy::readTextFile(windowStateFile()));
+  if (!state.isObject()) return false;
+
+  int x = static_cast<int>(state.numAt("x", 0));
+  int y = static_cast<int>(state.numAt("y", 0));
+  int width = static_cast<int>(state.numAt("width", 0));
+  int height = static_cast<int>(state.numAt("height", 0));
+  if (width < 400 || height < 300) return false;
+
+  RECT candidate{x, y, x + width, y + height};
+  if (!MonitorFromRect(&candidate, MONITOR_DEFAULTTONULL)) return false;
+  *rect = candidate;
+  *maximized = state.boolAt("maximized", false);
+  return true;
+}
+
 void pushMaximizedState() {
   if (!g_view) return;
   qy::Json payload = qy::Json::object();
@@ -267,9 +345,17 @@ void beginQuit() {
   if (g_quitting) return;
   g_quitting = true;
   removeTrayIcon();
-  if (g_view) g_view->postEvent("app:before-hide", qy::Json::object());
-  // 给渲染侧一点时间把最后一次输入落盘，再销毁窗口
-  SetTimer(g_window, 1, 250, nullptr);
+  saveWindowState();
+  // 页面收到 before-quit 会同步落盘最后一次输入，再回一条 quit-ready；
+  // 收不到回执时用这个定时器兜底，避免关不掉窗口
+  if (g_view) g_view->postEvent("app:before-quit", qy::Json::object());
+  SetTimer(g_window, 1, 1200, nullptr);
+}
+
+void finishQuit() {
+  if (!g_window) return;
+  KillTimer(g_window, 1);
+  DestroyWindow(g_window);
 }
 
 void hideToTray() {
@@ -407,6 +493,11 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
     beginQuit();
     return;
   }
+  if (method == "app:quit-ready") {
+    postResult(id, qy::Json(true));
+    if (g_quitting) PostMessageW(g_window, WM_APP_QUIT_NOW, 0, 0);
+    return;
+  }
   if (method == "win:toggle-maximize") {
     postResult(id, qy::Json(toggleFitToScreen()));
     return;
@@ -483,12 +574,16 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
   // 其余都是数据 / 网络操作，放到工作线程，避免阻塞界面
   sp::App* app = g_app.get();
   HWND window = g_window;
+  taskBegin();  // 先计数再起线程：线程还没跑到 guard 析构时绝不会被漏算
   std::thread([app, window, id, method, args]() {
+    TaskGuard guard;  // 退出路径等待计数器归零，保证 App 生命周期
     qy::Json result;
     if (method == "store:load") {
       result = app->loadStore();
     } else if (method == "store:save" || method == "store:save-sync") {
       result = app->saveStore(args);
+    } else if (method == "store:save-delta") {
+      result = app->saveDelta(args);
     } else if (method == "attach:save") {
       result = app->attachSave(args);
     } else if (method == "attach:base") {
@@ -615,6 +710,22 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     }
 
+    case WM_DPICHANGED: {
+      // 进程是 PER_MONITOR_AWARE_V2，跨到不同缩放比例的显示器时按系统建议的矩形重排，
+      // 否则 WebView 的物理像素尺寸会和窗口对不上，界面被裁或留白
+      RECT* suggested = reinterpret_cast<RECT*>(lParam);
+      if (suggested) {
+        SetWindowPos(window, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left, suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+      }
+      return 0;
+    }
+
+    case WM_EXITSIZEMOVE:
+      if (!g_fitToScreen) saveWindowState();
+      return 0;
+
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
       // 滚轮投递给键盘焦点窗口；焦点落在框架窗口时页面会“滚不动”，
@@ -645,11 +756,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 
     case WM_TIMER:
       if (wParam == 1) {
-        KillTimer(window, 1);
-        DestroyWindow(window);
+        finishQuit();
         return 0;
       }
       break;
+
+    case WM_APP_QUIT_NOW:
+      // 页面已经把最后一次输入写回磁盘，可以真正销毁窗口了
+      finishQuit();
+      return 0;
 
     case WM_HOTKEY:
       if (wParam == kHotkeyId) {
@@ -695,6 +810,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
           base.set("baseUrl", qy::toUtf8(g_app->attachBaseUrl()));
           g_view->postEvent("attach:base", base);
         }
+      }
+      return 0;
+
+    case WM_APP_STORE_REMOTE:
+      // 别的设备推过改动，库已合并写回本地，让页面重新载入
+      if (g_view) {
+        qy::Json payload = qy::Json::object();
+        payload.set("reason", "remote");
+        g_view->postEvent("store:remote", payload);
       }
       return 0;
 
@@ -755,18 +879,28 @@ HWND createMainWindow(HINSTANCE instance) {
   RegisterClassExW(&windowClass);
 
   UINT dpi = GetDpiForSystem();
-  int width = MulDiv(kDefaultWidth, dpi, 96);
-  int height = MulDiv(kDefaultHeight, dpi, 96);
+  RECT saved{};
+  bool maximized = false;
+  bool restored = loadWindowState(&saved, &maximized);
+  if (!restored) {
+    int width = MulDiv(kDefaultWidth, dpi, 96);
+    int height = MulDiv(kDefaultHeight, dpi, 96);
 
-  RECT workArea{};
-  SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-  int x = workArea.left + (workArea.right - workArea.left - width) / 2;
-  int y = workArea.top + (workArea.bottom - workArea.top - height) / 2;
+    RECT workArea{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    saved.left = workArea.left + (workArea.right - workArea.left - width) / 2;
+    saved.top = workArea.top + (workArea.bottom - workArea.top - height) / 2;
+    saved.right = saved.left + width;
+    saved.bottom = saved.top + height;
+  }
+  g_restoreRect = saved;
+  g_pendingMaximized = maximized;
 
   HWND window = CreateWindowExW(0, sp::kWindowClass, sp::kAppName,
                                 WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
                                     WS_CLIPCHILDREN,
-                                x, y, width, height, nullptr, nullptr, instance, nullptr);
+                                saved.left, saved.top, saved.right - saved.left,
+                                saved.bottom - saved.top, nullptr, nullptr, instance, nullptr);
   if (!window) return nullptr;
 
   applyBackdrop(window);
@@ -804,8 +938,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
 
   if (FAILED(OleInitialize(nullptr))) return 1;
 
+  // Global\ 需要 SeCreateGlobalPrivilege，普通用户会直接失败；
+  // 退回 Local\ 命名空间，单实例语义在单机登录会话内仍然成立
   g_singleMutex = CreateMutexW(nullptr, TRUE, L"Global\\StarPage.Native.Mutex");
-  if (g_singleMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+  DWORD mutexError = g_singleMutex ? GetLastError() : ERROR_ACCESS_DENIED;
+  if (!g_singleMutex) {
+    g_singleMutex = CreateMutexW(nullptr, TRUE, L"Local\\StarPage.Native.Mutex");
+    mutexError = g_singleMutex ? GetLastError() : ERROR_ACCESS_DENIED;
+  }
+  if (g_singleMutex && mutexError == ERROR_ALREADY_EXISTS) {
     if (HWND existing = FindWindowW(sp::kWindowClass, nullptr)) {
       PostMessageW(existing, WM_APP_SHOW, 0, 0);
     }
@@ -821,6 +962,12 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   }
   qy::appendLog(g_app->logsDir(), "app",
                 "start native build, dataDir=" + qy::toUtf8(g_app->dataDir()));
+  {
+    std::wstring page = g_app->pageDir();
+    bool hasPage = qy::fileExists(qy::joinPath(page, L"index.html"));
+    qy::appendLog(g_app->logsDir(), "app",
+                  "pageDir=" + qy::toUtf8(page) + (hasPage ? "" : " (index.html 缺失，页面会是空白)"));
+  }
   g_sysAppearance = readSystemAppearance();
 
   qy::Json settings = g_app->settingsMirror();
@@ -840,10 +987,16 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   ShowWindow(g_window, SW_SHOWNORMAL);
   UpdateWindow(g_window);
 
+  if (g_pendingMaximized) {
+    g_pendingMaximized = false;
+    toggleFitToScreen();
+  }
+
   if (g_trayVisible) addTrayIcon();
   registerQuickKey(g_quickKey);
 
   g_app->setStatusCallback([]() { PostMessageW(g_window, WM_APP_SYNC_STATUS, 0, 0); });
+  g_app->setStoreChangedCallback([]() { PostMessageW(g_window, WM_APP_STORE_REMOTE, 0, 0); });
   g_app->requestHealthCheck();
 
   g_view = std::make_unique<sp::WebViewHost>();
@@ -877,6 +1030,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   UnregisterHotKey(g_window, kHotkeyId);
   if (g_view) g_view->stop();
   g_view.reset();
+  // 等临时线程全部退出（最多 5 秒）再析构 App，避免关闭瞬间的保存/上传访问已释放对象
+  waitTasks(5000);
   g_app->shutdown();
   g_app.reset();
   if (g_trayIcon) DestroyIcon(g_trayIcon);
