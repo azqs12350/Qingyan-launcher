@@ -56,8 +56,10 @@ void EnsureFramebuffer(int w, int h)
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
 
+    g_px = NULL;                             /* 旧 DIB 已释放，指针先失效，失败时不留下野指针 */
     g_bmp = CreateDIBSection(g_dc, &bi, DIB_RGB_COLORS, (void **)&g_px, NULL, 0);
     if (g_bmp) g_bmpOld = (HBITMAP)SelectObject(g_dc, g_bmp);
+    else { g_px = NULL; g_w = 0; g_h = 0; g_pitch = 0; return; }
     g_w = w; g_h = h;
     g_pitch = w * 4;
     g_cl = 0; g_ct = 0; g_cr = w; g_cb = h;

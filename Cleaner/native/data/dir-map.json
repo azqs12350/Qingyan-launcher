@@ -64,9 +64,9 @@
         "name": "Yarn 缓存",
         "category": "包管理器",
         "type": "缓存",
-        "advice": "safe",
-        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
-        "description": "Yarn 的全局缓存与运行时数据。"
+        "advice": "caution",
+        "reason": "含全局包与运行时数据，删除后全局安装的命令行工具需重新安装。",
+        "description": "Yarn 的全局缓存与运行时数据；含全局包。"
       },
       ".pnpm-store": {
         "name": "pnpm 全局存储",
@@ -803,8 +803,8 @@
         "name": "dir 临时工具目录",
         "category": "待确认",
         "type": "数据",
-        "advice": "safe",
-        "reason": "含 README 与 .msc 脚本的临时/工具目录。",
+        "advice": "caution",
+        "reason": "含 README 与 .msc 脚本的目录，内容未逐项确认，疑似个人工具目录。",
         "description": "含 ._____temp、README.md 与 .msc 脚本；疑似个人临时工具目录。"
       },
       "docs": {
@@ -877,10 +877,10 @@
       "AMD": {
         "name": "AMD 软件数据",
         "category": "系统组件",
-        "type": "缓存",
-        "advice": "safe",
-        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
-        "description": "AMD 显卡驱动与控制面板的用户配置和缓存。"
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含驱动与控制面板的用户配置，删除后会恢复默认设置。",
+        "description": "AMD 显卡驱动与控制面板的用户配置和缓存；含配置。"
       },
       "AMD_Common": {
         "name": "AMD 公共组件",
@@ -901,9 +901,9 @@
       "CEF": {
         "name": "CEF 共享用户数据",
         "category": "缓存",
-        "type": "缓存",
-        "advice": "safe",
-        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含内嵌浏览器的配置与登录态，删除后相关应用需重新登录/配置。",
         "description": "Chromium Embedded Framework 的共享 User Data，含内嵌浏览器的配置与缓存；含配置。"
       },
       "Claude": {
@@ -1038,9 +1038,9 @@
       "EBWebView": {
         "name": "Edge WebView2 用户数据",
         "category": "缓存",
-        "type": "缓存",
-        "advice": "safe",
-        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含 WebView2 的配置、Cookie 与登录态，删除后内嵌浏览器的应用需重新登录/配置。",
         "description": "内嵌 WebView2 的共享用户数据，含缓存、崩溃记录与扩展配置；含配置。"
       },
       "Everything": {
@@ -2292,9 +2292,9 @@
       "cos-nodejs-sdk-v5-nodejs": {
         "name": "腾讯云 COS SDK 配置",
         "category": "开发者工具",
-        "type": "缓存",
-        "advice": "safe",
-        "reason": "缓存可自动重建，删除后首次使用会稍慢或需要重新下载。",
+        "type": "配置",
+        "advice": "caution",
+        "reason": "含 SDK 的临时配置与缓存，删除后相关脚本需重新配置。",
         "description": "Node.js COS SDK 的临时配置与缓存；含配置。"
       },
       "Daum": {
@@ -2915,9 +2915,9 @@
       "datatemp": {
         "name": "aria2c 下载残留（datatemp）",
         "category": "下载工具",
-        "type": "缓存",
-        "advice": "safe",
-        "reason": "含 aria2c.exe、aria2.session、dht.dat 等下载残留，可安全清理。",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 aria2.session 下载队列与 aria2.conf 配置，删除会丢失未完成的下载任务。",
         "description": "datatemp；含 aria2.conf、aria2.session、aria2c.exe、dht.dat。"
       },
       "dev.argus.taskmanager": {
@@ -2939,9 +2939,9 @@
       "Downloader_Por": {
         "name": "下载器残留（Downloader_Por）",
         "category": "下载工具",
-        "type": "缓存",
-        "advice": "safe",
-        "reason": "含 Lzx_aria2c.exe、aria2.session、dht.dat 等下载残留，可安全清理。",
+        "type": "数据",
+        "advice": "caution",
+        "reason": "含 aria2.session 下载队列与配置，删除会丢失未完成的下载任务。",
         "description": "Downloader_Por\\download；含 Lzx_aria2c.exe、aria2.conf、aria2.session、dht.dat、xldl.dll。"
       },
       "GSE Saves": {

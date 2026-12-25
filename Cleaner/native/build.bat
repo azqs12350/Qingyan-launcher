@@ -10,7 +10,7 @@ if errorlevel 1 goto err
 "%GCC%" -std=c++17 -O2 -municode -mwindows -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
   main.cpp raster.cpp theme.cpp controls.cpp pages.cpp shell.cpp backend.cpp app.res ^
   -o Cleaner.exe ^
-  -lgdi32 -luser32 -lshell32 -lole32 -loleaut32 -luuid -ldwmapi -lshlwapi -lcomctl32
+  -lgdi32 -luser32 -lshell32 -lole32 -loleaut32 -luuid -ldwmapi -lshlwapi -lcomctl32 -ladvapi32
 if errorlevel 1 goto err
 
 echo Build OK: Cleaner.exe

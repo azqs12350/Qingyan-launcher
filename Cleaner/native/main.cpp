@@ -57,6 +57,33 @@ static std::wstring g_iniPath;
 /* 窗口几何：读设置时填，关闭时写回 */
 static int g_winX = INT_MIN, g_winY = INT_MIN, g_winW = 0, g_winH = 0;
 static int g_winMax = 0;
+static bool g_closePending = false;    /* 点了关闭但后台任务还在收尾，等它退出再销毁窗口 */
+
+static void SaveSettings(void);
+
+static bool AnyBusy(void)
+{
+    return g_scanning || g_cleaning || g_tgtScanning || g_tgtTrashing;
+}
+
+/* 后台线程发完完成消息后立即返回：这里等它真正退出再关句柄。
+   配合 SpawnWorker 的“已有任务就拒绝启动”，保证任何时刻只有一个后台任务，
+   句柄和取消标志不会被新任务覆盖。 */
+static void WorkerJoin(void)
+{
+    HANDLE h = (HANDLE)InterlockedExchangePointer((PVOID *)&g_workerThread, NULL);
+    if (h) {
+        WaitForSingleObject(h, 5000);
+        CloseHandle(h);
+    }
+}
+
+static void FinalizeClose(HWND hwnd)
+{
+    SaveSettings();
+    ReleaseResources();
+    DestroyWindow(hwnd);
+}
 
 /* ---------------------------------------------------------------- 工具函数 */
 std::wstring FmtBytes(i64 bytes)
@@ -280,6 +307,7 @@ static void SelectAllCategories(void)
 static void DoClick(HWND hwnd, int id)
 {
     if (id == ID_NONE) return;
+    if (g_closePending) return;     /* 正在安全收尾关闭，忽略一切交互 */
 
     if (g_modal) {
         if (id == ID_M_CANCEL) { CloseModal(); return; }
@@ -298,7 +326,10 @@ static void DoClick(HWND hwnd, int id)
                 g_hasResult = false;
                 g_resultMode = g_mode;
                 SetStatus(L"正在清理…", 1);
-                StartClean(hwnd, ids);
+                if (!StartClean(hwnd, ids)) {
+                    g_cleaning = false;
+                    SetStatus(L"已有后台任务在运行，请稍候再试", 2);
+                }
             } else {
                 if (names.empty()) return;
                 g_tgtTrashing = true;
@@ -306,11 +337,16 @@ static void DoClick(HWND hwnd, int id)
                 g_tgtText = L"准备移动…";
                 g_hasTrashResult = false;
                 SetStatus(L"正在移入回收站…", 1);
-                StartTrash(hwnd, scope, names);
+                if (!StartTrash(hwnd, scope, names)) {
+                    g_tgtTrashing = false;
+                    SetStatus(L"已有后台任务在运行，请稍候再试", 2);
+                }
             }
             InvalidateRect(hwnd, NULL, FALSE);
             return;
         }
+        /* 弹窗打开期间，其它按钮 id（键盘回车带出的旧 hover/focus 或残留点击）一律吞掉，不许穿透到底下页面 */
+        return;
     }
 
     if (id >= ID_DOT0 && id < ID_DOT0 + PaletteCount()) {
@@ -362,7 +398,7 @@ static void DoClick(HWND hwnd, int id)
         return;
 
     case ID_S_PRIMARY:
-        if (g_scanning || g_cleaning) return;
+        if (AnyBusy()) { SetStatus(L"当前有后台任务在运行，请等它完成后再试", 2); return; }
         if (!g_scanDone) {
             g_scanning = true;
             g_scanPct = 0;
@@ -370,7 +406,10 @@ static void DoClick(HWND hwnd, int id)
             g_hasResult = false;
             g_pageT = 1000;
             SetStatus(L"正在扫描…", 1);
-            StartScan(hwnd);
+            if (!StartScan(hwnd)) {
+                g_scanning = false;
+                SetStatus(L"已有后台任务在运行，请稍候再试", 2);
+            }
         } else {
             std::vector<int> ids;
             for (int i = 0; i < (int)g_cats.size(); i++) {
@@ -384,24 +423,32 @@ static void DoClick(HWND hwnd, int id)
         return;
 
     case ID_S_RESCAN:
-        if (g_cleaning || g_scanning) return;
+        if (AnyBusy()) { SetStatus(L"当前有后台任务在运行，请等它完成后再试", 2); return; }
+        InvalidateMeasureCache();       /* 手动重扫不走缓存，数字以磁盘当前状态为准 */
         g_scanning = true;
         g_scanPct = 0;
         g_scanText = L"准备扫描…";
         g_hasResult = false;
         SetStatus(L"正在扫描…", 1);
-        StartScan(hwnd);
+        if (!StartScan(hwnd)) {
+            g_scanning = false;
+            SetStatus(L"已有后台任务在运行，请稍候再试", 2);
+        }
         InvalidateRect(hwnd, NULL, FALSE);
         return;
 
     case ID_A_RESCAN:
-        if (g_cleaning || g_scanning) return;
+        if (AnyBusy()) { SetStatus(L"当前有后台任务在运行，请等它完成后再试", 2); return; }
+        InvalidateMeasureCache();
         g_scanning = true;
         g_scanPct = 0;
         g_scanText = L"准备扫描…";
         g_hasResult = false;
         SetStatus(L"正在扫描…", 1);
-        StartScan(hwnd);
+        if (!StartScan(hwnd)) {
+            g_scanning = false;
+            SetStatus(L"已有后台任务在运行，请稍候再试", 2);
+        }
         InvalidateRect(hwnd, NULL, FALSE);
         return;
 
@@ -434,13 +481,17 @@ static void DoClick(HWND hwnd, int id)
         return;
 
     case ID_T_SCAN:
-        if (g_tgtScanning || g_tgtTrashing) return;
+        if (AnyBusy()) { SetStatus(L"当前有后台任务在运行，请等它完成后再试", 2); return; }
+        InvalidateMeasureCache();
         g_tgtScanning = true;
         g_tgtPct = 0;
         g_tgtText = L"准备读取目录…";
         g_hasTrashResult = false;
         SetStatus(L"正在读取目录…", 1);
-        StartTargetScan(hwnd);
+        if (!StartTargetScan(hwnd)) {
+            g_tgtScanning = false;
+            SetStatus(L"已有后台任务在运行，请稍候再试", 2);
+        }
         InvalidateRect(hwnd, NULL, FALSE);
         return;
 
@@ -448,7 +499,8 @@ static void DoClick(HWND hwnd, int id)
         {
             std::vector<DirEntry *> rows = VisibleEntries();
             std::vector<std::wstring> *sel = ScopeSelection(g_activeScope);
-            for (size_t i = 0; i < rows.size(); i++) {
+            /* 只全选界面上真正画了复选框的行（前 g_rowLimit 行），避免“看不见的勾选” */
+            for (size_t i = 0; i < rows.size() && (int)i < g_rowLimit; i++) {
                 if (rows[i]->blocked) continue;
                 BOOL exists = FALSE;
                 for (size_t k = 0; k < sel->size(); k++)
@@ -514,8 +566,17 @@ static void DoClick(HWND hwnd, int id)
     if (id >= ID_A_OPEN0 && id < ID_A_OPEN0 + 16) {
         int idx = id - ID_A_OPEN0;
         if (idx < (int)g_cats.size() && !g_cats[idx].targets.empty()) {
-            if (g_cats[idx].id == L"recycle-bin") OpenRecycleBin();
-            else OpenPath(g_cats[idx].targets[0].path);
+            if (g_cats[idx].id == L"recycle-bin") {
+                OpenRecycleBin();
+            } else {
+                std::wstring p = g_cats[idx].targets[0].path;
+                if (g_cats[idx].targets[0].kind == TK_FILE) {
+                    /* 单文件目标（如 MEMORY.DMP）：打开所在目录，别把几 GB 的转储文件直接交给调试器 */
+                    size_t s = p.find_last_of(L'\\');
+                    if (s != std::wstring::npos && s > 2) p = p.substr(0, s);
+                }
+                OpenPath(p);
+            }
         }
         return;
     }
@@ -863,7 +924,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_SETCURSOR:
         {
-            int hit = HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            /* WM_SETCURSOR 的 lParam 是屏幕坐标，HitTest 用的是客户区坐标，要先换算 */
+            POINT pt;
+            int hit;
+            pt.x = GET_X_LPARAM(lParam);
+            pt.y = GET_Y_LPARAM(lParam);
+            ScreenToClient(hwnd, &pt);
+            hit = HitTest(pt.x, pt.y);
             if (hit != ID_NONE && hit != ID_MIN && hit != ID_MAX && hit != ID_CLOSE) {
                 SetCursor(LoadCursorW(NULL, IDC_HAND));
                 return TRUE;
@@ -906,6 +973,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             } else {
                 g_scrollTarget -= (int)(delta / 120) * PX(52);
                 ClampScroll();
+                SetTimer(hwnd, 11, 16, NULL);   /* 简单/高级页同样要起动画定时器，否则滚轮只走一步就停住 */
             }
             InvalidateRect(hwnd, NULL, FALSE);
         }
@@ -964,6 +1032,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
+        if (wParam == 13) {
+            /* 关窗收尾轮询：后台任务退出（句柄被 WorkerJoin 清空）后才真正销毁窗口 */
+            if (!g_closePending) { KillTimer(hwnd, 13); return 0; }
+            if (!g_workerThread) {
+                KillTimer(hwnd, 13);
+                g_closePending = false;
+                FinalizeClose(hwnd);
+            }
+            return 0;
+        }
         break;
 
     case WM_APP_PROGRESS:
@@ -982,7 +1060,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_SCANDONE:
         {
             ScanPack *pack = (ScanPack *)lParam;
-            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
+            WorkerJoin();
             if (pack) {
                 if (pack->ids.empty()) {
                     if (!pack->cats.empty()) g_cats = pack->cats;
@@ -1024,7 +1102,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         {
             CleanPack *pack = (CleanPack *)lParam;
             std::vector<int> ids;
-            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
+            WorkerJoin();
             if (pack) {
                 g_result = pack->result;
                 ids = pack->ids;
@@ -1035,11 +1113,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SetStatus(L"清理完成，释放 " + FmtBytes(g_result.freed), g_result.failed ? 2 : 0);
                 delete pack;
                 /* 只重测刚清理过的几类，不再整轮扫描（原来要再跑一次全量） */
-                g_scanning = TRUE;
-                g_scanPct = 0;
-                g_scanText = L"正在更新体积数据…";
-                if (ids.empty()) StartScan(hwnd);
-                else StartScanSubset(hwnd, ids);
+                if (g_closePending) {
+                    g_scanning = FALSE;     /* 正在收尾关窗：不再起新的重测任务 */
+                } else {
+                    g_scanning = TRUE;
+                    g_scanPct = 0;
+                    g_scanText = L"正在更新体积数据…";
+                    if (ids.empty()) {
+                        if (!StartScan(hwnd)) g_scanning = FALSE;
+                    } else {
+                        if (!StartScanSubset(hwnd, ids)) g_scanning = FALSE;
+                    }
+                }
                 InvalidateRect(hwnd, NULL, FALSE);
             }
         }
@@ -1048,7 +1133,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_TGTDONE:
         {
             TargetPack *pack = (TargetPack *)lParam;
-            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
+            WorkerJoin();
             if (pack) {
                 g_roots = pack->roots;
                 g_tgtBase = pack->baseDir;
@@ -1065,6 +1150,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 g_rowNames.clear();
                 g_rowScopes.clear();
+                /* 重扫后已消失或已变为不可选的目录，要从未选择里剔除：
+                   否则“已选 N 项”包含无效名字、弹窗清单与实际目录对不上，送去移回收站才报失败 */
+                for (size_t i = 0; i < g_roots.size(); i++) {
+                    std::vector<std::wstring> *sel = ScopeSelection(g_roots[i].scope);
+                    if (!sel || sel->empty()) continue;
+                    std::vector<std::wstring> keep;
+                    for (size_t k = 0; k < sel->size(); k++) {
+                        for (size_t j = 0; j < g_roots[i].entries.size(); j++) {
+                            const DirEntry &e = g_roots[i].entries[j];
+                            if (!e.blocked && e.name == (*sel)[k]) { keep.push_back(e.name); break; }
+                        }
+                    }
+                    sel->swap(keep);
+                }
                 SetStatus(L"已读取 " + std::to_wstring(pack->totalDirs) + L" 个子目录", 0);
                 delete pack;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -1075,7 +1174,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_APP_TRASHDONE:
         {
             TrashResult *res = (TrashResult *)lParam;
-            if (g_workerThread) { CloseHandle(g_workerThread); g_workerThread = NULL; }
+            WorkerJoin();
             if (res) {
                 g_trashResult = *res;
                 g_hasTrashResult = TRUE;
@@ -1109,15 +1208,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_CLOSE:
-        /* 扫描/清理中关窗：先请求取消并等后台线程收尾，避免目录删到一半就被杀进程 */
-        if (g_scanning || g_cleaning || g_tgtScanning || g_tgtTrashing) {
+        /* 扫描/清理中关窗：先请求取消，但绝不带超时硬杀后台线程——
+           销毁窗口后进程随即退出会直接掐断正在删除/移动的线程，可能留下半残目录。
+           这里改为进入“收尾中”状态，由定时器 13 轮询，后台任务真正退出后才销毁窗口。 */
+        if (g_closePending) return 0;
+        if (AnyBusy()) {
             RequestCancel();
-            WaitWorkerDone(4000);
-            g_scanning = g_cleaning = g_tgtScanning = g_tgtTrashing = false;
+            g_closePending = true;
+            g_pressId = 0;
+            g_hover = ID_NONE;
+            if (g_modal) CloseModal();
+            SetStatus(L"正在取消并等待后台任务安全收尾…", 1);
+            SetTimer(hwnd, 13, 120, NULL);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         }
-        SaveSettings();
-        ReleaseResources();
-        DestroyWindow(hwnd);
+        FinalizeClose(hwnd);
         return 0;
 
     case WM_DESTROY:
@@ -1139,10 +1245,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     (void)hPrev;
 
-    /* 单实例：已有实例在跑就把它的窗口提到前面，自己直接退出 */
+    /* 单实例：已有实例在跑就把它的窗口提到前面，自己直接退出。
+       但 ElevateToAdmin 拉起的提权新进程带 --elevated：旧进程此时可能还没释放互斥体，
+       若也走“已有实例就退出”会和旧进程双双退出，提权后反而没有窗口，所以对它放行。 */
     {
+        bool elevatedLaunch = (cmdLine && std::wstring(cmdLine).find(L"--elevated") != std::wstring::npos);
         HANDLE once = CreateMutexW(NULL, FALSE, L"Local\\QingXiaCleanerNative.SingleInstance");
-        if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (once && GetLastError() == ERROR_ALREADY_EXISTS && !elevatedLaunch) {
             HWND prev = FindWindowW(L"QingXiaCleanerNative", NULL);
             if (prev) {
                 if (IsIconic(prev)) ShowWindow(prev, SW_RESTORE);
@@ -1197,7 +1306,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int nShow)
     g_scanning = true;
     g_scanPct = 0;
     g_scanText = L"准备扫描…";
-    StartScan(hwnd);
+    if (!StartScan(hwnd)) g_scanning = false;
     SetStatus(L"正在扫描…", 1);
 
     while (GetMessageW(&msg, NULL, 0, 0)) {

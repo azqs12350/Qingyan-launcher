@@ -57,12 +57,14 @@ static int ResultCard(int x, int y, int w, const CleanResult &res, int mode)
     int rows = (int)res.reports.size();
     int rowH = PX(34);
     int h = PX(46) + PX(52) + rows * rowH + (rows ? PX(8) : 0);
-    RECT card = { x, y, x + w, y + h };
     int i, cy;
 
-    if (res.failed > 0) h += PX(22);
-    card.bottom = y + h;
-    Panel(card);
+    /* 失败提示行的高度先算进底框，再画 Panel，避免卡片底边比内容短一截 */
+    if (res.failed > 0) h += PX(26);
+    {
+        RECT card = { x, y, x + w, y + h };
+        Panel(card);
+    }
 
     DrawStr(RECT{ x + pad, y + PX(16), x + w - pad, y + PX(38) },
            mode == MODE_TARGET ? L"移入回收站完成" : L"清理完成",
@@ -105,13 +107,16 @@ static int TrashCard(int x, int y, int w, const TrashResult &res)
     int rows = (int)res.trashed.size();
     if (rows > 6) rows = 6;
     int h = PX(46) + PX(52) + rows * PX(32) + PX(12);
-    RECT card = { x, y, x + w, y + h };
     int i, cy;
 
-    if (!res.failures.empty()) h += PX(24) + (int)res.failures.size() * PX(20);
+    /* 先算全（含“其余 N 个”和失败提示行）再封顶、再画底框 */
+    if (res.moved > rows && rows > 0) h += PX(22);
+    if (!res.failures.empty()) h += PX(28);
     if (h > PX(430)) h = PX(430);
-    card.bottom = y + h;
-    Panel(card);
+    {
+        RECT card = { x, y, x + w, y + h };
+        Panel(card);
+    }
 
     DrawStr(RECT{ x + pad, y + PX(16), x + w - pad, y + PX(38) }, L"移动完成",
            g_th.text, fBold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -192,6 +197,7 @@ int PageSimple(int x, int y, int w)
 
         if (g_scanning)      { label = L"扫描中…";    en = FALSE; }
         else if (g_cleaning) { label = L"清理中…";    en = FALSE; }
+        else if (g_tgtScanning || g_tgtTrashing) { label = L"其他任务进行中…"; en = FALSE; }
         else if (!g_scanDone) label = L"一键扫描";
         else if (total > 0)  label = L"清理推荐项 · " + FmtBytes(total);
         else                 { label = L"无需清理"; en = FALSE; }
@@ -512,7 +518,7 @@ int PageTarget(int x, int y, int w, int availH)
             RECT sortR = { orr.left - PX(8) - sow, top + PX(26), orr.left - PX(8), top + PX(26) + bh };
 
             DrawButton(sr, ID_T_SCAN, scanLabel, BTN_PRIMARY_SM,
-                       (g_tgtScanning || g_tgtTrashing) ? FALSE : TRUE);
+                       (g_tgtScanning || g_tgtTrashing || g_scanning || g_cleaning) ? FALSE : TRUE);
             DrawButton(orr, ID_T_OPENBASE, L"打开目录", BTN_GHOST_SM,
                        (root && !root->dir.empty()) ? TRUE : FALSE);
             DrawButton(sortR, ID_T_SORT, g_sortSize ? L"按名称排序" : L"按大小排序", BTN_GHOST_SM,
@@ -573,7 +579,7 @@ int PageTarget(int x, int y, int w, int availH)
             int cw = ButtonWidth(L"清空选择", BTN_GHOST_SM);
             int aw = ButtonWidth(L"全选", BTN_GHOST_SM);
             int count = sel ? (int)sel->size() : 0;
-            BOOL canTrash = (count > 0 && !g_tgtTrashing && !g_tgtScanning);
+            BOOL canTrash = (count > 0 && !g_tgtTrashing && !g_tgtScanning && !g_scanning && !g_cleaning);
 
             RECT tr = { right - tw2, top + PX(19), right, top + PX(19) + bh };
             RECT cr = { tr.left - PX(8) - cw, top + PX(19), tr.left - PX(8), top + PX(19) + bh };
@@ -581,7 +587,8 @@ int PageTarget(int x, int y, int w, int availH)
 
             DrawButton(tr, ID_T_TRASH, trashLabel, BTN_DANGER_SM, canTrash);
             DrawButton(cr, ID_T_CLEAR, L"清空选择", BTN_GHOST_SM, count > 0);
-            DrawButton(ar, ID_T_SELECTALL, L"全选", BTN_GHOST_SM, g_tgtScanDone ? TRUE : FALSE);
+            DrawButton(ar, ID_T_SELECTALL, L"全选", BTN_GHOST_SM,
+                       (g_tgtScanDone && !g_scanning && !g_cleaning) ? TRUE : FALSE);
         }
         top += PX(70) + PX(12);
     }
@@ -663,7 +670,8 @@ int PageTarget(int x, int y, int w, int availH)
                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             } else {
                 int rowH = PX(86);
-                int contentH = (int)rows.size() * rowH + PX(10);
+                int contentH = (int)rows.size() * rowH + PX(10) +
+                               ((int)rows.size() > g_rowLimit ? PX(28) : 0);
                 int maxScroll = contentH - listH;
                 if (maxScroll < 0) maxScroll = 0;
                 if (g_tScrollTarget > maxScroll) g_tScrollTarget = maxScroll;
@@ -683,12 +691,14 @@ int PageTarget(int x, int y, int w, int availH)
                     if (k + 1 < rows.size())
                         RectFill(x + PX(20), row.bottom - 1, w - PX(40), 1, g_th.line);
 
-                    if (k < 180) {
+                    if (k < (size_t)g_rowLimit) {
                         DrawCheck(RECT{ x + pad, cy + PX(16), x + pad + PX(20), cy + PX(36) },
                                   ID_T_ROW_CHECK + (int)k, checked, e->blocked ? FALSE : TRUE);
                         if (vis) HotAdd(ID_T_ROW_CHECK + (int)k, row);
                         g_rowNames.push_back(e->name);
                         g_rowScopes.push_back(g_activeScope);
+                    } else if (checked) {
+                        /* 选择残留但该行没有复选框：不显示为已选，worker 端另有兜底校验 */
                     }
 
                     /* 标题 + 状态标签 */
@@ -766,6 +776,14 @@ int PageTarget(int x, int y, int w, int availH)
                             if (vis) HotAdd(ID_T_ROW_OPEN + (int)k, ob);
                         }
                     }
+                }
+
+                if ((int)rows.size() > g_rowLimit) {
+                    int hy = listTop + PX(5) + (int)rows.size() * rowH - g_tScroll;
+                    DrawStr(RECT{ x + pad, hy + PX(2), x + w - pad, hy + PX(26) },
+                           L"仅前 " + std::to_wstring(g_rowLimit) +
+                           L" 项可勾选；其余请用搜索缩小范围后再选。",
+                           g_th.sub2, fTiny, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 }
 
                 if (g_hasTrashResult && g_trashResult.scope == g_activeScope) {

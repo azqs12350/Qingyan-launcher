@@ -156,7 +156,7 @@ enum {
 /* ---------------------------------------------------------------- 业务流程 */
 enum { MODE_SIMPLE = 0, MODE_ADVANCED, MODE_TARGET };
 enum { RISK_LOW = 0, RISK_MEDIUM, RISK_HIGH };
-enum { TK_DIR = 0, TK_FILES, TK_RECYCLE, TK_FILE, TK_FILEANY };
+enum { TK_DIR = 0, TK_FILES, TK_RECYCLE, TK_FILE, TK_FILEANY, TK_WINOLD };
 enum { ADV_SAFE = 0, ADV_CAUTION, ADV_AVOID };
 enum { RK_NORMAL = 0, RK_CAUTION, RK_SENSITIVE, RK_PROTECTED, RK_UNMAPPED };
 
@@ -326,11 +326,12 @@ void IconDots(int x, int y, int size, DWORD c);
 void BackendInit(void);
 bool DetectAdmin(void);
 void ElevateToAdmin(HWND hwnd);
-void StartScan(HWND hwnd);
-void StartScanSubset(HWND hwnd, const std::vector<int> &ids);
-void StartClean(HWND hwnd, const std::vector<int> &ids);
-void StartTargetScan(HWND hwnd);
-void StartTrash(HWND hwnd, const std::wstring &scope, const std::vector<std::wstring> &names);
+bool StartScan(HWND hwnd);
+bool StartScanSubset(HWND hwnd, const std::vector<int> &ids);
+bool StartClean(HWND hwnd, const std::vector<int> &ids);
+bool StartTargetScan(HWND hwnd);
+bool StartTrash(HWND hwnd, const std::wstring &scope, const std::vector<std::wstring> &names);
+void InvalidateMeasureCache(void);
 void OpenPath(const std::wstring &path);
 void OpenRecycleBin(void);
 /* 取消与收尾：关窗前请求取消，并等后台线程退出，避免删到一半 */

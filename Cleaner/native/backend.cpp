@@ -5,9 +5,14 @@
 #include "app.h"
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <winsvc.h>
 
 #ifndef CSIDL_DOWNLOADS
 #define CSIDL_DOWNLOADS 0x0018
+#endif
+/* 回收站不可用（配额、已关闭、可移动盘）时系统会改为永久删除；这个标志强制弹系统确认，避免静默销毁 */
+#ifndef FOF_WANTNUKEWARNING
+#define FOF_WANTNUKEWARNING 0x00004000
 #endif
 #include <shellapi.h>
 #include <process.h>
@@ -166,6 +171,29 @@ static bool IsProtectedPath(const std::wstring &dir)
     return false;
 }
 
+/* TEMP 环境变量可能被改到任意位置；只有看起来确实像临时目录才允许清理：
+   不是盘根、不是受保护目录，且目录名是 temp/tmp 或位于 %LOCALAPPDATA% 之下 */
+static bool TempDirLooksSane(const std::wstring &raw)
+{
+    std::wstring p = raw;
+    while (p.size() > 3 && (p[p.size() - 1] == L'\\' || p[p.size() - 1] == L'/')) p.erase(p.size() - 1);
+    if (p.size() < 4) return false;                      /* "D:\" 这种盘根直接拒绝 */
+    if (p[1] != L':') return false;                      /* 只认本机绝对路径 */
+    if (IsProtectedPath(p)) return false;
+
+    std::wstring base = LowerCase(BaseName(p));
+    if (base == L"temp" || base == L"tmp") return true;
+
+    {
+        std::wstring local = LowerCase(LocalDir());
+        std::wstring low = LowerCase(p);
+        if (!local.empty() && low.size() > local.size() + 1 &&
+            low.compare(0, local.size(), local) == 0 && low[local.size()] == L'\\')
+            return true;
+    }
+    return false;
+}
+
 /* ------------------------------------------------------------------ 尺寸 */
 struct MeasureInfo {
     i64  size;
@@ -264,7 +292,8 @@ static void DropMeasureCache(const std::wstring &prefixLower)
     for (it = g_measCache.begin(); it != g_measCache.end();) {
         std::wstring key = it->first;
         std::transform(key.begin(), key.end(), key.begin(), towlower);
-        if (!prefixLower.empty() && key.compare(0, prefixLower.size(), prefixLower) == 0)
+        /* prefixLower 为空 = 清空全部缓存（此前的条件把空前缀当成“不匹配”，导致全部失效调用从未生效） */
+        if (prefixLower.empty() || key.compare(0, prefixLower.size(), prefixLower) == 0)
             g_measCache.erase(it++);
         else ++it;
     }
@@ -308,6 +337,7 @@ static MeasureInfo MeasureDir(const std::wstring &root)
             full.assign(dir);
             if (!full.empty() && full[full.size() - 1] != L'\\') full.push_back(L'\\');
             full.append(cname);
+            if (ExcludeHit(full)) continue;   /* 排除名单命中的子目录/文件：不计入体积，清理时同样跳过 */
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 stack.push_back(full);
             } else {
@@ -318,9 +348,8 @@ static MeasureInfo MeasureDir(const std::wstring &root)
         FindClose(h);
         if (m.truncated) break;
     }
-    /* 截断的部分统计也缓存：它同样是「这个 mtime 下的稳定结果」，
-       3 分钟内重复扫描不必再去啃那几十万条子项 */
-    if (haveStamp && m.errors == 0 && !g_cancelRequest)
+    /* 截断的结果不缓存：否则 3 分钟内再扫还是偏小的旧数字 */
+    if (haveStamp && m.errors == 0 && !m.truncated && !g_cancelRequest)
         CacheStore(root, stamp, m);
     return m;
 }
@@ -348,6 +377,7 @@ static void MeasureFilesIn(const std::wstring &dir, const std::wstring &prefixA,
         if (!suffix.empty() && (lower.size() < suffix.size() ||
                                 lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) != 0))
             continue;
+        if (ExcludeHit(JoinPath(dir, name))) continue;
 
         m.size += (i64)fd.nFileSizeLow + ((i64)fd.nFileSizeHigh << 32);
         m.files++;
@@ -394,25 +424,70 @@ static bool MeasureRecycle(i64 &sizeOut, std::wstring *detail = NULL)
     return true;
 }
 
+/* 逐盘清空回收站：只处理有内容的本地盘/可移动盘，一个盘失败不影响其它盘，
+   避免 SHERB 传 NULL 把没打算清的盘（如插入的 U 盘）一并清掉 */
 static bool EmptyRecycle(std::wstring &err)
 {
-    HRESULT hr = SHEmptyRecycleBinW(NULL, NULL,
-                                    SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
-    if (SUCCEEDED(hr)) return true;                 /* 本来就空时返回 S_FALSE，也算成功 */
-    {
-        wchar_t buf[96];
-        swprintf(buf, 96, L"清空回收站失败（0x%08X）", (unsigned)hr);
-        err = buf;
+    wchar_t root[8] = { 0, L':', L'\\', 0, 0, 0, 0, 0 };
+    int okCount = 0, failCount = 0, c;
+    bool anyQueryFailed = false;
+
+    for (c = L'A'; c <= L'Z'; c++) {
+        DWORD type;
+        SHQUERYRBINFO info;
+        HRESULT hr;
+
+        root[0] = (wchar_t)c;
+        type = GetDriveTypeW(root);
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+
+        ZeroMemory(&info, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (FAILED(SHQueryRecycleBinW(root, &info))) { anyQueryFailed = true; continue; }
+        if (info.i64Size <= 0 && info.i64NumItems == 0) continue;   /* 本来就是空的，跳过 */
+
+        hr = SHEmptyRecycleBinW(NULL, root,
+                                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+        if (SUCCEEDED(hr)) {                   /* 本来就空时返回 S_FALSE，也算成功 */
+            okCount++;
+        } else {
+            failCount++;
+            if (err.empty()) {
+                wchar_t buf[128];
+                swprintf(buf, 128, L"清空 %s 回收站失败（0x%08X）", root, (unsigned)hr);
+                err = buf;
+            }
+        }
     }
-    return false;
+    /* 分盘查询有条目级失败且一盘都没清成时，退回全机口径兜底一次，
+       避免 MeasureRecycle 用全机接口能显示占用、这里却当成“没有可清的”直接报成功 */
+    if (okCount == 0 && failCount == 0 && anyQueryFailed) {
+        SHQUERYRBINFO info;
+        ZeroMemory(&info, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (SUCCEEDED(SHQueryRecycleBinW(NULL, &info)) && (info.i64Size > 0 || info.i64NumItems > 0)) {
+            HRESULT hr = SHEmptyRecycleBinW(NULL, NULL,
+                                            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+            if (SUCCEEDED(hr)) okCount++;
+            else { failCount++; err = L"清空回收站失败"; }
+        }
+    }
+    (void)okCount;
+    return failCount == 0;
 }
 
 /* ------------------------------------------------------------------ 目录 */
+/* 删除目录内容。分两阶段：先把这一层的条目收集到内存再关闭枚举句柄，然后逐个删，
+   避免“边枚举边删”在部分文件系统上让 FindNextFile 跳过条目导致目录删不干净。
+   每个条目都复查排除名单，命中即整项跳过（目录则连同内部一起跳过）。 */
 static void DeleteTree(const std::wstring &dir, CleanReport &rep,
                        std::vector<std::pair<std::wstring, std::wstring> > &failures, int depth = 0)
 {
+    struct TreeItem { std::wstring name; DWORD attr; i64 size; };
+    std::vector<TreeItem> items;
     WIN32_FIND_DATAW fd;
     HANDLE h;
+
     if (g_cancelRequest) { if (rep.note.empty()) rep.note = L"已取消，未清理完"; return; }
     if (depth > 128) {
         rep.failed++;
@@ -426,25 +501,36 @@ static void DeleteTree(const std::wstring &dir, CleanReport &rep,
         return;
     }
     do {
-        std::wstring name = fd.cFileName;
-        std::wstring full;
-        if (name == L"." || name == L"..") continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if (g_cancelRequest) break;
+        TreeItem it;
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 ||
+            (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;   /* 链接/联接不跟进也不删 */
+        it.name = fd.cFileName;
+        it.attr = fd.dwFileAttributes;
+        it.size = (i64)fd.nFileSizeLow + ((i64)fd.nFileSizeHigh << 32);
+        items.push_back(it);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
 
-        full = JoinPath(dir, name);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+    for (size_t k = 0; k < items.size(); k++) {
+        std::wstring full;
+        if (g_cancelRequest) { if (rep.note.empty()) rep.note = L"已取消，未清理完"; break; }
+        full = JoinPath(dir, items[k].name);
+        if (ExcludeHit(full)) continue;     /* 排除名单：连同内部一起保留 */
+
+        if (items[k].attr & FILE_ATTRIBUTE_DIRECTORY) {
             DeleteTree(full, rep, failures, depth + 1);
+            if (g_cancelRequest) break;
             SetFileAttributesW(FsPath(full).c_str(), FILE_ATTRIBUTE_NORMAL);
-            if (!RemoveDirectoryW(FsPath(full).c_str()) && failures.size() < 60) {
-                /* 目录本身没删掉：通常里面还有被占用的文件 */
-                failures.push_back(std::make_pair(full, L"目录内有文件被占用，未能删除"));
+            if (!RemoveDirectoryW(FsPath(full).c_str())) {
+                rep.failed++;
+                if (failures.size() < 60)
+                    failures.push_back(std::make_pair(full, L"目录内有文件被占用，未能删除"));
             }
         } else {
-            i64 sz = (i64)fd.nFileSizeLow + ((i64)fd.nFileSizeHigh << 32);
             SetFileAttributesW(FsPath(full).c_str(), FILE_ATTRIBUTE_NORMAL);
             if (DeleteFileW(FsPath(full).c_str())) {
-                rep.freed += sz;
+                rep.freed += items[k].size;
                 rep.files++;
             } else {
                 rep.failed++;
@@ -452,8 +538,7 @@ static void DeleteTree(const std::wstring &dir, CleanReport &rep,
                     failures.push_back(std::make_pair(full, L"文件被占用或无权限"));
             }
         }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    }
 }
 
 /* --------------------------------------------------------------- 分类定义 */
@@ -508,7 +593,7 @@ std::vector<CleanCategory> BuildCatalog(void)
     /* 3. 回收站 */
     c.id = L"recycle-bin";
     c.name = L"回收站";
-    c.desc = L"已删除但仍占用磁盘空间的文件，清空后无法恢复。";
+    c.desc = L"已删除但仍占用磁盘空间的文件，清空后无法恢复。清空会逐盘处理各本地盘与可移动盘。";
     c.risk = RISK_MEDIUM; c.safe = false; c.admin = false;
     c.requiresAdmin = false;
     c.targets.clear();
@@ -597,12 +682,15 @@ std::vector<CleanCategory> BuildCatalog(void)
     /* 9. 旧版 Windows 安装 */
     c.id = L"windows-old";
     c.name = L"旧版 Windows 安装";
-    c.desc = L"系统升级后保留的上一版系统目录，删除后无法回滚到旧版本。";
+    c.desc = L"系统升级后保留的上一版系统目录，删除后无法回滚到旧版本；清理时先接管权限再删，耗时较长。";
     c.risk = RISK_HIGH; c.safe = false; c.admin = true;
     c.requiresAdmin = true;
     c.targets.clear();
-    c.targets.push_back(MakeDirTarget(L"Windows.old",
-                                      JoinPath(SysRoot(), L"..\\Windows.old"), true));
+    {
+        CleanTarget t = MakeDirTarget(L"Windows.old", JoinPath(SysRoot(), L"..\\Windows.old"), true);
+        t.kind = TK_WINOLD;
+        c.targets.push_back(t);
+    }
     cats.push_back(c);
 
     /* 5. 浏览器缓存（动态展开） */
@@ -733,6 +821,12 @@ static void MeasureTarget(CleanTarget &t)
         return;
     }
 
+    /* 用户临时目录：TEMP 被改到盘根、项目目录等非常规位置时整项跳过，宁可不清理也不整棵误删 */
+    if (!t.path.empty() && LowerCase(t.path) == LowerCase(UserTemp()) && !TempDirLooksSane(t.path)) {
+        t.note = L"TEMP 指向非常规目录，已跳过以防误删";
+        return;
+    }
+
     if (t.path.empty() || IsProtectedPath(t.path) || !PathIsDir(t.path)) return;
 
     t.exists = true;
@@ -772,7 +866,8 @@ static void AggregateCategory(CleanCategory &def)
 {
     int i;
     i64 totalSize = 0, totalFiles = 0;
-    bool anyAdmin = false, avail = false, truncated = false;
+    /* 保留分类定义里的“需管理员”属性：目标不存在时也不能把系统级分类降级成普通项 */
+    bool anyAdmin = def.requiresAdmin, avail = false, truncated = false;
 
     for (i = 0; i < (int)def.targets.size(); i++) {
         const CleanTarget &t = def.targets[i];
@@ -790,24 +885,66 @@ static void AggregateCategory(CleanCategory &def)
     def.truncated = truncated;
 }
 
+/* 隐藏运行外部工具并等待结束（takeown / icacls 用），返回是否正常退出且退出码为 0 */
+static bool RunHiddenWait(const std::wstring &exe, const std::wstring &args, DWORD timeoutMs)
+{
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    DWORD w, code = 1;
+
+    if (exe.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    buf.push_back(0);
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(exe.c_str(), &buf[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return false;
+    w = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return w == WAIT_OBJECT_0 && code == 0;
+}
+
+/* Windows.old 里大量文件属主是 TrustedInstaller，直接删会大面积失败并留下半残目录：
+   先用系统自带 takeown 接管所有权、icacls 给 Administrators 完全控制，再交给 DeleteTree */
+static void PrepareWinOldAcl(const std::wstring &dir)
+{
+    std::wstring sys = SysRoot() + L"\\System32\\";
+    RunHiddenWait(sys + L"takeown.exe", L"/F \"" + dir + L"\" /A /R /D Y", 600000);
+    if (g_cancelRequest) return;
+    RunHiddenWait(sys + L"icacls.exe", L"\"" + dir + L"\" /grant *S-1-5-32-544:F /T /C /Q", 600000);
+}
+
 /* --------------------------------------------------------------- 干净清理 */
 static void CleanOneTarget(CleanTarget &t, CleanReport &rep)
 {
     if (t.admin && !g_admin) { rep.note = L"需要管理员权限，已跳过"; return; }
     if (ExcludeHit(t.path)) { rep.note = L"在排除名单中，已跳过"; return; }
+    if (t.kind != TK_RECYCLE && !t.path.empty() &&
+        LowerCase(t.path) == LowerCase(UserTemp()) && !TempDirLooksSane(t.path)) {
+        rep.note = L"TEMP 指向非常规目录，已跳过以防误删";
+        return;
+    }
 
     if (t.kind == TK_RECYCLE) {
         i64 before = 0, after = 0;
         std::wstring err;
         MeasureRecycle(before);
-        if (!EmptyRecycle(err)) {
-            rep.failed++;
-            if (rep.failures.size() < 60) rep.failures.push_back(std::make_pair(L"回收站", err));
-            rep.note = L"回收站未能完全清空";
-            return;
+        {
+            bool allOk = EmptyRecycle(err);
+            MeasureRecycle(after);
+            /* 部分盘失败时已完成盘释放的空间照样计入，不能把它吞掉 */
+            if (before > after) rep.freed += before - after;
+            if (!allOk) {
+                rep.failed++;
+                if (rep.failures.size() < 60) rep.failures.push_back(std::make_pair(L"回收站", err));
+                rep.note = L"回收站未能完全清空";
+            }
         }
-        MeasureRecycle(after);
-        if (before > after) { rep.freed += before - after; }
         return;
     }
 
@@ -829,6 +966,16 @@ static void CleanOneTarget(CleanTarget &t, CleanReport &rep)
     }
 
     if (!PathIsDir(t.path) || IsProtectedPath(t.path)) { rep.note = L"目录不存在"; return; }
+
+    if (t.kind == TK_WINOLD) {
+        if (!g_admin) { rep.note = L"需要管理员权限，已跳过"; return; }
+        PrepareWinOldAcl(t.path);
+        if (g_cancelRequest) { rep.note = L"已取消，未清理完"; return; }
+        DeleteTree(t.path, rep, rep.failures);
+        if (rep.failed > 0 && rep.note.empty())
+            rep.note = L"部分文件被占用或无权限，可改用系统「磁盘清理」处理 Windows.old";
+        return;
+    }
 
     if (t.kind == TK_FILES || t.kind == TK_FILEANY) {
         WIN32_FIND_DATAW fd;
@@ -858,6 +1005,7 @@ static void CleanOneTarget(CleanTarget &t, CleanReport &rep)
             }
 
             full = JoinPath(t.path, name);
+            if (ExcludeHit(full)) continue;     /* 排除名单命中的单个文件保留 */
             {
                 i64 sz = (i64)fd.nFileSizeLow + ((i64)fd.nFileSizeHigh << 32);
                 SetFileAttributesW(FsPath(full).c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -874,7 +1022,7 @@ static void CleanOneTarget(CleanTarget &t, CleanReport &rep)
     }
 
     DeleteTree(t.path, rep, rep.failures);
-    if (rep.failed > 0 && rep.note.empty()) rep.note = L"部分文件被占用或无权限，已跳过";
+    if (rep.failed > 0 && rep.note.empty()) rep.note = L"部分文件被占用或无权限，已跳过（重启后可再试）";
 }
 
 /* ---------------------------------------------------------- 指定清除：映射 */
@@ -1023,22 +1171,38 @@ static bool JsonValue(const std::wstring &t, size_t &i, JVal &v, int depth)
 
 static bool ReadFileUtf8(const std::wstring &path, std::wstring &out)
 {
-    HANDLE h = CreateFileW(FsPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+    /* 共享读写删：编辑器/记事本正打开文件保存时也能读到，不会因为独占而失败 */
+    HANDLE h = CreateFileW(FsPath(path).c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     std::string bytes;
+    bool ok = true;
+    out.clear();
     if (h == INVALID_HANDLE_VALUE) return false;
     {
         char buf[8192];
         DWORD got = 0;
-        while (ReadFile(h, buf, sizeof(buf), &got, NULL) && got > 0)
+        for (;;) {
+            BOOL r = ReadFile(h, buf, sizeof(buf), &got, NULL);
+            if (!r) { ok = false; break; }          /* 读失败不能把半截内容当完整文件 */
+            if (got == 0) break;
             bytes.append(buf, got);
+        }
     }
     CloseHandle(h);
+    if (!ok) return false;
     if (bytes.size() >= 3 && (BYTE)bytes[0] == 0xEF && (BYTE)bytes[1] == 0xBB && (BYTE)bytes[2] == 0xBF)
         bytes.erase(0, 3);
     {
-        int need = MultiByteToWideChar(CP_UTF8, 0, bytes.c_str(), (int)bytes.size(), NULL, 0);
-        out.resize(need);
+        int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.c_str(), (int)bytes.size(), NULL, 0);
+        if (need <= 0 && !bytes.empty()) {
+            /* 不是合法 UTF-8（比如被另存成 ANSI/GBK）：退回系统代码页再试，别静默变成空文本让名单/映射整体失效 */
+            need = MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)bytes.size(), NULL, 0);
+            out.resize(need > 0 ? need : 0);
+            if (need > 0) MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)bytes.size(), out.data(), need);
+            return true;
+        }
+        out.resize(need > 0 ? need : 0);
         if (need > 0)
             MultiByteToWideChar(CP_UTF8, 0, bytes.c_str(), (int)bytes.size(), out.data(), need);
     }
@@ -1052,6 +1216,7 @@ static CRITICAL_SECTION g_exclLock;
 static INIT_ONCE g_exclOnce = INIT_ONCE_STATIC_INIT;
 static std::vector<std::wstring> g_exclList;
 static std::wstring g_exclStamp;
+static DWORD g_exclLastTick = 0;
 
 static BOOL CALLBACK ExclInit(PINIT_ONCE, PVOID, PVOID *)
 {
@@ -1099,6 +1264,12 @@ static void ExcludeRefresh(void)
     std::wstring f = ExcludeFile();
     WIN32_FILE_ATTRIBUTE_DATA fad;
     std::wstring stamp;
+    DWORD now = GetTickCount();
+
+    /* 逐文件判排除时每次都去 stat 太贵：400ms 内复用上次读取结果，
+       用户改完 exclude.txt 最多 0.4 秒后生效 */
+    if (g_exclLastTick && (DWORD)(now - g_exclLastTick) < 400u) return;
+    g_exclLastTick = now;
 
     if (f.empty() || !GetFileAttributesExW(FsPath(f).c_str(), GetFileExInfoStandard, &fad)) {
         g_exclList.clear();
@@ -1109,13 +1280,14 @@ static void ExcludeRefresh(void)
             std::to_wstring((i64)fad.ftLastWriteTime.dwHighDateTime) + L"/" +
             std::to_wstring((i64)fad.nFileSizeLow);
     if (stamp == g_exclStamp) return;
-    g_exclStamp = stamp;
-    g_exclList.clear();
-
     {
+        /* 先解析到临时列表，读成功才替换现有名单；
+           编辑器保存瞬间（文件被截空）或读取失败时保留上一次有效的排除项，绝不清空 */
+        std::vector<std::wstring> tmpList;
         std::wstring text;
         size_t start = 0, len;
         if (!ReadFileUtf8(f, text)) return;
+
         while (start < text.size()) {
             size_t nl = text.find(L'\n', start);
             if (nl == std::wstring::npos) nl = text.size();
@@ -1135,8 +1307,10 @@ static void ExcludeRefresh(void)
             line = LowerCase(line);
             while (!line.empty() && line[line.size() - 1] == L'\\' && line.size() > 3)
                 line.erase(line.size() - 1);
-            g_exclList.push_back(line);
+            tmpList.push_back(line);
         }
+        g_exclList.swap(tmpList);
+        g_exclStamp = stamp;
     }
 }
 
@@ -1210,73 +1384,64 @@ static std::wstring DirMapPath(void)
     return JoinPath(dir, L"data\\dir-map.json");
 }
 
-static void LoadDirMapRaw(DirMap &map, const std::wstring &file)
+static MapEntry ParseMapEntry(const JVal &meta, const std::wstring &name)
+{
+    MapEntry me;
+    me.mapped = true;
+    if (meta.type == JVal::OBJ) {
+        const JVal *v;
+        if ((v = meta.Get(L"name")) && v->type == JVal::STR) me.display = v->s;
+        if ((v = meta.Get(L"description")) && v->type == JVal::STR) me.desc = v->s;
+        if ((v = meta.Get(L"category")) && v->type == JVal::STR) me.category = v->s;
+        if ((v = meta.Get(L"type")) && v->type == JVal::STR) me.type = v->s;
+        if ((v = meta.Get(L"reason")) && v->type == JVal::STR) me.reason = v->s;
+        if ((v = meta.Get(L"risk")) && v->type == JVal::STR) me.risk = v->s;
+        if ((v = meta.Get(L"advice")) && v->type == JVal::STR) {
+            if (v->s == L"safe") me.advice = ADV_SAFE;
+            else if (v->s == L"avoid") me.advice = ADV_AVOID;
+            else me.advice = ADV_CAUTION;
+        }
+    }
+    if (me.display.empty()) me.display = name;
+    return me;
+}
+
+/* 成功解析返回 true；读不到或 JSON 损坏返回 false（调用方据此保留上一份有效映射） */
+static bool LoadDirMapRaw(DirMap &map, const std::wstring &file)
 {
     JVal root;
     std::wstring text;
     map.file = file;
-    if (!ReadFileUtf8(file, text)) return;
+    if (!ReadFileUtf8(file, text)) return false;
     {
         size_t i = 0;
-        if (!JsonValue(text, i, root, 0) || root.type != JVal::OBJ) return;
+        if (!JsonValue(text, i, root, 0) || root.type != JVal::OBJ) return false;
     }
     {
         const JVal *entries = root.Get(L"entries");
         if (entries && entries->type == JVal::OBJ) {
+            /* 新结构：entries[scope][name] = {...}；旧结构（扁平、直接挂 home 条目）也兼容 */
+            bool scoped = false;
             for (size_t s = 0; s < entries->obj.size(); s++) {
-                int slot = ScopeSlot(entries->obj[s].first);
-                const JVal &scopeObj = entries->obj[s].second;
-                if (slot < 0 || scopeObj.type != JVal::OBJ) continue;
-                for (size_t e = 0; e < scopeObj.obj.size(); e++) {
-                    const std::wstring &name = scopeObj.obj[e].first;
-                    const JVal &meta = scopeObj.obj[e].second;
-                    MapEntry me;
-                    me.mapped = true;
-                    if (meta.type == JVal::OBJ) {
-                        const JVal *v;
-                        if ((v = meta.Get(L"name")) && v->type == JVal::STR) me.display = v->s;
-                        if ((v = meta.Get(L"description")) && v->type == JVal::STR) me.desc = v->s;
-                        if ((v = meta.Get(L"category")) && v->type == JVal::STR) me.category = v->s;
-                        if ((v = meta.Get(L"type")) && v->type == JVal::STR) me.type = v->s;
-                        if ((v = meta.Get(L"reason")) && v->type == JVal::STR) me.reason = v->s;
-                        if ((v = meta.Get(L"risk")) && v->type == JVal::STR) me.risk = v->s;
-                        if ((v = meta.Get(L"advice")) && v->type == JVal::STR) {
-                            if (v->s == L"safe") me.advice = ADV_SAFE;
-                            else if (v->s == L"avoid") me.advice = ADV_AVOID;
-                            else me.advice = ADV_CAUTION;
-                        }
-                    }
-                    if (me.display.empty()) me.display = name;
-                    map.entries[slot][name] = me;
+                if (ScopeSlot(entries->obj[s].first) >= 0 && entries->obj[s].second.type == JVal::OBJ) {
+                    scoped = true;
+                    break;
                 }
             }
-        }
-        /* 旧结构：entries 直接是 home */
-        if (!entries) {
-            const JVal *flat = root.Get(L"entries");
-            if (flat && flat->type == JVal::OBJ) {
-                for (size_t e = 0; e < flat->obj.size(); e++) {
-                    const std::wstring &name = flat->obj[e].first;
-                    const JVal &meta = flat->obj[e].second;
-                    MapEntry me;
-                    me.mapped = true;
-                    if (meta.type == JVal::OBJ) {
-                        const JVal *v;
-                        if ((v = meta.Get(L"name")) && v->type == JVal::STR) me.display = v->s;
-                        if ((v = meta.Get(L"description")) && v->type == JVal::STR) me.desc = v->s;
-                        if ((v = meta.Get(L"category")) && v->type == JVal::STR) me.category = v->s;
-                        if ((v = meta.Get(L"type")) && v->type == JVal::STR) me.type = v->s;
-                        if ((v = meta.Get(L"reason")) && v->type == JVal::STR) me.reason = v->s;
-                        if ((v = meta.Get(L"risk")) && v->type == JVal::STR) me.risk = v->s;
-                        if ((v = meta.Get(L"advice")) && v->type == JVal::STR) {
-                            if (v->s == L"safe") me.advice = ADV_SAFE;
-                            else if (v->s == L"avoid") me.advice = ADV_AVOID;
-                            else me.advice = ADV_CAUTION;
-                        }
-                    }
-                    if (me.display.empty()) me.display = name;
-                    map.entries[0][name] = me;
+            if (scoped) {
+                for (size_t s = 0; s < entries->obj.size(); s++) {
+                    int slot = ScopeSlot(entries->obj[s].first);
+                    const JVal &scopeObj = entries->obj[s].second;
+                    if (slot < 0 || scopeObj.type != JVal::OBJ) continue;
+                    for (size_t e = 0; e < scopeObj.obj.size(); e++)
+                        map.entries[slot][scopeObj.obj[e].first] =
+                            ParseMapEntry(scopeObj.obj[e].second, scopeObj.obj[e].first);
                 }
+            } else {
+                /* 旧结构兜底：原代码的 if (!entries) 分支永远进不去，是死代码，这里改正 */
+                for (size_t e = 0; e < entries->obj.size(); e++)
+                    map.entries[0][entries->obj[e].first] =
+                        ParseMapEntry(entries->obj[e].second, entries->obj[e].first);
             }
         }
     }
@@ -1290,6 +1455,7 @@ static void LoadDirMapRaw(DirMap &map, const std::wstring &file)
             }
         }
     }
+    return true;
 }
 
 /* 映射表进程内缓存：文件没变就不重复解析（136 KB JSON 解析一次约几十毫秒） */
@@ -1323,13 +1489,20 @@ static void LoadDirMap(DirMap &map)
             fresh = TRUE;    /* 文件读不到但之前成功加载过，沿用缓存 */
     }
     if (!fresh) {
-        g_mapCache = DirMap();
-        LoadDirMapRaw(g_mapCache, file);
-        g_mapLoaded = true;
-        g_mapFile = file;
-        ZeroMemory(&g_mapTime, sizeof(g_mapTime));
-        if (GetFileAttributesExW(FsPath(file).c_str(), GetFileExInfoStandard, &fad))
-            g_mapTime = fad.ftLastWriteTime;
+        DirMap tmp;
+        if (LoadDirMapRaw(tmp, file)) {
+            g_mapCache = tmp;
+            g_mapLoaded = true;
+            g_mapFile = file;
+            ZeroMemory(&g_mapTime, sizeof(g_mapTime));
+            if (GetFileAttributesExW(FsPath(file).c_str(), GetFileExInfoStandard, &fad))
+                g_mapTime = fad.ftLastWriteTime;
+        } else if (!g_mapLoaded) {
+            /* 从未成功加载过：先拿空表顶着，但不记时间戳，下次调用继续重试，文件修好自动恢复；
+               已有旧缓存时保留旧缓存，不被坏文件/半截文件清空 */
+            g_mapCache = tmp;
+            g_mapFile = file;
+        }
     }
     map = g_mapCache;
     LeaveCriticalSection(&g_mapCs);
@@ -1517,6 +1690,51 @@ static unsigned __stdcall ScanThread(void *param)
     return 0;
 }
 
+/* ---- 清理 Windows 更新缓存前临时停 Windows Update 服务，清完再拉起 ---- */
+static bool StopServiceForCleanup(const wchar_t *name, bool *wasRunning)
+{
+    SC_HANDLE scm, svc;
+    SERVICE_STATUS ss;
+    bool stopped = false;
+
+    *wasRunning = false;
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    svc = OpenServiceW(scm, name, SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_START);
+    if (svc) {
+        ZeroMemory(&ss, sizeof(ss));
+        if (QueryServiceStatus(svc, &ss)) {
+            if (ss.dwCurrentState == SERVICE_RUNNING || ss.dwCurrentState == SERVICE_START_PENDING) {
+                *wasRunning = true;
+                if (ss.dwCurrentState == SERVICE_RUNNING)
+                    ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+                for (int i = 0; i < 80; i++) {          /* 最多等 8 秒 */
+                    Sleep(100);
+                    ZeroMemory(&ss, sizeof(ss));
+                    if (!QueryServiceStatus(svc, &ss)) break;
+                    if (ss.dwCurrentState == SERVICE_STOPPED) { stopped = true; break; }
+                }
+            } else {
+                stopped = true;
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return stopped;
+}
+
+static void RestoreServiceAfterCleanup(const wchar_t *name, bool wasRunning)
+{
+    SC_HANDLE scm, svc;
+    if (!wasRunning) return;
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    svc = OpenServiceW(scm, name, SERVICE_START);
+    if (svc) { StartServiceW(svc, 0, NULL); CloseServiceHandle(svc); }
+    CloseServiceHandle(scm);
+}
+
 struct CleanCtx {
     HWND hwnd;
     std::vector<int> ids;
@@ -1550,21 +1768,29 @@ static unsigned __stdcall CleanThread(void *param)
         rep.files = 0;
         rep.failed = 0;
 
-        for (i = 0; i < (int)def.targets.size(); i++) {
-            CleanReport one;
-            if (g_cancelRequest) break;
-            one.name = def.targets[i].label;
-            one.freed = 0; one.files = 0; one.failed = 0;
-            CleanOneTarget(def.targets[i], one);
-            rep.freed += one.freed;
-            rep.files += one.files;
-            rep.failed += one.failed;
-            if (!one.note.empty()) {
-                if (!rep.note.empty()) rep.note += L"；";
-                rep.note += one.name + L"：" + one.note;
+        {
+            bool wuWasRunning = false, wuStopped = false;
+            if (def.id == L"windows-update" && g_admin)
+                wuStopped = StopServiceForCleanup(L"wuauserv", &wuWasRunning);
+
+            for (i = 0; i < (int)def.targets.size(); i++) {
+                CleanReport one;
+                if (g_cancelRequest) break;
+                one.name = def.targets[i].label;
+                one.freed = 0; one.files = 0; one.failed = 0;
+                CleanOneTarget(def.targets[i], one);
+                rep.freed += one.freed;
+                rep.files += one.files;
+                rep.failed += one.failed;
+                if (!one.note.empty()) {
+                    if (!rep.note.empty()) rep.note += L"；";
+                    rep.note += one.name + L"：" + one.note;
+                }
+                for (size_t f = 0; f < one.failures.size() && rep.failures.size() < 60; f++)
+                    rep.failures.push_back(one.failures[f]);
             }
-            for (size_t f = 0; f < one.failures.size() && rep.failures.size() < 60; f++)
-                rep.failures.push_back(one.failures[f]);
+
+            if (wuStopped) RestoreServiceAfterCleanup(L"wuauserv", wuWasRunning);
         }
 
         pack->result.freed += rep.freed;
@@ -1712,6 +1938,12 @@ static unsigned __stdcall TargetThread(void *param)
                 } else {
                     e.risk = RK_NORMAL;
                 }
+                if (meta && meta->category == L"聚合目录" && meta->advice != ADV_SAFE) {
+                    /* 聚合/系统目录（如 Roaming\Microsoft、Local\Google、Roaming\Tencent）里面混着配置与登录数据，
+                       不允许整目录移走，只能自行进里面挑缓存子目录处理 */
+                    e.advice = ADV_AVOID;
+                    if (e.reason.empty()) e.reason = L"聚合/系统目录，可能含配置与登录数据，禁止整目录清理";
+                }
                 e.blocked = (e.risk == RK_PROTECTED || e.risk == RK_SENSITIVE || e.advice == ADV_AVOID);
                 if (e.risk == RK_PROTECTED) e.blocked = true;
             }
@@ -1789,9 +2021,16 @@ static bool RecycleItem(const std::wstring &full, std::wstring &err)
 
     hr = CoCreateInstance(CLSID_FileOperation, NULL, CLSCTX_ALL, IID_PPV_ARGS(&op));
     if (SUCCEEDED(hr) && op) {
-        hr = op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
-        if (SUCCEEDED(hr))
-            hr = SHCreateItemFromParsingName(full.c_str(), NULL, IID_PPV_ARGS(&item));
+        /* FOF_WANTNUKEWARNING：回收站放不下/被关闭/可移动盘时系统会改为永久删除，此时强制弹系统确认，
+           避免静默销毁。它的优先级高于 FOF_NOCONFIRMATION，只有真要永久删除时才会出现。 */
+        hr = op->SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI |
+                                   FOF_WANTNUKEWARNING);
+        if (SUCCEEDED(hr)) {
+            std::wstring sp = FsPath(full);     /* >=248 字符补 \\?\ 前缀 */
+            hr = SHCreateItemFromParsingName(sp.c_str(), NULL, IID_PPV_ARGS(&item));
+            if (FAILED(hr) && sp != full)
+                hr = SHCreateItemFromParsingName(full.c_str(), NULL, IID_PPV_ARGS(&item));
+        }
         if (SUCCEEDED(hr) && item) hr = op->DeleteItem(item, NULL);
         if (SUCCEEDED(hr)) hr = op->PerformOperations();
         if (SUCCEEDED(hr)) {
@@ -1815,13 +2054,46 @@ static bool RecycleItem(const std::wstring &full, std::wstring &err)
         ZeroMemory(&sop, sizeof(sop));
         sop.wFunc = FO_DELETE;
         sop.pFrom = doubleNull.c_str();
-        sop.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        sop.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
         if (SHFileOperationW(&sop) == 0 && !sop.fAnyOperationsAborted) return true;
     }
     {
         wchar_t buf[96];
         swprintf(buf, 96, L"移入回收站失败（0x%08X）", (unsigned)hr);
         err = buf;
+    }
+    return false;
+}
+
+/* 工作线程侧再次校验：保护名单、用户排除名单、映射表风险等级（与界面 blocked 规则一致）。
+   防止界面选择残留、或扫描后 exclude.txt / 映射表变化时，把不该动的目录挪进回收站。 */
+static bool TrashRejected(const DirMap &map, const std::map<std::wstring, std::wstring> &protNames,
+                          const std::wstring &scope, const std::wstring &name, const std::wstring &full,
+                          std::wstring &why)
+{
+    std::wstring lower = LowerCase(name);
+    std::map<std::wstring, std::wstring>::const_iterator pit = protNames.find(lower);
+    if (pit != protNames.end()) {
+        why = pit->second.empty() ? L"受保护目录，禁止清理" : pit->second;
+        return true;
+    }
+    if (lower.compare(0, 7, L"onedrive") == 0) { why = L"OneDrive 目录，禁止清理"; return true; }
+    if (ExcludeHit(full)) { why = L"在排除名单中，不会被清理"; return true; }
+
+    {
+        int slot = ScopeSlot(scope);
+        if (slot >= 0) {
+            const std::map<std::wstring, MapEntry> &m = map.entries[slot];
+            std::map<std::wstring, MapEntry>::const_iterator it = m.find(name);
+            if (it != m.end()) {
+                const MapEntry &me = it->second;
+                if (me.advice == ADV_AVOID || me.risk == L"sensitive" ||
+                    (me.category == L"聚合目录" && me.advice != ADV_SAFE)) {
+                    why = L"该目录风险等级不允许整目录清理";
+                    return true;
+                }
+            }
+        }
     }
     return false;
 }
@@ -1865,10 +2137,10 @@ static unsigned __stdcall TrashThread(void *param)
         }
         full = JoinPath(base, name);
         {
-            std::wstring lower = LowerCase(name);
-            if (protNames.find(lower) != protNames.end() || lower.compare(0, 7, L"onedrive") == 0) {
+            std::wstring why;
+            if (TrashRejected(map, protNames, ctx->scope, name, full, why)) {
                 res->failed++;
-                res->failures.push_back(std::make_pair(name, L"受保护目录，禁止清理"));
+                res->failures.push_back(std::make_pair(name, why.empty() ? L"受保护目录，禁止清理" : why));
                 continue;
             }
         }
@@ -1938,6 +2210,8 @@ void ElevateToAdmin(HWND hwnd)
     ZeroMemory(&sei, sizeof(sei));
     sei.cbSize = sizeof(sei);
     sei.lpVerb = L"runas";
+    /* 新进程带 --elevated 标记：main 里的单实例检查对它放行，避免新旧进程抢互斥体导致提权后没有任何窗口 */
+    sei.lpParameters = L"--elevated";
     sei.lpFile = exe;
     sei.nShow = SW_SHOWNORMAL;
     if (ShellExecuteExW(&sei)) {
@@ -1959,52 +2233,62 @@ void OpenRecycleBin(void)
     ShellExecuteW(NULL, L"open", L"shell:RecycleBinFolder", NULL, NULL, SW_SHOWNORMAL);
 }
 
-/* _beginthreadex 返回的句柄交给 WaitWorkerDone 统一关闭，关窗时才等得到线程退出 */
+/* 一次只允许一个后台任务：已有任务时拒绝启动（返回 NULL），调用方负责把忙碌标志复位。
+   句柄由完成消息的处理端 WorkerJoin() 统一等待并关闭，新任务不会再顶掉旧句柄；
+   g_cancelRequest 也不会在旧任务还在跑时被重置。 */
 static HANDLE SpawnWorker(unsigned (__stdcall *fn)(void *), void *ctx)
 {
-    HANDLE h, old;
+    HANDLE h;
+    if (g_workerThread) return NULL;
     InterlockedExchange(&g_cancelRequest, 0);
     h = (HANDLE)_beginthreadex(NULL, 0, fn, ctx, 0, NULL);
     if (!h) return NULL;
-    /* 理论上不会并发起两个后台任务；真出现就把旧句柄关掉，避免堆积 */
-    old = (HANDLE)InterlockedExchangePointer((PVOID *)&g_workerThread, h);
-    if (old && old != h) CloseHandle(old);
+    InterlockedExchangePointer((PVOID *)&g_workerThread, h);
     return h;
 }
 
-void StartScan(HWND hwnd)
+void InvalidateMeasureCache(void)
 {
-    StartScanSubset(hwnd, std::vector<int>());
+    DropMeasureCache(L"");
 }
 
-void StartScanSubset(HWND hwnd, const std::vector<int> &ids)
+bool StartScan(HWND hwnd)
+{
+    return StartScanSubset(hwnd, std::vector<int>());
+}
+
+bool StartScanSubset(HWND hwnd, const std::vector<int> &ids)
 {
     ScanCtx *ctx = new ScanCtx();
     ctx->hwnd = hwnd;
     ctx->ids = ids;
-    if (!SpawnWorker(ScanThread, ctx)) delete ctx;
+    if (!SpawnWorker(ScanThread, ctx)) { delete ctx; return false; }
+    return true;
 }
 
-void StartClean(HWND hwnd, const std::vector<int> &ids)
+bool StartClean(HWND hwnd, const std::vector<int> &ids)
 {
     CleanCtx *ctx = new CleanCtx();
     ctx->hwnd = hwnd;
     ctx->ids = ids;
-    if (!SpawnWorker(CleanThread, ctx)) delete ctx;
+    if (!SpawnWorker(CleanThread, ctx)) { delete ctx; return false; }
+    return true;
 }
 
-void StartTargetScan(HWND hwnd)
+bool StartTargetScan(HWND hwnd)
 {
     TargetCtx *ctx = new TargetCtx();
     ctx->hwnd = hwnd;
-    if (!SpawnWorker(TargetThread, ctx)) delete ctx;
+    if (!SpawnWorker(TargetThread, ctx)) { delete ctx; return false; }
+    return true;
 }
 
-void StartTrash(HWND hwnd, const std::wstring &scope, const std::vector<std::wstring> &names)
+bool StartTrash(HWND hwnd, const std::wstring &scope, const std::vector<std::wstring> &names)
 {
     TrashCtx *ctx = new TrashCtx();
     ctx->hwnd = hwnd;
     ctx->scope = scope;
     ctx->names = names;
-    if (!SpawnWorker(TrashThread, ctx)) delete ctx;
+    if (!SpawnWorker(TrashThread, ctx)) { delete ctx; return false; }
+    return true;
 }
