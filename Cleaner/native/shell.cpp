@@ -423,7 +423,9 @@ void Paint(HWND hwnd)
         static DWORD last = 0;
         DWORD now = GetTickCount();
         float t;
-        if (g_themeT <= 0) last = now;              /* 新一次过渡，重置计时起点 */
+        /* 新一次过渡：起点回拨一帧，首帧就能推进；不能把 last 设成 now，
+           否则每帧算出的时间差都是 0，进度永远停在 0，换肤看起来毫无反应 */
+        if (g_themeT <= 0) last = now - 16;
         else if (last == 0) last = now - 16;
         g_themeT += (int)((now - last) * 1000 / 240);
         if (g_themeT > 1000) g_themeT = 1000;
