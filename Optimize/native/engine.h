@@ -34,12 +34,13 @@ enum ConfirmKind {
 };
 
 struct ItemDef {
-    const wchar_t *group;     /* 分组标题（同一 group 连续排列即为一组） */
-    const wchar_t *title;     /* 开关名称 */
-    const wchar_t *desc;      /* 简短说明 */
-    int confirm;              /* ConfirmKind：执行前是否需要危险确认 */
+    const wchar_t *group;     /* 分组标题（group 为 nullptr 表示不在列表显示，仅保留给右侧按钮调用） */
+    const wchar_t *title;     /* 功能名称（中性名词，不带「关闭/禁用」等动词） */
+    const wchar_t *desc;      /* 开 / 关分别代表什么 */
+    bool invert;              /* true：开关显示「功能本身」——开 = 功能启用，关 = 执行优化把它关掉 */
+    int confirm;              /* ConfirmKind：执行优化动作前是否需要危险确认 */
     bool adminOnly;
-    bool defaultOn;
+    bool needExplorerRestart; /* 该项开关生效是否需要重启资源管理器（用于日志提示） */
     bool configurable;        /* 右侧带「配置」按钮（预装应用清单） */
 };
 
@@ -110,7 +111,22 @@ struct BloatItem {
 extern const BloatItem BLOAT[];
 enum { BLOAT_COUNT = 20 };
 
-/* 执行一个优化项，成功返回 true；所有过程通过 logger 汇报 */
+/* 执行一个优化项（修改到优化状态），成功返回 true；所有过程通过 logger 汇报 */
 bool RunItem(int index, const Params &params);
+
+/* 开关式接口：
+   - RunItemEnable：首次开启前自动把要改的注册表值备份到 HKCU\Software\QingYan\Optimize\Backup\<项>，
+     再把该项改到优化状态并记录「已开启」标记；失败自动回滚备份
+   - RunItemDisable：从备份还原修改前的状态并清除标记
+   - IsItemApplied：查询某项当前是否处于已开启状态（用于重启窗口后恢复开关显示） */
+bool RunItemEnable(int index, const Params &params);
+bool RunItemDisable(int index, const Params &params);
+bool IsItemApplied(int index);
+
+/* 读取系统当前真实状态：该项现在是否处于「已优化」状态（用于启动时显示开关位置） */
+bool DetectItemState(int index);
+
+/* 当前系统上该项是否适用（服务未安装、Win11 固定合并按钮等不适用项不在列表显示） */
+bool IsItemAvailable(int index);
 
 } /* namespace eng */

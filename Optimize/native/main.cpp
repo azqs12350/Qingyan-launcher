@@ -95,7 +95,7 @@ static HANDLE g_mutex = nullptr;      /* 单实例锁；提权重启前要主动
 enum {
     ID_NONE = 0,
     ID_MIN = 20, ID_MAX, ID_CLOSE,
-    ID_SEL_ALL = 100, ID_SEL_NONE, ID_RUN, ID_ELEVATE, ID_LOG_CLEAR,
+    ID_SEL_ALL = 100, ID_SEL_NONE, ID_RUN, ID_ELEVATE, ID_LOG_CLEAR, ID_RESTART_EXP,
     ID_ITEM_BASE = 200,
     ID_CFG_BASE = 260,
     ID_FIELD_BASE = 280,
@@ -775,6 +775,9 @@ struct FieldState {
 
 static FieldState g_field[FLD_COUNT];
 static int g_focusField = -1;
+static RECT g_fieldRect[FLD_COUNT];   /* 各参数下拉框当前屏幕位置（供展开菜单定位） */
+static int g_dropField = -1;          /* 当前展开的下拉框（FLD_*），-1 = 未展开 */
+static int g_dropHover = -1;          /* 下拉菜单里鼠标悬停的项 */
 
 static bool g_sel[eng::IT_COUNT];
 static bool g_bloatSel[eng::BLOAT_COUNT];
@@ -1021,8 +1024,8 @@ static void WriteRunReport()
     text += L"清砚 · 系统优化 — 一次性优化报告\r\n";
     text += FmtW(L"时间：%04d-%02d-%02d %02d:%02d:%02d\r\n", st.wYear, st.wMonth, st.wDay,
                  st.wHour, st.wMinute, st.wSecond);
-    text += std::wstring(L"权限：") + (g_isAdmin ? L"管理员\r\n" : L"普通用户（部分模块未生效）\r\n");
-    text += FmtW(L"结果：%d/%d 个模块执行成功\r\n", g_runOk, g_runTotal);
+    text += std::wstring(L"权限：") + (g_isAdmin ? L"管理员\r\n" : L"普通用户（部分优化项未生效）\r\n");
+    text += FmtW(L"结果：%d/%d 个优化项执行成功\r\n", g_runOk, g_runTotal);
     text += std::wstring(L"说明：本工具只适用于装机后跑一次；本次运行没有创建开机启动项或计划任务，")
             + L"确认结果后可直接删除程序目录。\r\n\r\n";
     text += L"──── 执行日志 ────\r\n";
@@ -1050,7 +1053,18 @@ static void WriteRunReport()
 
 static void InitState()
 {
-    for (int i = 0; i < eng::IT_COUNT; i++) g_sel[i] = eng::ITEMS[i].defaultOn;
+    /* 开关状态 = 系统此刻的真实状态：
+       - 普通项（invert=false）：开 = 已处于优化状态
+       - 反向项（invert=true） ：开 = 功能本身处于启用状态（如「任务栏聊天」「休眠」「防火墙」）
+    逐项读取注册表 / 服务 / 命令行结果判断，不依赖本工具是否记录过 */
+    for (int i = 0; i < eng::IT_COUNT; i++) {
+        if (!eng::ITEMS[i].group || i == eng::IT_APPS_UNINSTALL || i == eng::IT_LAST_RESTART_EXPLORER) {
+            g_sel[i] = false;
+            continue;
+        }
+        bool optimized = eng::DetectItemState(i);
+        g_sel[i] = eng::ITEMS[i].invert ? !optimized : optimized;
+    }
     for (int i = 0; i < eng::BLOAT_COUNT; i++) g_bloatSel[i] = true;
 
     g_field[FLD_DRIVE].text = L"D";
@@ -1252,31 +1266,32 @@ static void drawCheckbox(int x, int y, bool on, int id)
     hotAdd(id, expand(r, PX(6)));
 }
 
+/* 参数下拉框：左边显示当前值，右边画一个向下箭头；点击展开选项列表 */
 static void drawTextField(RECT r, int idx)
 {
-    DWORD edge = (g_focusField == idx) ? ARGB(200, R_OF(g_accent), G_OF(g_accent), B_OF(g_accent))
-                                       : g_th.line;
+    g_fieldRect[idx] = r;
+    DWORD edge = (g_dropField == idx)
+                     ? ARGB(220, R_OF(g_accent), G_OF(g_accent), B_OF(g_accent))
+                     : (g_hover == ID_FIELD_BASE + idx
+                            ? ARGB(120, 255, 255, 255) : g_th.line);
     rrFill(r, PX(9), g_th.field, g_th.field);
-    rrStroke(r, PX(9), 1, edge);
+    rrStroke(r, PX(9), (g_dropField == idx) ? 2 : 1, edge);
 
     int savedCl = g_cl, savedCt = g_ct, savedCr = g_cr, savedCb = g_cb;
     clipApply(r);
 
     RECT tx = r;
     tx.left += PX(9);
-    tx.right -= PX(6);
+    tx.right -= PX(20);
     txt(tx, g_field[idx].text.c_str(), g_th.text, fSmall, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
 
-    if (g_focusField == idx) {
-        HGDIOBJ old = SelectObject(g_dc, fSmall);
-        SIZE sz;
-        sz.cx = 0; sz.cy = 0;
-        GetTextExtentPoint32W(g_dc, g_field[idx].text.c_str(),
-                              (int)g_field[idx].text.size(), &sz);
-        SelectObject(g_dc, old);
-        int cx = tx.left + sz.cx + PX(1);
-        int cy = (r.top + r.bottom) / 2;
-        rectFill(cx, cy - PX(7), PX(1) + 1, PX(14), g_accent);
+    /* 右侧向下的小箭头 */
+    int ax = r.right - PX(12);
+    int ay = (r.top + r.bottom) / 2 - PX(2);
+    int arm = PX(4);
+    for (int i = 0; i < arm; i++) {
+        rectFill(ax - arm + i, ay + i, PX(1) + 1, PX(1) + 1, g_th.sub);
+        rectFill(ax + arm - i, ay + i, PX(1) + 1, PX(1) + 1, g_th.sub);
     }
 
     g_cl = savedCl; g_ct = savedCt; g_cr = savedCr; g_cb = savedCb;
@@ -1286,6 +1301,150 @@ static void drawTextField(RECT r, int idx)
         DeleteObject(rg);
     }
     hotAdd(ID_FIELD_BASE + idx, r);
+}
+
+/* 下拉列表的可选项（固定盘 / 常用页面文件大小 / 迁移目录） */
+static std::vector<std::wstring> FieldOptions(int idx)
+{
+    std::vector<std::wstring> v;
+    if (idx == FLD_DRIVE) {
+        wchar_t buf[512] = { 0 };
+        DWORD n = GetLogicalDriveStringsW(511, buf);
+        if (n) {
+            for (wchar_t *p = buf; *p; p += wcslen(p) + 1) {
+                if (GetDriveTypeW(p) == DRIVE_FIXED)
+                    v.push_back(std::wstring(1, (wchar_t)towupper(p[0])));
+            }
+        }
+    } else if (idx == FLD_INIT || idx == FLD_MAX) {
+        int init = _wtoi(g_field[FLD_INIT].text.c_str());
+        if (init <= 0) init = 4096;
+        static const int presets[] = { 512, 1024, 2048, 4096, 8192, 16384,
+                                       32768, 65536, 131072, 262144 };
+        for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
+            if (idx == FLD_MAX && presets[i] < init) continue;
+            v.push_back(std::to_wstring(presets[i]));
+        }
+    } else if (idx == FLD_TARGET) {
+        wchar_t buf[512] = { 0 };
+        DWORD n = GetLogicalDriveStringsW(511, buf);
+        if (n) {
+            for (wchar_t *p = buf; *p; p += wcslen(p) + 1) {
+                if (GetDriveTypeW(p) == DRIVE_FIXED)
+                    v.push_back(std::wstring(1, (wchar_t)towupper(p[0])) + L":\\用户文件夹");
+            }
+        }
+    }
+    /* 当前值不在选项里（比如之前手输或提权传进来的）就放最前面，避免选中项看不到 */
+    std::wstring cur = g_field[idx].text;
+    if (!cur.empty()) {
+        bool found = false;
+        for (size_t i = 0; i < v.size(); i++)
+            if (v[i] == cur) { found = true; break; }
+        if (!found) v.insert(v.begin(), cur);
+    }
+    return v;
+}
+
+/* 计算下拉菜单的位置：默认向下展开，下方空间不够时向上展开 */
+static void DropLayout(int field, RECT *list, int *rowH)
+{
+    std::vector<std::wstring> opts = FieldOptions(field);
+    int rh = PX(30);
+    RECT fr = g_fieldRect[field];
+    int w = fr.right - fr.left;
+    if (field == FLD_DRIVE && w < PX(70)) w = PX(70);
+    if (field == FLD_INIT || field == FLD_MAX) {
+        if (w < PX(96)) w = PX(96);
+    }
+    int h = (int)opts.size() * rh + PX(8);
+    int x = fr.left;
+    int y = fr.bottom + PX(4);
+    if (y + h > g_h - PX(6) && fr.top - PX(4) - h >= PX(6))
+        y = fr.top - PX(4) - h;
+    if (x + w > g_w - PX(8)) x = g_w - PX(8) - w;
+    if (x < PX(8)) x = PX(8);
+    *list = mkrect(x, y, x + w, y + h);
+    *rowH = rh;
+}
+
+static int DropHitTest(int x, int y, RECT *outList = nullptr, int *outRowH = nullptr)
+{
+    if (g_dropField < 0) return -1;
+    RECT lr;
+    int rh = 0;
+    DropLayout(g_dropField, &lr, &rh);
+    if (outList) *outList = lr;
+    if (outRowH) *outRowH = rh;
+    if (x < lr.left || x >= lr.right || y < lr.top + PX(4) || y >= lr.bottom - PX(4)) return -1;
+    int idx = (y - (lr.top + PX(4))) / rh;
+    std::vector<std::wstring> opts = FieldOptions(g_dropField);
+    if (idx < 0 || idx >= (int)opts.size()) return -1;
+    return idx;
+}
+
+static void OpenDrop(int field)
+{
+    g_dropField = field;
+    g_dropHover = -1;
+    g_focusField = -1;
+    if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
+}
+
+static void CloseDrop()
+{
+    if (g_dropField < 0) return;
+    g_dropField = -1;
+    g_dropHover = -1;
+    if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
+}
+
+static void ApplyDropChoice(int field, const std::wstring &val)
+{
+    if (field < 0 || field >= FLD_COUNT) return;
+    g_field[field].text = val;
+    if (field == FLD_INIT) {
+        /* 初始值调大超过最大值的，最大值自动跟上，避免出现非法区间 */
+        int init = _wtoi(g_field[FLD_INIT].text.c_str());
+        int maxv = _wtoi(g_field[FLD_MAX].text.c_str());
+        if (maxv < init) g_field[FLD_MAX].text = g_field[FLD_INIT].text;
+    }
+}
+
+/* 下拉菜单绘制：最后画，盖在卡片和按钮上面 */
+static void paintDropdown()
+{
+    if (g_dropField < 0) return;
+    std::vector<std::wstring> opts = FieldOptions(g_dropField);
+    if (opts.empty()) return;
+    RECT lr;
+    int rh = 0;
+    DropLayout(g_dropField, &lr, &rh);
+
+    /* 阴影 + 面板 */
+    rrFill(expand(lr, PX(2)), PX(12), ARGB(70, 0, 0, 0), ARGB(70, 0, 0, 0));
+    DWORD bg = ARGB(252, 30, 33, 43);
+    rrFill(lr, PX(10), bg, bg);
+    rrStroke(lr, PX(10), 1, ARGB(90, 255, 255, 255));
+
+    std::wstring cur = g_field[g_dropField].text;
+    for (size_t i = 0; i < opts.size(); i++) {
+        RECT row = mkrect(lr.left + PX(4), lr.top + PX(4) + (int)i * rh, lr.right - PX(4),
+                          lr.top + PX(4) + (int)(i + 1) * rh);
+        bool selected = (opts[i] == cur);
+        if ((int)i == g_dropHover) {
+            DWORD hv = ARGB(70, R_OF(g_accent), G_OF(g_accent), B_OF(g_accent));
+            rrFill(row, PX(6), hv, hv);
+        } else if (selected) {
+            DWORD sv = ARGB(40, R_OF(g_accent), G_OF(g_accent), B_OF(g_accent));
+            rrFill(row, PX(6), sv, sv);
+        }
+        RECT tx = row;
+        tx.left += PX(10);
+        tx.right -= PX(8);
+        txt(tx, opts[i].c_str(), (int)i == g_dropHover ? g_th.text : (selected ? g_th.text : g_th.sub),
+            selected ? fBold : fSmall, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    }
 }
 
 static void drawScrollThumb(RECT view, int contentH, int scroll)
@@ -1378,14 +1537,53 @@ static int g_modContentH = 0, g_modViewH = 0;
 static int ItemRowH(void) { return PX(54); }
 static int GroupRowH(void) { return PX(30); }
 
+/* 列表显示项：隐藏组为 nullptr 的项，以及当前系统不适用的项（服务未安装 / Win11 固定合并按钮） */
+static bool ItemVisible(int i)
+{
+    return i >= 0 && i < eng::IT_COUNT && eng::ITEMS[i].group != nullptr && eng::IsItemAvailable(i);
+}
+
+static int VisibleItemCount()
+{
+    int n = 0;
+    for (int i = 0; i < eng::IT_COUNT; i++)
+        if (ItemVisible(i)) n++;
+    return n;
+}
+
+/* 按分组归并后的显示顺序：同 group 的项排在一起（例如「显示文件扩展名」归到文件资源管理器组） */
+static const std::vector<int> &DisplayOrder()
+{
+    static std::vector<int> order;
+    if (!order.empty()) return order;
+    std::vector<std::wstring> groups;
+    for (int i = 0; i < eng::IT_COUNT; i++) {
+        if (!ItemVisible(i)) continue;
+        std::wstring g = eng::ITEMS[i].group;
+        bool found = false;
+        for (size_t k = 0; k < groups.size(); k++)
+            if (groups[k] == g) { found = true; break; }
+        if (!found) groups.push_back(g);
+    }
+    for (size_t k = 0; k < groups.size(); k++) {
+        for (int i = 0; i < eng::IT_COUNT; i++) {
+            if (!ItemVisible(i)) continue;
+            if (groups[k] == eng::ITEMS[i].group) order.push_back(i);
+        }
+    }
+    return order;
+}
+
 static int ModuleContentHeight(void)
 {
     int h = PX(4);
     const wchar_t *last = nullptr;
-    for (int i = 0; i < eng::IT_COUNT; i++) {
-        if (i == 0 || wcscmp(eng::ITEMS[i].group, last) != 0) {
+    const std::vector<int> &ord = DisplayOrder();
+    for (size_t k = 0; k < ord.size(); k++) {
+        const eng::ItemDef &it = eng::ITEMS[ord[k]];
+        if (k == 0 || wcscmp(it.group, last) != 0) {
             h += GroupRowH();
-            last = eng::ITEMS[i].group;
+            last = it.group;
         }
         h += ItemRowH();
     }
@@ -1418,7 +1616,7 @@ static void paintModuleCard()
 
     int enabled = 0;
     for (int i = 0; i < eng::IT_COUNT; i++)
-        if (g_sel[i]) enabled++;
+        if (ItemVisible(i) && g_sel[i]) enabled++;
 
     {
         RECT t = mkrect(card.left + PX(18), card.top + PX(10), card.left + PX(96),
@@ -1426,19 +1624,11 @@ static void paintModuleCard()
         txt(t, L"优化开关", g_th.text, fBold, DT_LEFT | DT_VCENTER);
     }
     {
-        RECT t = mkrect(card.left + PX(90), card.top + PX(12), card.right - PX(130),
+        RECT t = mkrect(card.left + PX(90), card.top + PX(12), card.right - PX(16),
                         card.top + PX(38));
-        txt(t, FmtW(L"已开启 %d / %d", enabled, (int)eng::IT_COUNT).c_str(), g_th.sub, fSmall,
-            DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        txt(t, FmtW(L"已开启 %d / %d · 拨动开关立即生效", enabled, VisibleItemCount()).c_str(),
+            g_th.sub, fSmall, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
     }
-
-    int bh = PX(26), bw = PX(50);
-    RECT allBtn = mkrect(card.right - PX(16) - bw, card.top + PX(11),
-                         card.right - PX(16), card.top + PX(11) + bh);
-    RECT noneBtn = mkrect(allBtn.left - PX(8) - bw, allBtn.top,
-                          allBtn.left - PX(8), allBtn.bottom);
-    drawGhostButton(noneBtn, L"清空", ID_SEL_NONE);
-    drawGhostButton(allBtn, L"全选", ID_SEL_ALL);
 
     RECT view = mkrect(card.left + PX(8), card.top + PX(44),
                        card.right - PX(8), card.bottom - PX(12));
@@ -1457,9 +1647,11 @@ static void paintModuleCard()
         int y = view.top + PX(2) - g_modScroll;
         const wchar_t *lastGroup = nullptr;
         int rowH = ItemRowH();
-        for (int i = 0; i < eng::IT_COUNT; i++) {
+        const std::vector<int> &ord = DisplayOrder();
+        for (size_t k = 0; k < ord.size(); k++) {
+            int i = ord[k];
             const eng::ItemDef &it = eng::ITEMS[i];
-            if (i == 0 || wcscmp(it.group, lastGroup) != 0) {
+            if (k == 0 || wcscmp(it.group, lastGroup) != 0) {
                 lastGroup = it.group;
                 int gh = GroupRowH();
                 if (y + gh >= view.top && y <= view.bottom) {
@@ -1596,16 +1788,24 @@ static void paintParamCard()
     }
 
     {
-        int elevH = PX(30), runH = PX(36);
-        int elevTop = card.bottom - PX(14) - elevH;
-        int runTop = elevTop - PX(8) - runH;
+        int runH = PX(36), restartH = PX(30);
+        int restartTop = card.bottom - PX(14) - restartH;
+        int runTop = restartTop - PX(8) - runH;
         RECT runBtn = mkrect(x, runTop, x + w, runTop + runH);
-        RECT elevBtn = mkrect(x, elevTop, x + w, elevTop + elevH);
 
-        drawAccentButton(runBtn, g_running ? L"执行中…"
-                                        : (g_hasRun ? L"再次执行" : L"一键执行"),
+        /* 原「一键执行」按钮现在只负责把上面填的虚拟内存位置/大小写入系统（单项立即生效） */
+        drawAccentButton(runBtn, g_running ? L"执行中…" : L"修改虚拟内存位置",
                          ID_RUN, !g_running);
-        if (!g_isAdmin) drawGhostButton(elevBtn, L"用管理员权限启动", ID_ELEVATE);
+        if (!g_isAdmin) {
+            int gap = PX(8), half = (w - gap) / 2;
+            RECT rb = mkrect(x, restartTop, x + half, restartTop + restartH);
+            RECT eb = mkrect(x + half + gap, restartTop, x + w, restartTop + restartH);
+            drawGhostButton(rb, L"重启资源管理器", ID_RESTART_EXP);
+            drawGhostButton(eb, L"管理员权限启动", ID_ELEVATE);
+        } else {
+            RECT rb = mkrect(x, restartTop, x + w, restartTop + restartH);
+            drawGhostButton(rb, L"重启资源管理器", ID_RESTART_EXP);
+        }
     }
 }
 
@@ -1720,7 +1920,7 @@ static RECT dialogRect(RECT rc)
 }
 
 static const wchar_t *MIGRATE_BODY[] = {
-    L"你勾选了「迁移桌面/文档/下载」模块。",
+    L"你开启了「迁移桌面 / 文档 / 下载」开关。",
     L"",
     L"此操作会：",
     L"  1. 用 robocopy 把 C 盘用户文件夹复制到目标路径",
@@ -1739,7 +1939,7 @@ static const wchar_t *MIGRATE_BODY[] = {
 };
 
 static const wchar_t *FIREWALL_BODY[] = {
-    L"你勾选了「防火墙」模块。",
+    L"你开启了「关闭 Windows 防火墙」开关。",
     L"",
     L"此操作会：",
     L"  1. 关闭 域 / 专用 / 公用 三个配置文件的 Windows 防火墙",
@@ -1752,7 +1952,7 @@ static const wchar_t *FIREWALL_BODY[] = {
 };
 
 static const wchar_t *DEFENDER_BODY[] = {
-    L"你勾选了「关闭 Defender」模块。",
+    L"你开启了「关闭 Microsoft Defender 实时防护」开关。",
     L"",
     L"此操作会：",
     L"  1. 写入策略键，尝试关闭 Microsoft Defender 实时防护",
@@ -2003,6 +2203,7 @@ static void paint(HWND hwnd)
     paintWorkspace(rc);
     paintTitleBar(rc, hwnd);
     if (g_dlg) paintDialog(rc);
+    else if (g_dropField >= 0) paintDropdown();
 
     if (!g_dlg) {
         if (g_pressId) {
@@ -2067,12 +2268,12 @@ static void hoverRepaint(HWND hwnd, int oldId, int newId)
 }
 
 /* ------------------------------------------------------------- 执行与对话框 */
-static std::vector<int> SelectedModules()
+static std::vector<int> SelectedItems()
 {
-    std::vector<int> mods;
-    for (int i = 0; i < eng::MODULE_COUNT; i++)
-        if (g_sel[i]) mods.push_back(i);
-    return mods;
+    std::vector<int> items;
+    for (int i = 0; i < eng::IT_COUNT; i++)
+        if (g_sel[i]) items.push_back(i);
+    return items;
 }
 
 static bool AnyBloatSelected()
@@ -2082,8 +2283,8 @@ static bool AnyBloatSelected()
     return false;
 }
 
-/* 校验并规范化界面上填的参数；不合法时写日志并返回 false，调用方不得开始执行 */
-static bool SyncParams()
+/* 只校验「虚拟内存位置/大小」参数（由虚拟内存项开关或右侧「修改虚拟内存位置」按钮触发） */
+static bool SyncPagefileParams()
 {
     /* 盘符：只接受单个字母，允许带冒号（"D" / "D:"），其余一律报错，不默默截取第一个字符 */
     std::wstring d = TrimW(g_field[FLD_DRIVE].text);
@@ -2117,16 +2318,19 @@ static bool SyncParams()
     g_params.initMb = init;
     g_params.maxMb = maxv;
 
-    if (g_sel[eng::MOD_PAGEFILE]) {
-        std::wstring root = g_params.drive + L":\\";
-        if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) {
-            LogAppend(eng::LV_FAIL, FmtW(L"参数错误：%s 不存在或不是本地固定磁盘，请检查「盘符」",
-                                         root.c_str()));
-            return false;
-        }
+    std::wstring root = g_params.drive + L":\\";
+    if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) {
+        LogAppend(eng::LV_FAIL, FmtW(L"参数错误：%s 不存在或不是本地固定磁盘，请检查「盘符」",
+                                     root.c_str()));
+        return false;
     }
+    return true;
+}
 
-    /* 迁移目标目录：必须是绝对路径、不含引号、去掉末尾多余反斜杠 */
+/* 只校验「用户文件夹迁移目标」参数（由迁移项开关触发） */
+static bool SyncMigrateParams()
+{
+    /* 迁移目标目录：必须是绝对路径、不含引号/通配符/百分号、去掉末尾多余反斜杠 */
     std::wstring t = TrimW(g_field[FLD_TARGET].text);
     if (t.empty()) t = L"D:\\用户文件夹";
     for (size_t i = 0; i < t.size(); i++) if (t[i] == L'/') t[i] = L'\\';
@@ -2152,75 +2356,94 @@ static bool SyncParams()
     while (t.size() > 3 && t.back() == L'\\') t.pop_back();
     g_field[FLD_TARGET].text = t;
     g_params.migrateTarget = t;
-
-    g_params.bloatSelection.clear();
-    for (int i = 0; i < eng::BLOAT_COUNT; i++)
-        if (g_bloatSel[i]) g_params.bloatSelection.push_back(i);
     return true;
 }
 
+static void SyncBloatSelection()
+{
+    g_params.bloatSelection.clear();
+    for (int i = 0; i < eng::BLOAT_COUNT; i++)
+        if (g_bloatSel[i]) g_params.bloatSelection.push_back(i);
+}
+
 struct JobCtx {
-    std::vector<int> mods;
+    int item = -1;
+    bool enable = true;
     eng::Params params;
 };
+
+/* 当前正在执行的单项任务（供 WM_APP+2 收尾时更新对应开关） */
+static int g_jobItem = -1;
+static bool g_jobEnable = true;    /* true = 执行优化动作（把功能置为优化状态） */
+static bool g_jobDesired = true;   /* 用户期望的开关位置（开=true / 关=false） */
+/* 等待确认框的高风险项 */
+static int g_pendingItem = -1;
+
+static void StartItemJob(int idx, bool enable, bool desiredOn);
+static void OpenDialog(int kind);
 
 static DWORD WINAPI JobThread(LPVOID param)
 {
     JobCtx *ctx = (JobCtx *)param;
     int okCount = 0;
 
-    for (size_t i = 0; i < ctx->mods.size(); i++) {
-        int idx = ctx->mods[i];
-        LogAppend(eng::LV_INFO, std::wstring(L"──▶ ") + eng::MODULES[idx].title);
-        bool r = eng::RunModule(idx, ctx->params);
-        if (r) okCount++;
+    if (ctx->item >= 0 && ctx->item < eng::IT_COUNT) {
+        int idx = ctx->item;
+        bool r = ctx->enable ? eng::RunItemEnable(idx, ctx->params)
+                             : eng::RunItemDisable(idx, ctx->params);
+        if (r) okCount = 1;
+        LogAppend(r ? eng::LV_OK : eng::LV_FAIL, r ? L"执行结果：成功" : L"执行结果：失败");
     }
 
-    LogAppend(eng::LV_INFO, FmtW(L"执行完成：%d/%d 成功", okCount, (int)ctx->mods.size()));
     g_runOk = okCount;
-    g_runTotal = (int)ctx->mods.size();
+    g_runTotal = 1;
     delete ctx;
     if (g_hwndMain) PostMessageW(g_hwndMain, WM_APP + 2, 0, 0);
     return 0;
 }
 
-static void StartRun()
+/* 单项立即执行：先校验该项需要填的参数，再在后台线程里执行并把结果写进下方日志
+   enable = 是否执行「优化动作」；desiredOn = 用户期望的开关状态（开 / 关） */
+static void StartItemJob(int idx, bool enable, bool desiredOn)
 {
-    if (g_running) return;
+    if (g_running || idx < 0 || idx >= eng::IT_COUNT) return;
 
-    std::vector<int> mods = SelectedModules();
-    if (mods.empty()) {
-        LogAppend(eng::LV_WARN, L"没有勾选任何模块");
-        return;
+    if (enable) {
+        if (idx == eng::IT_MEM_PAGEFILE && !SyncPagefileParams()) {
+            g_sel[idx] = !desiredOn;
+            if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
+            return;
+        }
+        if (idx == eng::IT_MEM_MIGRATE && !SyncMigrateParams()) {
+            g_sel[idx] = !desiredOn;
+            if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
+            return;
+        }
     }
+    SyncBloatSelection();
 
-    if (!SyncParams()) return;
-    g_params.bloatSelection.clear();
-    for (int i = 0; i < eng::BLOAT_COUNT; i++)
-        if (g_bloatSel[i]) g_params.bloatSelection.push_back(i);
-
-    /* 每次执行只保留本次日志，报告里不会混进上一次的记录 */
+    /* 每次操作只保留本次日志，下面直接就是这一项的测试结果 */
     EnterCriticalSection(&g_logCs);
     g_logs.clear();
     LeaveCriticalSection(&g_logCs);
     g_logScroll = 0;
     g_logDirty = true;
     g_runOk = 0;
-    g_runTotal = 0;
+    g_runTotal = 1;
 
     JobCtx *ctx = new JobCtx();
-    ctx->mods = mods;
+    ctx->item = idx;
+    ctx->enable = enable;
     ctx->params = g_params;
 
     g_running = true;
-    {
-        std::wstring ids;
-        for (size_t i = 0; i < mods.size(); i++) {
-            if (i) ids += L", ";
-            ids += eng::MODULES[mods[i]].title;
-        }
-        LogAppend(eng::LV_INFO, FmtW(L"开始执行 %d 个模块：%s", (int)mods.size(), ids.c_str()));
-    }
+    g_jobItem = idx;
+    g_jobEnable = enable;
+    g_jobDesired = desiredOn;
+    const wchar_t *act;
+    if (enable) act = eng::ITEMS[idx].invert ? L"关闭并立即生效" : L"开启并立即生效";
+    else act = eng::ITEMS[idx].invert ? L"恢复开启" : L"关闭并恢复";
+    LogAppend(eng::LV_INFO, FmtW(L"──▶ %s（%s）", eng::ITEMS[idx].title, act));
 
     HANDLE th = CreateThread(nullptr, 0, JobThread, ctx, 0, nullptr);
     if (th) {
@@ -2229,14 +2452,70 @@ static void StartRun()
     } else {
         delete ctx;
         g_running = false;
+        g_jobItem = -1;
         LogAppend(eng::LV_FAIL, L"无法创建执行线程");
     }
 
     if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
 }
 
+/* 拨动某一项的开关：开关显示的是功能本身的开关状态
+   - 正向项：开 = 执行优化；关 = 恢复原状
+   - 反向项（如「任务栏聊天」「休眠」「防火墙」）：关 = 执行优化把功能关掉；开 = 恢复开启 */
+static void ToggleItem(int idx)
+{
+    if (g_running || idx < 0 || idx >= eng::IT_COUNT) return;
+
+    bool want = !g_sel[idx];
+    bool optimize = eng::ITEMS[idx].invert ? !want : want;   /* 是否需要执行优化动作 */
+    g_sel[idx] = want;
+    if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
+
+    if (optimize) {
+        if (idx == eng::IT_APPS_UNINSTALL && !AnyBloatSelected()) {
+            g_sel[idx] = false;
+            LogAppend(eng::LV_WARN, L"还没有选择要卸载的应用：请先点该项右侧「配置」勾选应用，再打开开关");
+            if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
+            return;
+        }
+        int cfm = eng::ITEMS[idx].confirm;
+        if (cfm != eng::CFM_NONE) {
+            g_pendingItem = idx;
+            int kind = DLG_NONE;
+            if (cfm == eng::CFM_MIGRATE) kind = DLG_MIGRATE;
+            else if (cfm == eng::CFM_UNINSTALL) kind = DLG_UNINSTALL;
+            else if (cfm == eng::CFM_FIREWALL) kind = DLG_FIREWALL;
+            else if (cfm == eng::CFM_DEFENDER) kind = DLG_DEFENDER;
+            OpenDialog(kind);
+            return;
+        }
+        StartItemJob(idx, true, want);
+    } else {
+        StartItemJob(idx, false, want);
+    }
+}
+
+/* 右侧「修改虚拟内存位置」按钮：只控制虚拟内存（页面文件）这一项，不牵扯其它开关 */
+static void OnApplyPagefile()
+{
+    if (g_running) return;
+    if (!SyncPagefileParams()) return;
+    g_sel[eng::IT_MEM_PAGEFILE] = true;
+    StartItemJob(eng::IT_MEM_PAGEFILE, true, true);
+    if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
+}
+
+/* 右侧「重启资源管理器」按钮：点一下立即重启 explorer.exe */
+static void OnRestartExplorerClick()
+{
+    if (g_running) return;
+    StartItemJob(eng::IT_LAST_RESTART_EXPLORER, true, true);
+}
+
 static void OpenDialog(int kind)
 {
+    g_dropField = -1;
+    g_dropHover = -1;
     g_dlg = kind;
     g_dlgT = 0;
     g_bloatScroll = 0;
@@ -2256,39 +2535,17 @@ static void CloseDialog()
     }
 }
 
-/* 需要用户确认的高风险模块：按顺序弹框，全部确认完才真正开始执行 */
-static std::vector<int> g_confirmQ;
-
 static void CancelDialog()
 {
-    g_confirmQ.clear();
+    int pending = g_pendingItem;
+    g_pendingItem = -1;
     CloseDialog();
-}
-
-static void AdvanceConfirm()
-{
-    if (g_confirmQ.empty()) { StartRun(); return; }
-    int k = g_confirmQ.front();
-    g_confirmQ.erase(g_confirmQ.begin());
-    OpenDialog(k);
-}
-
-static void OnRun()
-{
-    if (g_running) return;
-    if (SelectedModules().empty()) {
-        LogAppend(eng::LV_WARN, L"没有勾选任何模块");
-        return;
+    /* 高风险动作是在用户点「确认」后才执行的，取消就把开关拨回原来的位置 */
+    if (pending >= 0 && pending < eng::IT_COUNT) {
+        g_sel[pending] = !g_sel[pending];
+        LogAppend(eng::LV_INFO, FmtW(L"已取消：%s（开关已恢复原状）", eng::ITEMS[pending].title));
+        if (g_hwndMain) InvalidateRect(g_hwndMain, nullptr, FALSE);
     }
-    /* 先校验参数，避免弹完一串确认框才报参数错误（弹框期间参数已不可编辑，校验结果仍然有效） */
-    if (!SyncParams()) return;
-
-    g_confirmQ.clear();
-    if (g_sel[eng::MOD_MIGRATE]) g_confirmQ.push_back(DLG_MIGRATE);
-    if (g_sel[eng::MOD_UNINSTALL] && AnyBloatSelected()) g_confirmQ.push_back(DLG_UNINSTALL);
-    if (g_sel[eng::MOD_FIREWALL]) g_confirmQ.push_back(DLG_FIREWALL);
-    if (g_sel[eng::MOD_DEFENDER]) g_confirmQ.push_back(DLG_DEFENDER);
-    AdvanceConfirm();
 }
 
 static void OnElevate()
@@ -2330,7 +2587,12 @@ static void DialogOk()
         LogAppend(eng::LV_INFO, FmtW(L"预装推广已配置：%d/%d 项待卸载", count, eng::BLOAT_COUNT));
         return;
     }
-    AdvanceConfirm();
+    int pending = g_pendingItem;
+    g_pendingItem = -1;
+    if (pending >= 0 && pending < eng::IT_COUNT) {
+        LogAppend(eng::LV_INFO, FmtW(L"已确认：%s", eng::ITEMS[pending].title));
+        StartItemJob(pending, true, g_sel[pending]);
+    }
 }
 
 static void doClick(HWND hwnd, int id)
@@ -2344,12 +2606,10 @@ static void doClick(HWND hwnd, int id)
         return;
     }
 
-    if (id == ID_SEL_ALL) {
-        for (int i = 0; i < eng::MODULE_COUNT; i++) g_sel[i] = true;
-    } else if (id == ID_SEL_NONE) {
-        for (int i = 0; i < eng::MODULE_COUNT; i++) g_sel[i] = false;
-    } else if (id == ID_RUN) {
-        OnRun();
+    if (id == ID_RUN) {
+        OnApplyPagefile();
+    } else if (id == ID_RESTART_EXP) {
+        OnRestartExplorerClick();
     } else if (id == ID_ELEVATE) {
         OnElevate();
     } else if (id == ID_LOG_CLEAR) {
@@ -2358,13 +2618,12 @@ static void doClick(HWND hwnd, int id)
         LeaveCriticalSection(&g_logCs);
         g_logScroll = 0;
         g_logDirty = false;
-    } else if (id >= ID_MOD_BASE && id < ID_MOD_BASE + eng::MODULE_COUNT) {
-        int i = id - ID_MOD_BASE;
-        g_sel[i] = !g_sel[i];
+    } else if (id >= ID_ITEM_BASE && id < ID_ITEM_BASE + eng::IT_COUNT) {
         g_focusField = -1;
-    } else if (id >= ID_CFG_BASE && id < ID_CFG_BASE + eng::MODULE_COUNT) {
+        ToggleItem(id - ID_ITEM_BASE);
+    } else if (id >= ID_CFG_BASE && id < ID_CFG_BASE + eng::IT_COUNT) {
         int i = id - ID_CFG_BASE;
-        if (eng::MODULES[i].configurable) OpenDialog(DLG_BLOAT);
+        if (eng::ITEMS[i].configurable) OpenDialog(DLG_BLOAT);
     } else if (id >= ID_FIELD_BASE && id < ID_FIELD_BASE + FLD_COUNT) {
         g_focusField = id - ID_FIELD_BASE;
     } else if (id == ID_DLG_OK) {
@@ -2650,6 +2909,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSEMOVE: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
 
+        /* 下拉菜单展开时只更新菜单里的悬停项 */
+        if (g_dropField >= 0 && !g_dlg && !g_edgeDrag) {
+            int h = DropHitTest(x, y);
+            if (h != g_dropHover) {
+                g_dropHover = h;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+
         if (g_edgeDrag) {
             RECT r = g_dragRect0;
             int dx = x - g_dragX0, dy = y - g_dragY0;
@@ -2724,6 +2993,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
         int id;
 
+        /* 下拉菜单展开时：点选项就选中并收起，点其它地方只收起菜单，不触发底层控件 */
+        if (g_dropField >= 0 && !g_dlg) {
+            int df = g_dropField;
+            int hit = DropHitTest(x, y);
+            if (hit >= 0) {
+                std::vector<std::wstring> opts = FieldOptions(df);
+                if (hit < (int)opts.size()) ApplyDropChoice(df, opts[hit]);
+            }
+            CloseDrop();
+            return 0;
+        }
+
         if (!g_dlg) {
             int m = edgeMask(hwnd, x, y);
             if (m) {
@@ -2757,8 +3038,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (id == ID_MIN)   { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
         if (id == ID_MAX)   { ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
         if (id >= ID_FIELD_BASE && id < ID_FIELD_BASE + FLD_COUNT) {
-            g_focusField = id - ID_FIELD_BASE;
-            InvalidateRect(hwnd, NULL, FALSE);
+            int f = id - ID_FIELD_BASE;
+            if (g_dropField == f) CloseDrop();
+            else OpenDrop(f);
             return 0;
         }
 
@@ -2888,6 +3170,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_KEYDOWN:
+        if (g_dropField >= 0) {
+            if (wp == VK_ESCAPE) CloseDrop();
+            return 0;
+        }
         if (g_running) {
             if (wp == VK_ESCAPE) { g_focusField = -1; InvalidateRect(hwnd, NULL, FALSE); }
             return 0;
@@ -2914,10 +3200,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
-        } else if (wp == VK_TAB) {
-            g_focusField = FLD_DRIVE;
-            InvalidateRect(hwnd, NULL, FALSE);
-            return 0;
         } else if (wp == VK_ESCAPE) {
             g_focusField = -1;
             InvalidateRect(hwnd, NULL, FALSE);
@@ -2941,15 +3223,36 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         InvalidateRect(hwnd, &g_lay.log, FALSE);
         return 0;
 
-    case WM_APP + 2:
+    case WM_APP + 2: {
         g_running = false;
         if (g_jobThread) { CloseHandle(g_jobThread); g_jobThread = nullptr; }
-        /* 一次性闭环：出报告 + 记完成标记，然后提示可以收工了 */
-        WriteRunReport();
-        LogAppend(eng::LV_INFO, L"本工具是一次性装机优化：确认结果后可直接关闭并删除程序目录，"
-                                 L"不会留下开机启动项或后台进程；如需重启生效请自行重启。");
+        int i = g_jobItem;
+        bool desired = g_jobDesired;
+        g_jobItem = -1;
+        bool ok = g_runOk > 0;
+        if (i >= 0 && i < eng::IT_COUNT) {
+            if (i == eng::IT_LAST_RESTART_EXPLORER) {
+                g_sel[i] = false;       /* 右侧按钮触发的一次性动作，不占开关 */
+                LogAppend(ok ? eng::LV_OK : eng::LV_FAIL,
+                          ok ? L"资源管理器已重启" : L"重启资源管理器失败，请重新登录后再试");
+            } else {
+                g_sel[i] = ok ? desired : !desired;   /* 失败：开关自动弹回原状态 */
+                if (ok) {
+                    LogAppend(eng::LV_OK, FmtW(L"%s：已%s并生效", eng::ITEMS[i].title,
+                                               desired ? L"打开" : L"关闭"));
+                    /* 只有需要重启资源管理器才提示，不需要的项不输出这条日志 */
+                    if (eng::ITEMS[i].needExplorerRestart)
+                        LogAppend(eng::LV_INFO,
+                                  L"提示：需要重启资源管理器后生效，可点右侧「重启资源管理器」");
+                } else {
+                    LogAppend(eng::LV_FAIL,
+                              FmtW(L"%s：执行失败，开关已恢复到原状态", eng::ITEMS[i].title));
+                }
+            }
+        }
         InvalidateRect(hwnd, NULL, FALSE);
         return 0;
+    }
 
     case WM_CLOSE:
         if (g_running) {
@@ -3077,23 +3380,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int nShow)
 
     LogAppend(eng::LV_INFO, L"系统优化已就绪（原生 C++ 版）");
     if (g_stateRestored)
-        LogAppend(eng::LV_INFO, L"已沿用提权前窗口的模块勾选与参数");
-    /* 一次性定位：不自动执行、不写自启，跑过就只提示 */
-    if (g_hasRun) {
-        LogAppend(eng::LV_INFO,
-                  FmtW(L"本机已于 %s 执行过一次优化（%d/%d 成功），本次不会自动重跑；"
-                       L"需要重来请手动点右侧「再次执行」",
-                       g_lastRunTime.c_str(), g_lastOk, g_lastTotal));
-        if (!g_lastReport.empty())
-            LogAppend(eng::LV_INFO, L"上次报告：" + g_lastReport);
-    } else {
-        LogAppend(eng::LV_INFO,
-                  L"这是装机后的一次性工具：装好系统完整跑一次即可，之后不需要开机启动、不需要常驻");
-    }
+        LogAppend(eng::LV_INFO, L"已沿用提权前窗口的开关状态与参数");
+    /* 启动时已按系统当前真实状态显示各开关，这里只做说明，不再自动执行任何修改 */
+    LogAppend(eng::LV_INFO,
+              L"上方开关显示对应功能此刻的真实状态：开 = 功能启用，关 = 功能关闭；"
+              L"拨动开关立即生效，无需批量执行");
     ClearSelfAutostart();
     LogAppend(g_isAdmin ? eng::LV_OK : eng::LV_WARN,
-              g_isAdmin ? L"已获取管理员权限，HKLM / 服务相关模块可正常执行"
-                        : L"未获取管理员权限，HKLM / 服务相关模块会失败，可点「用管理员权限启动」"
+              g_isAdmin ? L"已获取管理员权限，HKLM / 服务相关的优化项可正常执行"
+                        : L"未获取管理员权限，HKLM / 服务相关的优化项会失败，可点「用管理员权限启动」"
                           L"（请在 UAC 窗口用当前账户提权，输入其他管理员账号会把用户设置改到那个账户）");
 
     while (GetMessageW(&msg, NULL, 0, 0)) {
