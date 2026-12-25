@@ -84,11 +84,9 @@ class EnvironmentHandler : public ICoreWebView2CreateCoreWebView2EnvironmentComp
 
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT result,
                                    ICoreWebView2Environment* environment) override {
+    if (!host_ || !host_->isAlive()) return S_OK;
     if (FAILED(result) || !environment) {
-      char buffer[128];
-      std::snprintf(buffer, sizeof(buffer), "create environment failed hr=0x%08lX",
-                    static_cast<unsigned long>(result));
-      qy::appendLog(qy::exeDir(), "webview2", buffer);
+      host_->onEnvironmentFailed(static_cast<long long>(result));
       return S_OK;
     }
     host_->onEnvironment(environment);
@@ -125,11 +123,9 @@ class ControllerHandler : public ICoreWebView2CreateCoreWebView2ControllerComple
   }
 
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller* controller) override {
+    if (!host_ || !host_->isAlive()) return S_OK;
     if (FAILED(result) || !controller) {
-      char buffer[128];
-      std::snprintf(buffer, sizeof(buffer), "create controller failed hr=0x%08lX",
-                    static_cast<unsigned long>(result));
-      qy::appendLog(qy::exeDir(), "webview2", buffer);
+      host_->onControllerFailed(static_cast<long long>(result));
       return S_OK;
     }
     host_->onController(controller);
@@ -183,7 +179,7 @@ class MessageHandler : public ICoreWebView2WebMessageReceivedEventHandler {
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
                                    ICoreWebView2WebMessageReceivedEventArgs* args) override {
     (void)sender;
-    if (!args) return S_OK;
+    if (!args || !host_ || !host_->isAlive()) return S_OK;
 
     // 消息来源必须是应用自己的页面；读不到来源（老运行时）时放行，别把功能整死
     LPWSTR source = nullptr;
@@ -191,7 +187,7 @@ class MessageHandler : public ICoreWebView2WebMessageReceivedEventHandler {
       std::wstring sourceText(source);
       CoTaskMemFree(source);
       if (!isAppPageSource(sourceText)) {
-        qy::appendLog(qy::exeDir(), "webview2", "dropped message from " + qy::toUtf8(sourceText));
+        host_->logLine("dropped message from " + qy::toUtf8(sourceText));
         return S_OK;
       }
     }
@@ -253,6 +249,7 @@ class NavigationHandler : public ICoreWebView2NavigationCompletedEventHandler {
                     static_cast<int>(status));
       qy::appendLog(qy::exeDir(), "webview2", buffer);
     }
+    (void)ref_;  // 统计字段仅用于调试
     return S_OK;
   }
 
@@ -364,12 +361,10 @@ class ProcessFailedHandler : public ICoreWebView2ProcessFailedEventHandler {
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
                                    ICoreWebView2ProcessFailedEventArgs* args) override {
     (void)sender;
+    if (!host_ || !host_->isAlive()) return S_OK;
     COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
     if (args) args->get_ProcessFailedKind(&kind);
-    char buffer[128];
-    std::snprintf(buffer, sizeof(buffer), "process failed kind=%d, reload", static_cast<int>(kind));
-    qy::appendLog(qy::exeDir(), "webview2", buffer);
-    host_->onProcessFailed();
+    host_->onProcessFailed(static_cast<int>(kind));
     return S_OK;
   }
 
@@ -406,7 +401,7 @@ class AttachResourceHandler : public ICoreWebView2WebResourceRequestedEventHandl
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
                                    ICoreWebView2WebResourceRequestedEventArgs* args) override {
     (void)sender;
-    if (!args) return S_OK;
+    if (!args || !host_ || !host_->isAlive()) return S_OK;
     ICoreWebView2WebResourceRequest* request = nullptr;
     LPWSTR uri = nullptr;
     if (FAILED(args->get_Request(&request)) || !request) return S_OK;
@@ -435,10 +430,19 @@ class AttachResourceHandler : public ICoreWebView2WebResourceRequestedEventHandl
 
 WebViewHost::~WebViewHost() { stop(); }
 
+void WebViewHost::logLine(const std::string& text) {
+  std::wstring dir;
+  {
+    std::lock_guard<std::mutex> lock(logMutex_);
+    dir = logDir_;
+  }
+  qy::appendLog(dir.empty() ? qy::exeDir() : dir, "webview2", text);
+}
+
 void WebViewHost::logFailure(const char* stage, HRESULT hr) {
   char buffer[160];
   std::snprintf(buffer, sizeof(buffer), "%s hr=0x%08lX", stage, static_cast<unsigned long>(hr));
-  qy::appendLog(qy::exeDir(), "webview2", buffer);
+  logLine(buffer);
 }
 
 bool WebViewHost::start(HWND window, const std::wstring& pageDir,
@@ -446,6 +450,8 @@ bool WebViewHost::start(HWND window, const std::wstring& pageDir,
                         std::wstring* error) {
   window_ = window;
   pageDir_ = pageDir;
+  userDataDir_ = userDataDir;
+  if (!bootScript.empty()) bootScript_ = bootScript;
 
   CreateEnvironmentFn create = createEnvironmentFunction();
   if (!create) {
@@ -454,20 +460,46 @@ bool WebViewHost::start(HWND window, const std::wstring& pageDir,
   }
 
   qy::ensureDir(userDataDir);
+  alive_.store(true);
   ICoreWebView2EnvironmentOptions* options = nullptr;
   HRESULT hr = create(L"", userDataDir.c_str(), options, new EnvironmentHandler(this));
   if (FAILED(hr)) {
+    alive_.store(false);
     logFailure("CreateCoreWebView2EnvironmentWithOptions", hr);
     if (error) *error = L"WebView2 环境创建失败";
     return false;
   }
-
-  // boot 脚本要在 bridge.js 之前执行，bridge 从 window.__spBoot 读首帧需要的初始值
-  bootScript_ = bootScript;
   return true;
 }
 
+void WebViewHost::onEnvironmentFailed(long long hr) {
+  char buffer[128];
+  std::snprintf(buffer, sizeof(buffer), "create environment failed hr=0x%08llX",
+                static_cast<unsigned long long>(hr));
+  logLine(buffer);
+  if (window_ && IsWindowVisible(window_)) {
+    MessageBoxW(window_,
+                L"无法启动内置浏览器组件（WebView2）。\n请确认系统已安装 Microsoft Edge WebView2 运行库后重试，"
+                L"或查看日志目录 logs\\webview2.log。",
+                L"星页", MB_ICONERROR | MB_OK);
+  }
+}
+
+void WebViewHost::onControllerFailed(long long hr) {
+  char buffer[128];
+  std::snprintf(buffer, sizeof(buffer), "create controller failed hr=0x%08llX",
+                static_cast<unsigned long long>(hr));
+  logLine(buffer);
+  // 控制器建不起来界面就是白的：节流后请求 main 重建一次整个 WebView
+  if (!alive_.load()) return;
+  ULONGLONG now = GetTickCount64();
+  if (now - lastRestartTick_ < 5000) return;
+  lastRestartTick_ = now;
+  if (window_ && IsWindow(window_)) PostMessageW(window_, WM_APP + 8, 0, 0);
+}
+
 bool WebViewHost::onEnvironment(ICoreWebView2Environment* environment) {
+  if (!alive_.load() || !environment) return false;
   environment->AddRef();
   environment_ = environment;
   HRESULT hr = environment->CreateCoreWebView2Controller(window_, new ControllerHandler(this));
@@ -476,6 +508,7 @@ bool WebViewHost::onEnvironment(ICoreWebView2Environment* environment) {
 }
 
 bool WebViewHost::onController(ICoreWebView2Controller* controller) {
+  if (!alive_.load() || !controller) return false;
   controller->AddRef();
   controller_ = controller;
   bool ok = attachWebView(controller);
@@ -526,43 +559,43 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
     if (FAILED(mapHr)) logFailure("SetVirtualHostNameToFolderMapping", mapHr);
     webview3->Release();
   } else {
-    qy::appendLog(qy::exeDir(), "webview2", "corewebview2_3 unavailable, virtual host skipped");
+    logLine("corewebview2_3 unavailable, virtual host skipped");
   }
 
   // 附件图片走宿主资源处理器
   webview_->AddWebResourceRequestedFilter(
       std::wstring(L"https://").append(kAttachHost).append(L"/*").c_str(),
       COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE);
-  EventRegistrationToken resourceToken{};
-  webview_->add_WebResourceRequested(new AttachResourceHandler(this), &resourceToken);
+  resourceToken_ = {};
+  webview_->add_WebResourceRequested(new AttachResourceHandler(this), &resourceToken_);
 
+  // 引导脚本与桥接脚本每次加载页面（含重建 WebView）都要重新注入
   if (!bootScript_.empty()) {
     webview_->AddScriptToExecuteOnDocumentCreated(bootScript_.c_str(), nullptr);
-    bootScript_.clear();
   }
 
   std::string bridgeScript = qy::readTextFile(qy::joinPath(pageDir_, L"bridge.js"));
   if (!bridgeScript.empty()) {
     webview_->AddScriptToExecuteOnDocumentCreated(qy::toWide(bridgeScript).c_str(), nullptr);
   } else {
-    qy::appendLog(qy::exeDir(), "webview2", "bridge.js missing, renderer has no api");
+    logLine("bridge.js missing, renderer has no api");
   }
 
-  EventRegistrationToken messageToken{};
-  webview_->add_WebMessageReceived(new MessageHandler(this), &messageToken);
+  messageToken_ = {};
+  webview_->add_WebMessageReceived(new MessageHandler(this), &messageToken_);
 
-  EventRegistrationToken navStartToken{};
-  webview_->add_NavigationStarting(new NavigationStartingHandler(), &navStartToken);
+  navStartToken_ = {};
+  webview_->add_NavigationStarting(new NavigationStartingHandler(), &navStartToken_);
 
-  EventRegistrationToken newWindowToken{};
-  webview_->add_NewWindowRequested(new NewWindowHandler(), &newWindowToken);
+  newWindowToken_ = {};
+  webview_->add_NewWindowRequested(new NewWindowHandler(), &newWindowToken_);
 
-  EventRegistrationToken navigationToken{};
-  webview_->add_NavigationCompleted(new NavigationHandler(), &navigationToken);
+  navigationToken_ = {};
+  webview_->add_NavigationCompleted(new NavigationHandler(), &navigationToken_);
 
-  // 渲染进程崩溃 / 被系统杀掉后自动重载页面，否则窗口会一直白屏
-  EventRegistrationToken failedToken{};
-  webview_->add_ProcessFailed(new ProcessFailedHandler(this), &failedToken);
+  // 渲染进程崩溃 / 被系统杀掉后自动重载；浏览器进程整体退出由 main 重建 WebView
+  failedToken_ = {};
+  webview_->add_ProcessFailed(new ProcessFailedHandler(this), &failedToken_);
 
   webview_->Navigate(std::wstring(L"https://").append(kPageHost).append(L"/index.html").c_str());
 
@@ -583,9 +616,24 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
   return true;
 }
 
-void WebViewHost::stop() {
+void WebViewHost::detachAndRelease() {
+  alive_.store(false);  // 之后的异步回调一律忽略
   if (webview_) {
+    // 先摘掉事件处理器，WebView2 就不会再回调到 this
+    if (resourceToken_.value) webview_->remove_WebResourceRequested(resourceToken_);
+    if (messageToken_.value) webview_->remove_WebMessageReceived(messageToken_);
+    if (navStartToken_.value) webview_->remove_NavigationStarting(navStartToken_);
+    if (newWindowToken_.value) webview_->remove_NewWindowRequested(newWindowToken_);
+    if (navigationToken_.value) webview_->remove_NavigationCompleted(navigationToken_);
+    if (failedToken_.value) webview_->remove_ProcessFailed(failedToken_);
+    resourceToken_ = {};
+    messageToken_ = {};
+    navStartToken_ = {};
+    newWindowToken_ = {};
+    navigationToken_ = {};
+    failedToken_ = {};
     webview_->Stop();
+    webview_->Release();
     webview_ = nullptr;
   }
   if (controller_) {
@@ -597,6 +645,18 @@ void WebViewHost::stop() {
     environment_->Release();
     environment_ = nullptr;
   }
+  childWindow_ = nullptr;
+}
+
+void WebViewHost::stop() { detachAndRelease(); }
+
+void WebViewHost::restart() {
+  logLine("restart webview");
+  detachAndRelease();
+  std::wstring err;
+  if (!start(window_, pageDir_, userDataDir_, bootScript_, &err)) {
+    logLine("restart failed");
+  }
 }
 
 void WebViewHost::setBounds(int width, int height) {
@@ -605,9 +665,28 @@ void WebViewHost::setBounds(int width, int height) {
   controller_->put_Bounds(bounds);
 }
 
-void WebViewHost::onProcessFailed() {
-  if (!webview_) return;
-  webview_->Reload();
+void WebViewHost::onProcessFailed(int kind) {
+  if (!alive_.load()) return;
+  ULONGLONG now = GetTickCount64();
+  if (now - lastRestartTick_ < 5000) {
+    logLine("process failed again within 5s, throttled");
+    return;
+  }
+  lastRestartTick_ = now;
+  char buffer[128];
+  std::snprintf(buffer, sizeof(buffer), "process failed kind=%d", kind);
+  logLine(buffer);
+
+  // 渲染进程 / 子框架进程挂了：页面还能用，直接重载即可
+  if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
+      kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE ||
+      kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED) {
+    if (webview_) webview_->Reload();
+    return;
+  }
+  // 浏览器 / GPU / 工具进程退出：WebView 客户端本身已不可用，Reload 无效，
+  // 交给 main 线程整只重建（WebView2 回调线程里不能直接销毁自身）
+  if (window_ && IsWindow(window_)) PostMessageW(window_, WM_APP + 8, 0, 0);
 }
 
 void WebViewHost::postJson(const std::string& json) {
@@ -699,7 +778,7 @@ void WebViewHost::onWebMessage(const std::string& payload) {
   bool ok = false;
   qy::Json message = qy::Json::parse(payload, &ok);
   if (!ok || !message.isObject()) {
-    qy::appendLog(qy::exeDir(), "webview2", "malformed message from renderer");
+    logLine("malformed message from renderer");
     return;
   }
 

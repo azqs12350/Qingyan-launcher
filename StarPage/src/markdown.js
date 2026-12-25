@@ -29,7 +29,9 @@
   }
 
   function encodeUrl(url) {
-    return escapeHtml(url).replace(/\s/g, '%20')
+    // 传进来的 url 已经过整段 escapeHtml（& → &amp;），这里先还原再统一转义一次，
+    // 否则含查询参数（?a=1&b=2）的链接和图片会被二次转义成 &amp;amp; 打不开
+    return escapeHtml(String(url).replace(/&amp;/g, '&')).replace(/\s/g, '%20')
   }
 
   /** 图片地址：正文里只存附件文件名，预览时拼上附件目录的 file:// 前缀 */

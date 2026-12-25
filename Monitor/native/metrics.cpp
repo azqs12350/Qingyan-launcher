@@ -28,7 +28,7 @@ const wchar_t* kGpuClassKey =
 const wchar_t* kCsvHeader =
     L"Timestamp,CPU_Percent,Memory_Used_MB,Memory_Total_MB,Memory_Percent,Disk_Active_Percent,"
     L"Disk_Read_MBps,Disk_Write_MBps,Net_Down_KBps,Net_Up_KBps,GPU_Status,GPU_Util_Percent,"
-    L"GPU_Mem_Used_MB,GPU_Mem_Total_MB";
+    L"GPU_Mem_Used_MB,GPU_Mem_Total_MB,CPU_Power_W,Total_Power_W,Power_Mode";
 
 unsigned long long fileTimeToU64(const FILETIME& ft) {
   ULARGE_INTEGER li;
@@ -93,6 +93,49 @@ std::wstring adapterKey(const std::wstring& name) {
   size_t tail = name.find(L"_eng_", luid);
   if (tail == std::wstring::npos) return name.substr(luid);
   return name.substr(luid, tail - luid);
+}
+
+// 显卡整卡功耗（TBP/TGP，瓦）速查表：只用于估算 GPU 那一段功耗，键名是型号里的小写片段。
+// 顺序上「带后缀的型号」必须排在「无后缀型号」前面（6600 xt 在 6600 前）。
+struct GpuTdpEntry {
+  const wchar_t* key;
+  double tdpW;
+};
+
+const GpuTdpEntry kGpuTdpTable[] = {
+    // AMD RX 9000 / 7000 / 6000 系
+    {L"9070 xt", 304}, {L"9070", 220}, {L"9060 xt", 160},
+    {L"7900 xtx", 355}, {L"7900 xt", 315}, {L"7900 gre", 260}, {L"7800 xt", 263},
+    {L"7700 xt", 245}, {L"7600 xt", 165}, {L"7600", 165},
+    {L"6950 xt", 335}, {L"6900 xt", 300}, {L"6800 xt", 300}, {L"6800", 250},
+    {L"6750 xt", 250}, {L"6750 gre", 230}, {L"6700 xt", 230}, {L"6700", 170},
+    {L"6650 xt", 180}, {L"6600 xt", 160}, {L"6600", 132}, {L"6500 xt", 107}, {L"6400", 53},
+    // NVIDIA RTX 50 / 40 / 30 / 20 / 16 / 10 系
+    {L"5090", 575}, {L"5080", 360}, {L"5070 ti", 300}, {L"5070", 250}, {L"5060 ti", 180}, {L"5060", 145},
+    {L"4090", 450}, {L"4080", 320}, {L"4070 ti", 285}, {L"4070", 200}, {L"4060 ti", 160}, {L"4060", 115},
+    {L"3090", 350}, {L"3080", 320}, {L"3070", 220}, {L"3060 ti", 200}, {L"3060", 170}, {L"3050", 130},
+    {L"2080", 250}, {L"2070", 185}, {L"2060", 160}, {L"1660", 120}, {L"1060", 120},
+    // Intel Arc
+    {L"arc a770", 225}, {L"arc a750", 225}, {L"arc a380", 75},
+};
+
+// 按型号查整卡功耗；查不到时区分核显与未知独显（integrated 标记是否核显）
+double lookupGpuTdp(const std::wstring& lower, bool* integrated) {
+  *integrated = false;
+  for (const GpuTdpEntry& entry : kGpuTdpTable) {
+    if (lower.find(entry.key) != std::wstring::npos) return entry.tdpW;
+  }
+  // 核显：Intel 非 Arc 显卡（UHD / Iris Xe）或 AMD APU 核显（Radeon(TM) Graphics、Radeon 780M）
+  bool intelNonArc = lower.find(L"intel") != std::wstring::npos &&
+                     lower.find(L"arc") == std::wstring::npos;
+  bool radeonIgr = lower.find(L"radeon") != std::wstring::npos &&
+                   lower.find(L" rx") == std::wstring::npos;
+  if (intelNonArc || radeonIgr) {
+    *integrated = true;
+    return 15.0;
+  }
+  // 表里没收录的独显：按常见中端卡给一个中性默认值
+  return 120.0;
 }
 
 }  // namespace
@@ -216,12 +259,14 @@ void Collector::purgeOldLogs() {
 // 只做不阻塞的部分：GPU 探测、打开计数器、采第一帧、建立 CPU 基线。
 void Collector::begin() {
   purgeOldLogs();
+  probePlatform();
   probeGpu();
 
   if (openDiskQuery()) {
     PdhCollectQueryData((PDH_HQUERY)diskQuery_);
   }
   if (gpuQuery_) PdhCollectQueryData((PDH_HQUERY)gpuQuery_);
+  openPowerQueries();  // 只建基线，功耗值下一拍才有
 
   readCpu();
   readMemory();
@@ -234,6 +279,7 @@ void Collector::finishPriming() {
     PdhCollectQueryData((PDH_HQUERY)gpuQuery_);
     evaluateGpuState();
   }
+  readPower();  // 与 begin 的基线间隔 ≥350ms，RAPL 功耗已可读
   readCpu();
 }
 
@@ -280,6 +326,14 @@ void Collector::onResume() {
 
   metrics_.hasCpu = false;
   metrics_.hasNet = false;
+
+  // 功耗：RAPL/电池计数器跨睡眠同样失效，重开并等下一拍重建读数
+  closePowerQueries();
+  metrics_.hasPower = false;
+  metrics_.powerMeasured = false;
+  metrics_.hasCpuPower = false;
+  openPowerQueries();
+
   readCpu();  // 建立新的差值基线
   readMemory();
   readNetwork();
@@ -446,6 +500,19 @@ void Collector::probeGpu() {
     metrics_.gpuMsg = L"不可用（未检测到显卡驱动）";
     return;
   }
+
+  // 估算整机功耗用：多卡时取功耗上限最高的一张（独显优先于核显），按型号查整卡功耗
+  gpuTdpW_ = 0.0;
+  gpuIntegrated_ = true;
+  for (const auto& name : real) {
+    bool integrated = false;
+    double tdp = lookupGpuTdp(toLower(name), &integrated);
+    if (tdp > gpuTdpW_) {
+      gpuTdpW_ = tdp;
+      gpuIntegrated_ = integrated;
+    }
+  }
+  gpuIdleW_ = gpuIntegrated_ ? 1.0 : 10.0;
 
   // 打开计数器并先采一帧；能不能读由 evaluateGpuState 在两帧之后判定
   if (!gpuQuery_ && !openGpuQuery()) {
@@ -626,6 +693,125 @@ void Collector::readNetwork() {
   netPrimed_ = true;
 }
 
+// 平台基准：有电池（笔记本/掌机）时主板等固定开销更低；台式机按主板+内存+硬盘+风扇+电源损耗估
+void Collector::probePlatform() {
+  SYSTEM_POWER_STATUS sps = {};
+  bool hasBattery = GetSystemPowerStatus(&sps) &&
+                    sps.BatteryFlag != 128 && sps.BatteryFlag != 255;  // 128=无电池
+  platformBaseW_ = hasBattery ? 12.0 : 35.0;
+}
+
+// 打开功耗计数器。Energy Meter 是 RAPL 分域功耗（Intel 平台基本都有，AMD 不一定）；
+// Power Meter 只有带电池的设备才有实例，给出的是电池放电功率（=整机实测功耗）。
+bool Collector::openPowerQueries() {
+  if (!energyQuery_) {
+    PDH_HQUERY query = nullptr;
+    PDH_HCOUNTER power = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &query) == ERROR_SUCCESS) {
+      if (PdhAddEnglishCounterW(query, L"\\Energy Meter(*)\\Power", 0, &power) == ERROR_SUCCESS) {
+        PdhCollectQueryData(query);  // 建基线
+        energyQuery_ = query;
+        energyPower_ = power;
+      } else {
+        PdhCloseQuery(query);
+      }
+    }
+  }
+  if (!meterQuery_) {
+    PDH_HQUERY query = nullptr;
+    PDH_HCOUNTER power = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &query) == ERROR_SUCCESS) {
+      if (PdhAddEnglishCounterW(query, L"\\Power Meter(*)\\Power", 0, &power) == ERROR_SUCCESS) {
+        PdhCollectQueryData(query);  // 建基线
+        meterQuery_ = query;
+        meterPower_ = power;
+      } else {
+        PdhCloseQuery(query);
+      }
+    }
+  }
+  return energyQuery_ != nullptr || meterQuery_ != nullptr;
+}
+
+void Collector::closePowerQueries() {
+  if (energyQuery_) {
+    PdhCloseQuery((PDH_HQUERY)energyQuery_);
+    energyQuery_ = nullptr;
+    energyPower_ = nullptr;
+  }
+  if (meterQuery_) {
+    PdhCloseQuery((PDH_HQUERY)meterQuery_);
+    meterQuery_ = nullptr;
+    meterPower_ = nullptr;
+  }
+}
+
+// 显卡估算功耗：空载功耗 + 剩余上限 × GPU 利用率（按整卡 TDP 线性近似）
+double Collector::estimateGpuPowerW() const {
+  if (metrics_.gpuState != GpuOk || !metrics_.hasGpuUtil || gpuTdpW_ <= 0.0) return 0.0;
+  double util = metrics_.gpuUtil;
+  if (util < 0.0) util = 0.0;
+  if (util > 100.0) util = 100.0;
+  double idle = gpuIdleW_;
+  if (idle > gpuTdpW_) idle = gpuTdpW_;
+  return idle + (gpuTdpW_ - idle) * util / 100.0;
+}
+
+// 每拍调用：先读 RAPL 的 CPU 封装功耗（实测），再尝试电池放电功率（整机实测）；
+// 整机实测拿不到时用「CPU 实测 + 显卡估算 + 平台基准」估算整机功耗，界面用 ≈ 标示。
+void Collector::readPower() {
+  if (energyPower_) {
+    PdhCollectQueryData((PDH_HQUERY)energyQuery_);
+    void* raw = nullptr;
+    DWORD count = 0;
+    if (fetchItems(energyPower_, energyBuf_, &raw, &count)) {
+      PDH_FMT_COUNTERVALUE_ITEM_W* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)raw;
+      double pkgW = 0.0;
+      bool found = false;
+      for (DWORD i = 0; i < count; i++) {
+        if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA) continue;
+        const std::wstring name = toLower(items[i].szName ? items[i].szName : L"");
+        // 只要 CPU 封装域（rapl_package0_pkg）；pp0 是核内、dram 是内存域，_total 在台式机上恒为 0
+        if (name.find(L"_pkg") == std::wstring::npos) continue;
+        double mw = items[i].FmtValue.doubleValue;
+        if (mw < 0.0) continue;
+        pkgW += mw / 1000.0;
+        found = true;
+      }
+      metrics_.hasCpuPower = found;
+      if (found) metrics_.cpuPowerW = pkgW;
+    }
+  }
+
+  double measuredW = 0.0;
+  if (meterPower_) {
+    PdhCollectQueryData((PDH_HQUERY)meterQuery_);
+    void* raw = nullptr;
+    DWORD count = 0;
+    if (fetchItems(meterPower_, meterBuf_, &raw, &count)) {
+      PDH_FMT_COUNTERVALUE_ITEM_W* items = (PDH_FMT_COUNTERVALUE_ITEM_W*)raw;
+      for (DWORD i = 0; i < count; i++) {
+        if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA) continue;
+        double mw = items[i].FmtValue.doubleValue;
+        if (mw > 1000.0) measuredW += mw / 1000.0;  // 接电源时电池不放电，读数为 0/极小值
+      }
+    }
+  }
+
+  if (measuredW > 1.0) {
+    metrics_.powerTotalW = measuredW;
+    metrics_.powerMeasured = true;
+    metrics_.hasPower = true;
+  } else if (metrics_.hasCpuPower) {
+    metrics_.powerTotalW = metrics_.cpuPowerW + estimateGpuPowerW() + platformBaseW_;
+    metrics_.powerMeasured = false;
+    metrics_.hasPower = true;
+  } else {
+    metrics_.hasPower = false;
+    metrics_.powerMeasured = false;
+  }
+}
+
 // 返回 -1 表示计数器不可读；0 是合法值（GPU 空闲）
 double Collector::readGpuUtil() {
   if (!gpuEngine_) return -1.0;
@@ -745,6 +931,10 @@ void Collector::sample(int tick, bool skipDisk, bool skipGpu) {
   readCpu();
   readMemory();
 
+  // 功耗计数器打开失败（RAPL 服务晚启动等）时每 30 秒重试；正常时每拍都读，1 秒一采很轻
+  if (!energyQuery_ && !meterQuery_ && tick > 0 && (tick % 30) == 0) openPowerQueries();
+  readPower();
+
   if (!skipDisk) {
     // 打开失败时每 30 秒重试一次：驱动/服务晚启动、计数器被重置后能自己恢复
     if (!diskQuery_) {
@@ -839,6 +1029,10 @@ bool Collector::writeRow(std::wstring* err) {
   line += L"," + (metrics_.hasGpuUtil ? formatNum(metrics_.gpuUtil, 1, false) : std::wstring());
   line += L"," + (metrics_.hasGpuMem ? formatNum(metrics_.gpuMemUsedMB, 0, false) : std::wstring());
   line += L"," + gpuTotalMB;
+  line += L"," + (metrics_.hasCpuPower ? formatNum(metrics_.cpuPowerW, 1, false) : std::wstring());
+  line += L"," + (metrics_.hasPower ? formatNum(metrics_.powerTotalW, 1, false) : std::wstring());
+  line += L"," + (metrics_.hasPower ? std::wstring(metrics_.powerMeasured ? L"measured" : L"estimated")
+                                     : std::wstring());
   line += L"\r\n";
 
   // 跨天时补一次 30 天清理：常驻进程可能几周不重启，只在启动时清理等于没清

@@ -37,6 +37,13 @@ struct Metrics {
   GpuState gpuState = GpuInit;
   double gpuTotalBytes = 0.0;
   std::wstring gpuMsg = L"检测中…";
+
+  // 功耗（瓦）：CPU 封装功耗走 RAPL 实测；整机在无电池实测时 = CPU 实测 + 显卡估算 + 平台基准
+  bool hasCpuPower = false;
+  double cpuPowerW = 0.0;
+  bool hasPower = false;
+  bool powerMeasured = false;  // true：整机实测（电池放电功率）；false：估算值
+  double powerTotalW = 0.0;
 };
 
 const wchar_t* gpuStateName(GpuState state);
@@ -78,6 +85,12 @@ class Collector {
   void readMemory();
   void readDisk(bool collect = true);
   void readNetwork();
+  // 功耗：RAPL（Energy Meter）读 CPU 封装功耗；Power Meter 读电池放电功率（仅笔记本用电池时为正）
+  bool openPowerQueries();
+  void closePowerQueries();
+  void probePlatform();
+  void readPower();
+  double estimateGpuPowerW() const;
   // 取一次数组计数器：缓冲区复用，实例数变化时才扩容，避免每帧重复分配
   bool fetchItems(void* counter, std::vector<BYTE>& buf, void** items, DWORD* count);
   // 清理 30 天前的 perf_*.txt；启动与跨天各跑一次
@@ -118,6 +131,18 @@ class Collector {
   unsigned long long prevTx_ = 0;
   bool netPrimed_ = false;
   LARGE_INTEGER prevNetQpc_ = {};
+
+  // 功耗：Energy Meter（RAPL 分域功耗）/ Power Meter（电池放电功率）
+  void* energyQuery_ = nullptr;  // PDH_HQUERY
+  void* energyPower_ = nullptr;  // \Energy Meter(*)\Power，单位 mW
+  void* meterQuery_ = nullptr;
+  void* meterPower_ = nullptr;   // \Power Meter(*)\Power，单位 mW
+  std::vector<BYTE> energyBuf_;
+  std::vector<BYTE> meterBuf_;
+  double platformBaseW_ = 35.0;  // 主板/内存/硬盘/风扇/电源损耗等非 CPU/GPU 部分的估算基准
+  double gpuTdpW_ = 0.0;         // 显卡整卡功耗上限（按型号查表，用于估算 GPU 功耗）
+  double gpuIdleW_ = 10.0;       // 显卡空载近似功耗
+  bool gpuIntegrated_ = false;
 
   std::map<std::wstring, ULONGLONG> errLoggedAt_;
 };

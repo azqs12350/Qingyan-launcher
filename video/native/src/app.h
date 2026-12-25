@@ -176,10 +176,12 @@ struct Modal {
     std::vector<LogLine> lines;
     int  icon = 0;                 // 0 无 / 1 成功 / 2 警告 / 3 失败
     BOOL twoButtons = FALSE;
+    std::wstring yesLabel, noLabel; // 双按钮文案，空则用默认「继续 / 取消」
     int  scroll = 0;
     int  contentH = 0;
 };
 extern Modal g_modal;
+extern int g_confirmAction;        // 1=关闭 Chrome 后扫 Cookie / 2=退出 / 3=选择 cookies.txt
 
 // 下拉菜单
 struct Popup {
@@ -199,6 +201,7 @@ void progressSet(double pct, const std::wstring &label);
 
 // 编辑框
 enum EditKind { ED_TEXT = 0, ED_URLS, ED_NUM };
+struct EditSnap { std::wstring text; int caret = 0; int anchor = -1; };
 struct Edit {
     std::wstring text;
     int  caret = 0;
@@ -208,6 +211,7 @@ struct Edit {
     int  kind = ED_TEXT;
     std::wstring placeholder;
     int  maxLen = 0;
+    std::vector<EditSnap> undo, redo;   // Ctrl+Z / Ctrl+Y 撤销重做栈
 };
 extern Edit g_edUrl, g_edOut, g_edW, g_edH;
 extern int  g_focusEdit;           // 当前编辑框 ID
@@ -217,8 +221,24 @@ int  editDraw(int id, Edit &e, RECT box, HFONT f, BOOL focused);
 void editKey(int id, Edit &e, WPARAM key, BOOL ctrl, BOOL shift);
 void editChar(int id, Edit &e, wchar_t ch);
 void editClick(int id, Edit &e, int x, int y, BOOL extend);
+void editDragTo(int id, Edit &e, int x, int y);
+void editSelectWord(int id, Edit &e, int x, int y);
+void editWheel(int id, Edit &e, int delta);
 void editPaste(int id, Edit &e);
 void editBlur(int id, Edit &e);
+
+// 日志选区（拖动选择 / Ctrl+C 或右键复制）
+extern BOOL g_logSelecting;
+void logSelStart(int x, int y);
+void logSelDrag(int x, int y);
+void logSelTick(void);                     // 拖选按住不动时由定时器调用：到边缘就持续滚动并延伸选区
+void logSelSync(void);                     // 拖选中滚轮滚动后，让选区终点重新跟上鼠标位置
+void logSelEnd(void);
+void logSelClear(void);
+BOOL logHasSel(void);
+BOOL logSelCopy(void);
+void logFollowTail(void);                  // 清选区 + 恢复自动跟随最新日志
+int  logWrapRows(const std::wstring &s);   // 日志按当前宽度折成几行
 
 // 控件
 void drawButton(int id, RECT r, const wchar_t *label, int style, BOOL enabled, int icon);
@@ -274,8 +294,10 @@ void backendPost(const Event &e);
 void backendDrain(void);
 
 void backendInit(HWND hwnd);
+void cleanupStaleParts(const std::wstring &dir);
 void backendDetect(void);
 void backendScanCookies(BOOL userInitiated);
+BOOL backendImportCookieFile(const std::wstring &path);
 void backendStartJob(void);
 void backendStopJob(void);
 void backendShutdown(void);

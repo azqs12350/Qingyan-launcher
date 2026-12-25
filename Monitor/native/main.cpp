@@ -21,7 +21,7 @@ namespace {
 
 // 以下都是 100% DPI 下的逻辑尺寸，绘制时统一乘 gScale
 const int kWidth = 296;
-const int kFullHeight = 216;
+const int kFullHeight = 247;  // 6 行指标：CPU / 内存 / 磁盘 / 网络 / GPU / 功耗
 const int kCompactHeight = 62;
 const int kRadius = 10;
 
@@ -315,9 +315,19 @@ void drawAll(Graphics& g, int w) {
     } else if (m.gpuState != mon::GpuInit) {
       gpu = L"不可用";
     }
-    std::wstring summary = L"CPU " + cpu + L"  内存 " + mem + L"  磁盘 " + disk + L"  GPU " + gpu;
-    g.DrawString(summary.c_str(), (INT)summary.size(), gFontRow,
-                 RectF(SR(6), SR(31), (REAL)w - SR(12), SR(22)), &alignNear, &bText);
+    std::wstring power = L"—";
+    if (m.hasPower) {
+      power = (m.powerMeasured ? L"" : L"≈") + mon::formatNum(m.powerTotalW, 0) + L"W";
+    }
+    std::wstring summary = L"CPU " + cpu + L" 内存 " + mem + L" 磁盘 " + disk + L" GPU " + gpu +
+                           L" 功耗 " + power;
+    RectF compactRect(SR(6), SR(31), (REAL)w - SR(12), SR(22));
+    RectF measured;
+    g.MeasureString(summary.c_str(), (INT)summary.size(), gFontRow, PointF(0, 0), &alignNear,
+                    &measured);
+    // 加了功耗后 9pt 常放不下（296 宽），放不下时整行退到 8pt，保证不裁字
+    Font* compactFont = measured.Width > compactRect.Width ? gFontSmall : gFontRow;
+    g.DrawString(summary.c_str(), (INT)summary.size(), compactFont, compactRect, &alignNear, &bText);
     return;
   }
 
@@ -362,6 +372,15 @@ void drawAll(Graphics& g, int w) {
     }
   }
 
+  // 功耗：估算值带 ≈，并附上 RAPL 实测的 CPU 封装功耗；电池实测（整机）时不带 ≈
+  std::wstring powerText = L"—";
+  if (m.hasPower) {
+    powerText = std::wstring(m.powerMeasured ? L"" : L"≈ ") + mon::formatNum(m.powerTotalW, 0) + L" W";
+    if (!m.powerMeasured && m.hasCpuPower) {
+      powerText += L"   CPU " + mon::formatNum(m.cpuPowerW, 0) + L" W";
+    }
+  }
+
   struct Row {
     const wchar_t* label;
     const std::wstring* value;
@@ -370,12 +389,13 @@ void drawAll(Graphics& g, int w) {
     Color bar;
   };
 
-  Row rows[5] = {
+  Row rows[6] = {
       {L"CPU", &cpuText, m.hasCpu, m.cpu, kCpuBar},
       {L"内存", &memText, m.hasMem, m.memPct, kMemBar},
       {L"磁盘", &diskText, m.hasDisk, m.diskPct, kDiskBar},
       {L"网络", &netText, false, 0.0, Color(255, 0, 0, 0)},
       {L"GPU", &gpuText, hasGpuPct, gpuPct, kGpuBar},
+      {L"功耗", &powerText, false, 0.0, Color(255, 0, 0, 0)},
   };
 
   REAL y = SR(33);
@@ -400,7 +420,7 @@ void drawAll(Graphics& g, int w) {
 
   SolidBrush bLog(gLogOk ? kOk : kErr);
   g.DrawString(gLogText.c_str(), (INT)gLogText.size(), gFontSmall,
-               RectF(SR(6), SR(193), (REAL)w - SR(12), SR(16)), &alignNear, &bLog);
+               RectF(SR(6), SR(224), (REAL)w - SR(12), SR(16)), &alignNear, &bLog);
 }
 
 void paintWindow(HWND hwnd, HDC hdc) {

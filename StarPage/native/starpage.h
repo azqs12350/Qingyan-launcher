@@ -133,6 +133,12 @@ class App {
   Json configSnapshot() const;
   void updateConfig(const Json& patch);
   Json cloudStatus() const;
+  // 清空内存里的 store 缓存（noteTexts / indexText / storeCache_），换账号或登出时调用
+  void resetStoreMemory();
+  // 清空待推送队列与 dirty 标记（换账号时不能把旧账号的删除/改动带去新账号）
+  void clearPushState();
+  // 网络请求返回后校验账号没被切换过，避免旧账号数据写进新账号目录
+  bool accountStill(const std::string& account) const;
 
   std::wstring storeFile() const;
   std::wstring configFile() const;

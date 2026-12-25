@@ -49,9 +49,13 @@ static std::deque<Event> g_evts;
 static std::mutex g_procMutex;
 static HANDLE g_activeProcess = NULL;
 static std::atomic<bool> g_stopFlag(false);
+/* Cookie 扫描结果在线程间传递：worker 只写缓存 + 挂起待应用结果（持锁），
+   g_cookie 等 UI 状态一律由主线程在 backendDrain(EV_COOKIE) 里落盘，避免数据竞争 */
+static std::mutex g_cookieMutex;
 static std::wstring g_cookieJson;
 static long long g_cookieTs = 0;      // 扫描结果时刻（毫秒）
-static BOOL g_scanningCookie = FALSE;
+static bool g_cookiePending = false;
+static std::atomic<bool> g_scanningCookie(false);
 
 // ==================================================================== 基础工具
 
@@ -68,10 +72,18 @@ std::string toUtf8(const std::wstring &s)
 std::wstring toWide(const std::string &s)
 {
     if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
+    /* 子进程管道输出不一定是 UTF-8：yt-dlp / Python 经管道输出时在中文系统上
+       默认用系统 ANSI（GBK）。先按 UTF-8 严格解码，失败再退回 ANSI，避免乱码 */
+    UINT cp = CP_UTF8;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), NULL, 0);
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), NULL, 0);
+    }
+    if (n <= 0) return std::wstring();
     std::wstring out;
     out.resize(n);
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &out[0], n);
+    MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), &out[0], n);
     return out;
 }
 
@@ -429,22 +441,37 @@ static BOOL spawnWithPipes(const std::wstring &cmd, const std::wstring &cwd,
     return TRUE;
 }
 
-static void readPipeLines(HANDLE h, std::function<void(const std::string &)> onLine)
+static void readPipeLines(HANDLE h, const std::atomic<bool> &stopRead,
+                          std::function<void(const std::string &)> onLine)
 {
     char buf[8192];
     std::string pending;
     DWORD got = 0;
-    while (h && ReadFile(h, buf, sizeof(buf), &got, NULL) && got > 0) {
-        for (DWORD i = 0; i < got; i++) {
-            char c = buf[i];
+    auto feed = [&](const char *data, DWORD n) {
+        for (DWORD i = 0; i < n; i++) {
+            char c = data[i];
             if (c == '\n' || c == '\r') {
                 if (!pending.empty()) { onLine(pending); pending.clear(); }
             } else if (pending.size() < 4096) {
                 pending.push_back(c);
             }
         }
+    };
+    /* 用 PeekNamedPipe 轮询而不是阻塞 ReadFile：子进程退出后主线程置 stopRead，
+       读线程能自己把管道里剩余数据读完再退出，不会出现「主线程关句柄时读线程还阻塞在 ReadFile」 */
+    while (true) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) break;   /* 写端全部关闭，管道已断 */
+        if (avail == 0) {
+            if (stopRead.load()) break;
+            Sleep(8);
+            continue;
+        }
+        DWORD want = avail > (DWORD)sizeof(buf) ? (DWORD)sizeof(buf) : avail;
+        if (!ReadFile(h, buf, want, &got, NULL) || got == 0) break;
+        feed(buf, got);
     }
-    if (!pending.empty()) onLine(pending);
+    if (!pending.empty()) { onLine(pending); pending.clear(); }
 }
 
 // 返回：进程退出码；-1 启动失败；-2 超时/被中止
@@ -456,6 +483,7 @@ static int runChild(const std::wstring &cmd, const std::wstring &cwd,
     PROCESS_INFORMATION pi;
     int rc = -1;
     std::thread t1, t2;
+    std::atomic<bool> stopRead(false);
     std::mutex textMutex;
     std::string outText, errText;
     DWORD start = GetTickCount();
@@ -468,7 +496,7 @@ static int runChild(const std::wstring &cmd, const std::wstring &cwd,
     }
 
     t1 = std::thread([&]() {
-        readPipeLines(outR, [&](const std::string &line) {
+        readPipeLines(outR, stopRead, [&](const std::string &line) {
             {
                 std::lock_guard<std::mutex> lk(textMutex);
                 outText += line;
@@ -478,7 +506,7 @@ static int runChild(const std::wstring &cmd, const std::wstring &cwd,
         });
     });
     t2 = std::thread([&]() {
-        readPipeLines(errR, [&](const std::string &line) {
+        readPipeLines(errR, stopRead, [&](const std::string &line) {
             {
                 std::lock_guard<std::mutex> lk(textMutex);
                 errText += line;
@@ -511,10 +539,12 @@ static int runChild(const std::wstring &cmd, const std::wstring &cwd,
         rc = (int)code;
     }
 
-    closeHandle(outR);
-    closeHandle(errR);
+    /* 先让读线程收尾并 join，再关闭读端句柄；直接关正在被阻塞读的句柄是未定义行为 */
+    stopRead = true;
     if (t1.joinable()) t1.join();
     if (t2.joinable()) t2.join();
+    closeHandle(outR);
+    closeHandle(errR);
 
     {
         std::lock_guard<std::mutex> lk(g_procMutex);
@@ -650,11 +680,12 @@ static bool probeRange(const std::wstring &url, const std::wstring &referer,
             if (slash && cr[slash + 1]) *total = _wtoi64(cr + slash + 1);
         }
         if (*total <= 0) {
-            DWORD cl = 0, clSize = sizeof(cl);
-            if (WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &cl, &clSize,
-                                    WINHTTP_NO_HEADER_INDEX))
-                *total = (long long)cl;
+            /* Content-Length 按字符串读再转 64 位：NUMBER 标志只给 DWORD，>4GB 会截断 */
+            wchar_t clBuf[64] = {0};
+            DWORD clLen = sizeof(clBuf);
+            if (WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    clBuf, &clLen, WINHTTP_NO_HEADER_INDEX) && clBuf[0])
+                *total = _wtoi64(clBuf);
         }
         wchar_t finalBuf[4096] = {0};
         DWORD finalLen = sizeof(finalBuf);
@@ -704,7 +735,9 @@ static bool downloadChunkHttp(const std::wstring &url, long long start, long lon
     HINTERNET s = WinHttpOpen(L"LightningDL/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) return false;
-    WinHttpSetTimeouts(s, 10000, 20000, 20000, 60000);
+    /* 接收超时 10s：分块流每个 64KB 读间隔足够宽松，同时保证点「停止」时
+       worker 最多 10 秒就能退出（WinHttpReadData 是同步阻塞的） */
+    WinHttpSetTimeouts(s, 8000, 10000, 10000, 10000);
     HINTERNET c = WinHttpConnect(s, p.host.c_str(), (INTERNET_PORT)p.portNum, 0);
     HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", p.path.c_str(), NULL, WINHTTP_NO_REFERER,
                                         WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -730,11 +763,13 @@ static bool downloadChunkHttp(const std::wstring &url, long long start, long lon
                 if (f != INVALID_HANDLE_VALUE) {
                     BYTE buf[65536];
                     DWORD got = 0;
+                    long long writtenTotal = 0;
                     ok = true;
                     while (!g_stopFlag.load() &&
                            WinHttpReadData(r, buf, sizeof(buf), &got) && got > 0) {
                         DWORD written = 0;
                         if (!WriteFile(f, buf, got, &written, NULL) || written != got) { ok = false; break; }
+                        writtenTotal += got;
                         {
                             std::lock_guard<std::mutex> lk(g_progMutex);
                             g_progBytes += got;
@@ -742,6 +777,12 @@ static bool downloadChunkHttp(const std::wstring &url, long long start, long lon
                         }
                     }
                     CloseHandle(f);
+                    /* 连接中断/超时/被停止时读循环会提前退出：必须校验本分块字节数写满才算成功，
+                       否则既会丢数据，更会让 downloadMulti 以为全部成功而空等 30 分钟超时 */
+                    if (ok) {
+                        long long need = end - actualStart + 1;
+                        if (g_stopFlag.load() || writtenTotal != need) ok = false;
+                    }
                 }
             }
         }
@@ -781,6 +822,7 @@ static bool downloadMulti(const std::wstring &url, const std::wstring &dest, lon
 
     std::vector<std::thread> workers;
     std::atomic<int> failures(0);
+    std::atomic<int> done(0);
 
     for (int i = 0; i < actual; i++) {
         long long start = (long long)i * chunkSize;
@@ -791,6 +833,7 @@ static bool downloadMulti(const std::wstring &url, const std::wstring &dest, lon
         workers.emplace_back([&, start, end, part]() {
             if (!downloadChunkHttp(finalUrl, start, end, part, opt, NULL, 3))
                 failures.fetch_add(1);
+            done.fetch_add(1);
         });
     }
 
@@ -832,11 +875,14 @@ static bool downloadMulti(const std::wstring &url, const std::wstring &dest, lon
                 FindClose(h);
             }
             if (failures.load() == 0 && expected >= total) { okAll = true; break; }
+            /* 所有 worker 都已返回且没有失败计数，但落盘字节仍不足：立刻判失败，不再空等 30 分钟超时 */
+            if (failures.load() == 0 && done.load() == actual && expected < total) break;
         }
         if (failures.load() > 0 && now - idleSince > 30000) break;
         if (now - beganTick > 1800000) break;
         Sleep(200);
     }
+    /* 停止时最多等 worker 一轮读超时（10s）退出 */
     for (auto &t : workers) if (t.joinable()) t.join();
 
     if (g_stopFlag.load() || !okAll) {
@@ -882,7 +928,7 @@ static bool downloadSingle(const std::wstring &url, const std::wstring &dest,
     HINTERNET s = WinHttpOpen(L"LightningDL/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) return false;
-    WinHttpSetTimeouts(s, 10000, 20000, 20000, 60000);
+    WinHttpSetTimeouts(s, 8000, 10000, 10000, 10000);
     HINTERNET c = WinHttpConnect(s, p.host.c_str(), (INTERNET_PORT)p.portNum, 0);
     HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", p.path.c_str(), NULL, WINHTTP_NO_REFERER,
                                         WINHTTP_DEFAULT_ACCEPT_TYPES,
@@ -924,6 +970,13 @@ static bool downloadSingle(const std::wstring &url, const std::wstring &dest,
                         }
                     }
                     CloseHandle(f);
+                    /* 中途断线/超时/被停止时读循环会提前退出：必须收满 total 字节才算成功，
+                       否则半截文件会被当成下载完成 */
+                    if (ok) {
+                        if (g_stopFlag.load()) ok = false;
+                        else if (total > 0 && received != total) ok = false;
+                        else if (received <= 0) ok = false;
+                    }
                 }
             }
         }
@@ -964,17 +1017,26 @@ static std::vector<std::wstring> extractUrls(const std::wstring &raw)
     for (size_t i = 0; i < raw.size(); i++) {
         wchar_t c = raw[i];
         if (!inUrl) {
-            if ((c == L'h' || c == L'H') && i + 7 < raw.size() &&
-                (raw.compare(i, 7, L"http://") == 0 || raw.compare(i, 8, L"https://") == 0)) {
-                inUrl = true;
-                u.clear();
-                u.push_back(c);
+            if (c == L'h' || c == L'H') {
+                /* 协议名不区分大小写：HTTPS:// 也算；"http://" 7 字符，"https://" 8 字符 */
+                std::wstring head = lowerStr(raw.substr(i, 8));
+                bool isHttp = head.compare(0, 7, L"http://") == 0;
+                bool isHttps = head.compare(0, 8, L"https://") == 0;
+                if (isHttp || isHttps) {
+                    inUrl = true;
+                    u.clear();
+                    u.push_back(c);
+                }
             }
             continue;
         }
         if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'`' || c == L'\'' ||
             c == L'"' || c == L'<' || c == L'>' || c == L'，' || c == L'。' || c == L'！' ||
-            c == L'？' || c == L'、') {
+            c == L'？' || c == L'、' || c == L'；' || c == L'：' ||
+            /* 中文全角引号/括号：分享文案里很常见，如 看这个“https://b23.tv/xxx” */
+            c == L'“' || c == L'”' || c == L'‘' || c == L'’' || c == L'（' || c == L'）' ||
+            c == L'【' || c == L'】' || c == L'《' || c == L'》' || c == L'「' || c == L'」' ||
+            c == L'『' || c == L'』' || c == L'〔' || c == L'〕') {
             inUrl = false;
             if (!u.empty()) out.push_back(u);
             u.clear();
@@ -1137,7 +1199,9 @@ static std::wstring cookieHeaderFrom(const std::wstring &path)
     std::wstring all = readTextFile(path);
     std::wstring out;
     for (auto &line : splitLines(all)) {
-        if (line.empty() || line[0] == L'#') continue;
+        /* 标准 cookies.txt 里 HttpOnly Cookie 写作 "#HttpOnly_.domain..."，不能当注释跳过 */
+        if (line.compare(0, 10, L"#HttpOnly_") == 0) line = line.substr(10);
+        else if (line.empty() || line[0] == L'#') continue;
         std::vector<std::wstring> parts;
         std::wstring cur;
         for (wchar_t c : line) {
@@ -1158,6 +1222,8 @@ struct CookieSummary {
     bool valid = false;
     bool hasLogin = false;
     int ok = 0, total = 0, fail = 0;
+    bool appBound = false;      // Chrome 127+ App-Bound 加密（v20），外部无法解密
+    int v20 = 0;                // 失败项中 v20 前缀的条数
     std::wstring cookiesTxt;
     long long importedAt = 0, earliestExpires = 0;
     bool bili = false, douyin = false, ks = false, xhs = false;
@@ -1165,6 +1231,9 @@ struct CookieSummary {
     std::vector<std::pair<std::wstring, std::wstring>> highValue;   // [platform] text, detail
     std::vector<std::pair<std::wstring, std::vector<std::wstring>>> domains;
 };
+
+/* worker 扫到的新 Cookie 摘要先挂起，由主线程 backendDrain 取出应用（见 g_cookieMutex） */
+static CookieSummary g_pendingCookie;
 
 static CookieSummary parseCookieJson(const std::wstring &json, const std::string &raw)
 {
@@ -1177,6 +1246,8 @@ static CookieSummary parseCookieJson(const std::wstring &json, const std::string
     cs.total = (int)j.numAt("total");
     cs.ok = (int)j.numAt("ok");
     cs.fail = (int)j.numAt("fail");
+    cs.appBound = j.boolAt("appBound");
+    cs.v20 = (int)j.numAt("v20");
     cs.hasLogin = j.boolAt("hasLogin");
     cs.cookiesTxt = toWide(j.strAt("cookiesTxt"));
     cs.importedAt = (long long)j.numAt("importedAt");
@@ -1235,13 +1306,33 @@ static void buildCookieReport(const CookieSummary &cs)
 {
     g_modal.type = 1;
     g_modal.title = L"Cookie 导入报告";
+    g_modal.lines.clear();
+    if (cs.appBound && cs.ok == 0) {
+        /* Chrome 127+ 的 App-Bound 加密：密钥受系统级服务保护，本地无法解密，
+           这里不再上报「失败 63」这种看不出原因的统计，直接说明原因与替代方案 */
+        g_modal.title = L"Chrome Cookie 无法直接解密";
+        wchar_t sub[200];
+        swprintf(sub, 200, L"chrome · %d 条 Cookie 全部是 v20 App-Bound 加密，0 条可解", cs.total);
+        g_modal.sub = sub;
+        g_modal.icon = 3;
+        g_modal.lines.push_back({ L"Chrome 127 起启用了 App-Bound 加密：Cookie 密钥由 Chrome 经系统服务保管，", LK_LINE });
+        g_modal.lines.push_back({ L"外部程序（本工具、yt-dlp 等）都无法解密本地 Cookies 库，不是数据库损坏。", LK_DIM });
+        g_modal.lines.push_back({ L"", LK_DIM });
+        g_modal.lines.push_back({ L"改用浏览器导出的 cookies.txt（约 30 秒）：", LK_ACCENT });
+        g_modal.lines.push_back({ L"  1. 在 Chrome 安装扩展「Get cookies.txt LOCALLY」", LK_LINE });
+        g_modal.lines.push_back({ L"  2. 打开已登录的 B站 / 抖音 页面，点扩展 → Export → 得到 cookies.txt", LK_LINE });
+        g_modal.lines.push_back({ L"  3. 点下方「选择 cookies.txt…」选中刚导出的文件即可", LK_LINE });
+        g_modal.lines.push_back({ L"  （也可把文件命名为 cookies.txt 放进 video 目录，下次自动加载）", LK_DIM });
+        g_modal.lines.push_back({ L"", LK_DIM });
+        g_modal.lines.push_back({ L"文件只在本机读取、用于携带登录态，不会上传。", LK_DIM });
+        return;
+    }
     wchar_t sub[160];
     swprintf(sub, 160, L"%ls  ·  总计 %d  ·  成功 %d  ·  失败 %d", cs.browser.c_str(), cs.total, cs.ok, cs.fail);
     g_modal.sub = sub;
     if (cs.total == 0) g_modal.icon = 2;
     else if (cs.fail == 0) g_modal.icon = 1;
     else g_modal.icon = (cs.ok > cs.fail) ? 2 : 3;
-    g_modal.lines.clear();
     if (!cs.highValue.empty()) {
         g_modal.lines.push_back({ L"高价值登录 Cookie", LK_ACCENT });
         for (size_t i = 0; i < cs.highValue.size() && i < 15; i++)
@@ -1446,8 +1537,11 @@ struct CookieRow {
     bool secure = false;
 };
 
-static bool decryptCookieValue(const std::vector<BYTE> &blob, const std::vector<BYTE> &key,
-                               std::wstring &plain)
+/* 解出 Cookie 明文原始字节（v10/v11/v20/v21 = AES-256-GCM，其余 = DPAPI）。
+   不在函数内转宽字符：Chrome 130+ 的 v24 明文前有 32 字节 host_key 哈希前缀，
+   必须先按字节剥离，再转字符串 */
+static bool decryptCookieRaw(const std::vector<BYTE> &blob, const std::vector<BYTE> &key,
+                             std::vector<BYTE> &out)
 {
     if (blob.size() >= 3) {
         const BYTE *p = blob.data();
@@ -1458,19 +1552,17 @@ static bool decryptCookieValue(const std::vector<BYTE> &blob, const std::vector<
             size_t ctLen = blob.size() - 3 - 12 - 16;
             const BYTE *ct = p + 3 + 12;
             const BYTE *tag = p + blob.size() - 16;
-            std::vector<BYTE> out;
-            if (!aesGcmDecrypt(key, nonce, ct, ctLen, tag, out)) return false;
-            std::string s((const char *)out.data(), out.size());
-            plain = toWide(s);
-            return true;
+            return aesGcmDecrypt(key, nonce, ct, ctLen, tag, out) && !out.empty();
         }
     }
-    std::vector<BYTE> out;
-    if (!dpapiDecrypt(blob.data(), blob.size(), out)) return false;
-    std::string s((const char *)out.data(), out.size());
-    plain = toWide(s);
-    return true;
+    return dpapiDecrypt(blob.data(), blob.size(), out);
 }
+
+/* 高价值登录态 Cookie 名（Chrome 库扫描和 cookies.txt 导入共用一份） */
+static const std::set<std::wstring> g_hvNames = {
+    L"SESSDATA", L"bili_jct", L"DedeUserID", L"ttwid", L"sessionid", L"sid_guard",
+    L"did", L"passport_csrf_token", L"kuaishou_api_csrf_token", L"a1", L"web_session",
+    L"webId", L"gid", L"customer-sso-cookie", L"logged_in", L"SUB", L"SUBP"};
 
 /* 输出契约与 scan_cookies.py 完全一致，供 parseCookieJson 复用 */
 static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
@@ -1543,11 +1635,6 @@ static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
     std::vector<std::pair<std::wstring, std::wstring>> highValue;   // [platform] host|name=value
     long long earliest = 0;
 
-    static std::set<std::wstring> hvNames = {
-        L"SESSDATA", L"bili_jct", L"DedeUserID", L"ttwid", L"sessionid", L"sid_guard",
-        L"did", L"passport_csrf_token", L"kuaishou_api_csrf_token", L"a1", L"web_session",
-        L"webId", L"gid", L"customer-sso-cookie", L"logged_in", L"SUB", L"SUBP"};
-
     for (size_t di = 0; di < dbs.size(); di++) {
         std::wstring tmp = std::wstring(tempDir) + L"qy_cookies_" + std::to_wstring(GetCurrentProcessId()) +
                            L"_" + std::to_wstring(di) + L".db";
@@ -1565,6 +1652,15 @@ static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
             continue;
         }
         void *stmt = NULL;
+        int dbVer = 0;
+        {
+            void *mstmt = NULL;
+            const char *msql = "SELECT CAST(value AS INTEGER) FROM meta WHERE key='version'";
+            if (sqlite.prepare_v2(db, msql, -1, &mstmt, NULL) == 0 && mstmt) {
+                if (sqlite.step(mstmt) == 100) dbVer = (int)sqlite.column_int64(mstmt, 0);
+                sqlite.finalize(mstmt);
+            }
+        }
         const char *sql =
             "SELECT host_key,name,encrypted_value,path,expires_utc,is_secure FROM cookies "
             "WHERE encrypted_value IS NOT NULL AND LENGTH(encrypted_value) > 15";
@@ -1588,9 +1684,11 @@ static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
                 std::vector<BYTE> blob((BYTE *)evP, (BYTE *)evP + (evLen > 0 ? evLen : 0));
 
                 std::wstring plain;
+                std::vector<BYTE> raw;
                 bool ok = false;
                 for (auto &k : keys) {
-                    if (decryptCookieValue(blob, k, plain)) { ok = true; break; }
+                    raw.clear();
+                    if (decryptCookieRaw(blob, k, raw)) { ok = true; break; }
                 }
                 if (!ok) {
                     failCount++;
@@ -1601,6 +1699,12 @@ static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
                     }
                     continue;
                 }
+                /* Chrome 130+（Cookies 库 meta.version >= 24）：明文 = 32 字节 SHA256(host_key) + 值。
+                   不剥离会把二进制垃圾混进 Cookie 值，导出的 cookies.txt 直接失效 */
+                if (dbVer >= 24 && raw.size() > 32)
+                    raw.erase(raw.begin(), raw.begin() + 32);
+                if (!raw.empty())
+                    plain = toWide(std::string((const char *)raw.data(), raw.size()));
                 okCount++;
                 domainNames[host].push_back(name);
                 CookieRow row;
@@ -1612,7 +1716,7 @@ static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
                 row.secure = secure != 0;
                 all.push_back(row);
 
-                if (hvNames.count(name)) {
+                if (g_hvNames.count(name)) {
                     std::wstring plat = platformOf(host);
                     std::wstring v = plain.size() > 80 ? plain.substr(0, 80) : plain;
                     highValue.push_back({plat, host + L"|" + name + L"=" + v});
@@ -1660,6 +1764,8 @@ static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
     j.set("total", qy::Json(total));
     j.set("ok", qy::Json(okCount));
     j.set("fail", qy::Json(failCount));
+    j.set("v20", qy::Json(v20Count));
+    j.set("appBound", qy::Json(v20Count > 0));
     j.set("hasLogin", qy::Json(hasLogin));
     qy::Json login = qy::Json::object();
     for (const wchar_t *p : {L"bilibili", L"douyin", L"kuaishou", L"xiaohongshu", L"github", L"weibo"}) {
@@ -1701,51 +1807,291 @@ static bool scanCookiesNative(std::wstring &err, std::string &jsonOut)
     if (okCount > 0) j.set("cookiesTxt", qy::Json(toUtf8(txtPath)));
 
     jsonOut = j.dump(0);
-    if (okCount == 0 && v20Count > 0)
-        postLog(L"× Chrome 已启用 v20（App-Bound）加密，本地解不开；请用浏览器插件导出 cookies.txt", LK_WARN);
     return !jsonOut.empty();
+}
+
+/* ---------------- cookies.txt（Netscape 格式，浏览器扩展导出）导入 ----------------
+   Chrome 127+ 的 v20 App-Bound 加密无法从外部解密，cookies.txt 是通用且可靠的替代路径。
+   解析出与 Chrome 扫描同构的 CookieSummary，供报告、状态显示以及 yt-dlp --cookies /
+   网页抓取 Cookie 头直接使用 */
+static bool buildCookiesTxtSummary(const std::wstring &path, CookieSummary &cs)
+{
+    cs = CookieSummary();
+    if (path.empty() || !pathExists(path)) return false;
+    std::wstring all = readTextFile(path);
+    std::map<std::wstring, std::vector<std::wstring>> domainNames;
+    std::vector<std::pair<std::wstring, std::wstring>> highValue;
+    std::set<std::wstring> hvPlatforms;
+    long long earliest = 0;
+    int total = 0;
+    for (auto &rawLine : splitLines(all)) {
+        std::wstring line = rawLine;
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) line.pop_back();
+        if (line.empty()) continue;
+        if (line.compare(0, 10, L"#HttpOnly_") == 0) line = line.substr(10);
+        else if (line[0] == L'#') continue;
+        std::vector<std::wstring> parts;
+        std::wstring cur;
+        for (wchar_t c : line) {
+            if (c == L'\t') { parts.push_back(cur); cur.clear(); }
+            else cur.push_back(c);
+        }
+        parts.push_back(cur);
+        if (parts.size() < 7) continue;
+        std::wstring domain = parts[0], cname = parts[5], value = parts[6];
+        if (cname.empty()) continue;
+        total++;
+        domainNames[domain].push_back(cname);
+        if (g_hvNames.count(cname)) {
+            std::wstring plat = platformOf(domain);
+            std::wstring v = value.size() > 80 ? value.substr(0, 80) : value;
+            highValue.push_back({ plat, domain + L"|" + cname + L"=" + v });
+            hvPlatforms.insert(plat);
+        }
+        long long exp = _wtoi64(parts[4].c_str());
+        if (exp > 0 && (earliest == 0 || exp < earliest)) earliest = exp;
+    }
+    if (total == 0) return false;
+
+    cs.valid = true;
+    cs.total = total;
+    cs.ok = total;
+    cs.fail = 0;
+    cs.appBound = false;
+    cs.v20 = 0;
+    cs.cookiesTxt = path;
+    cs.browser = L"cookies.txt";
+    cs.importedAt = (long long)time(NULL);
+    cs.earliestExpires = earliest;
+    cs.hasLogin = !hvPlatforms.empty();
+    cs.bili = hvPlatforms.count(L"bilibili") > 0;
+    cs.douyin = hvPlatforms.count(L"douyin") > 0;
+    cs.ks = hvPlatforms.count(L"kuaishou") > 0;
+    cs.xhs = hvPlatforms.count(L"xiaohongshu") > 0;
+    cs.highValue = highValue;
+    for (auto &d : domainNames) {
+        std::vector<std::wstring> names;
+        std::wstring head = d.first + L"  -  " + std::to_wstring((int)d.second.size());
+        names.push_back(head);
+        for (size_t i = 0; i < d.second.size() && i < 8; i++) names.push_back(d.second[i]);
+        cs.domains.push_back({ d.first, names });
+    }
+    return true;
+}
+
+/* CookieSummary → 与 scanCookiesNative 同构的 JSON，走同一条缓存/挂起通道 */
+static std::string cookieSummaryToJson(const CookieSummary &cs)
+{
+    qy::Json j = qy::Json::object();
+    j.set("browser", qy::Json(toUtf8(cs.browser)));
+    qy::Json ks = qy::Json::array();
+    j.set("key_sources", ks);
+    j.set("total", qy::Json(cs.total));
+    j.set("ok", qy::Json(cs.ok));
+    j.set("fail", qy::Json(cs.fail));
+    j.set("v20", qy::Json(cs.v20));
+    j.set("appBound", qy::Json(cs.appBound));
+    j.set("hasLogin", qy::Json(cs.hasLogin));
+    qy::Json login = qy::Json::object();
+    login.set("bilibili", qy::Json(cs.bili));
+    login.set("douyin", qy::Json(cs.douyin));
+    login.set("kuaishou", qy::Json(cs.ks));
+    login.set("xiaohongshu", qy::Json(cs.xhs));
+    j.set("loginStatus", login);
+    qy::Json hv = qy::Json::array();
+    for (auto &h : cs.highValue) {
+        std::wstring body = h.second;
+        size_t bar = body.find(L'|');
+        std::wstring domain = bar == std::wstring::npos ? body : body.substr(0, bar);
+        std::wstring nv = bar == std::wstring::npos ? L"" : body.substr(bar + 1);
+        size_t eq = nv.find(L'=');
+        std::wstring name = eq == std::wstring::npos ? nv : nv.substr(0, eq);
+        std::wstring value = eq == std::wstring::npos ? L"" : nv.substr(eq + 1);
+        qy::Json item = qy::Json::object();
+        item.set("platform", qy::Json(toUtf8(h.first)));
+        item.set("domain", qy::Json(toUtf8(domain)));
+        item.set("name", qy::Json(toUtf8(name)));
+        item.set("value", qy::Json(toUtf8(value)));
+        hv.push(item);
+    }
+    j.set("highValue", hv);
+    qy::Json domains = qy::Json::object();
+    for (auto &d : cs.domains) {
+        /* cs.domains[i].second = [标题行, Cookie 名...]；ok_names 只放 Cookie 名，ok_count 是条数 */
+        int cnt = d.second.empty() ? 0 : (int)d.second.size() - 1;
+        qy::Json item = qy::Json::object();
+        qy::Json names = qy::Json::array();
+        for (size_t i = 1; i < d.second.size() && i <= 8; i++) names.push(qy::Json(toUtf8(d.second[i])));
+        item.set("ok_names", names);
+        item.set("ok_count", qy::Json(cnt));
+        item.set("fail", qy::Json(0));
+        domains.set(toUtf8(d.first), item);
+    }
+    j.set("domains", domains);
+    j.set("importedAt", qy::Json((double)cs.importedAt));
+    j.set("earliestExpires", qy::Json((double)cs.earliestExpires));
+    if (!cs.cookiesTxt.empty()) j.set("cookiesTxt", qy::Json(toUtf8(cs.cookiesTxt)));
+    return j.dump(0);
+}
+
+/* video\cookies.txt（可由用户在弹窗中选择文件后复制而来，也可手动放入） */
+static std::wstring userCookiesTxtPath(void)
+{
+    return pathJoin(appDir(), L"cookies.txt");
+}
+
+static bool tryUserCookiesTxt(CookieSummary &cs)
+{
+    std::vector<std::wstring> cands = { userCookiesTxtPath(), pathJoin(appDir(), L"bin\\cookies.txt") };
+    for (auto &p : cands) {
+        CookieSummary tmp;
+        if (pathExists(p) && buildCookiesTxtSummary(p, tmp)) {
+            cs = tmp;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 弹窗「选择 cookies.txt…」选中文件后调用（主线程）：统一复制到 video\cookies.txt 固定位置，
+   生成本地摘要并走 EV_COOKIE 报告流程，之后下载任务自动携带该 cookies.txt */
+BOOL backendImportCookieFile(const std::wstring &path)
+{
+    CookieSummary cs;
+    if (!buildCookiesTxtSummary(path, cs)) {
+        logAppend(L"× 所选文件不是有效的 cookies.txt（没有 Netscape 格式的 Cookie 行）", LK_FAIL);
+        return FALSE;
+    }
+    std::wstring fixed = userCookiesTxtPath();
+    if (_wcsicmp(path.c_str(), fixed.c_str()) != 0) {
+        CopyFileW(path.c_str(), fixed.c_str(), FALSE);
+        if (pathExists(fixed)) cs.cookiesTxt = fixed;
+    }
+    std::string json = cookieSummaryToJson(cs);
+    {
+        std::lock_guard<std::mutex> lk(g_cookieMutex);
+        g_cookieJson = toWide(json);
+        g_cookieTs = (long long)GetTickCount64();
+        g_pendingCookie = cs;
+        g_cookiePending = true;
+    }
+    Event e;
+    e.type = EV_COOKIE;
+    e.ok = cs.hasLogin;
+    e.total = cs.total;
+    e.okCount = cs.ok;
+    e.extra = L"report";
+    backendPost(e);
+    return TRUE;
+}
+
+static bool processRunning(const wchar_t *exeName)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) { found = true; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static void closeChromeQuiet(void)
+{
+    bool running = processRunning(L"chrome.exe") || processRunning(L"chromex.exe");
+    if (!running) {
+        postLog(L"  未检测到运行中的 Chrome，跳过关闭步骤", LK_DIM);
+        return;
+    }
+    postLog(L"  关闭 Chrome 浏览器...", LK_DIM);
+    /* 直接调用 taskkill（不经 cmd）；不再把它的输出转发进日志：中文系统上 taskkill 输出是
+       GETCONSOLEOUTPUTCP=936（GBK），之前原样转发并按 UTF-8 显示导致日志乱码。
+       这里只按实际进程是否退出给出程序自己的中文提示 */
+    runChild(L"taskkill /F /IM chrome.exe /IM chromex.exe", appDir(), nullptr, NULL, 12000, NULL);
+    Sleep(400);   /* 给进程退出、数据库文件句柄释放留一点时间 */
+    bool left = processRunning(L"chrome.exe") || processRunning(L"chromex.exe");
+    if (!left) postLog(L"  已关闭 Chrome", LK_DIM);
+    else postLog(L"  有 Chrome 进程未能关闭，继续尝试读取（数据库可能被占用）", LK_WARN);
 }
 
 static bool scanCookiesBlocking(bool userInitiated, CookieSummary *out)
 {
-    if (userInitiated) {
-        postLog(L"测试 Cookie: 关闭 Chrome 浏览器...", LK_DIM);
-        std::wstring killCmd = L"cmd /c taskkill /F /IM chrome.exe /IM chromex.exe";
-        runChild(killCmd, appDir(), [](const std::string &l, bool) {
-            std::wstring w = cleanLog(toWide(l));
-            if (!w.empty()) postLog(L"  " + w, LK_DIM);
-        }, NULL, 12000, NULL);
-    }
+    if (userInitiated) closeChromeQuiet();
 
-    postLog(L"  读取 Chrome Cookie 库（本地解密）...", LK_DIM);
+    postLog(userInitiated ? L"  读取 Chrome Cookie 库（本地解密）..." : L"  检测 Chrome Cookie...", LK_DIM);
     std::wstring err;
     std::string outText;
-    if (!scanCookiesNative(err, outText) || outText.empty()) {
-        postLog(L"× Cookie 扫描失败: " + (err.empty() ? L"没有读到可用的 Cookie" : err), LK_FAIL);
-        return false;
+    CookieSummary cs;
+    bool nativeOk = scanCookiesNative(err, outText) && !outText.empty();
+    std::wstring json;
+    if (nativeOk) {
+        json = toWide(outText);
+        cs = parseCookieJson(json, toUtf8(json));
+        if (!cs.valid) nativeOk = false;
     }
-    std::wstring json = toWide(outText);
-    CookieSummary cs = parseCookieJson(json, toUtf8(json));
-    if (!cs.valid) {
-        bool okFlag = false;
-        qy::Json j = qy::Json::parse(toUtf8(json), &okFlag);
-        std::wstring err = okFlag ? toWide(j.strAt("error")) : L"";
-        postLog(L"× Cookie 读取失败: " + (err.empty() ? L"返回内容无法解析" : err), LK_FAIL);
+
+    if (nativeOk && cs.ok == 0) {
+        /* 本地库一条都解不开（Chrome 127+ v20 App-Bound）：优先改用用户导出的 cookies.txt */
+        CookieSummary txt;
+        if (tryUserCookiesTxt(txt)) {
+            postLog(L"  Chrome 本地库为 App-Bound 加密，已改用 cookies.txt（" + std::to_wstring(txt.ok) + L" 条）", LK_OK);
+            std::string json2 = cookieSummaryToJson(txt);
+            {
+                std::lock_guard<std::mutex> lk(g_cookieMutex);
+                g_cookieJson = toWide(json2);
+                g_cookieTs = (long long)GetTickCount64();
+                g_pendingCookie = txt;
+                g_cookiePending = true;
+            }
+            if (out) *out = txt;
+            return true;
+        }
+        if (cs.appBound && userInitiated) {
+            postLog(L"× Chrome Cookie 为 App-Bound（v20）加密，本地无法解密（共 " +
+                    std::to_wstring(cs.total) + L" 条）", LK_FAIL);
+            postLog(L"  解决：用浏览器扩展导出 cookies.txt，再点「导入 Cookie」→「选择 cookies.txt…」", LK_WARN);
+        }
+    }
+
+    if (!nativeOk) {
+        if (userInitiated)
+            postLog(L"× Cookie 扫描失败: " + (err.empty() ? L"没有读到可用的 Cookie" : err), LK_FAIL);
+        CookieSummary txt;
+        if (tryUserCookiesTxt(txt)) {
+            postLog(L"  已改用 cookies.txt（" + std::to_wstring(txt.ok) + L" 条）", LK_OK);
+            std::string json2 = cookieSummaryToJson(txt);
+            {
+                std::lock_guard<std::mutex> lk(g_cookieMutex);
+                g_cookieJson = toWide(json2);
+                g_cookieTs = (long long)GetTickCount64();
+                g_pendingCookie = txt;
+                g_cookiePending = true;
+            }
+            if (out) *out = txt;
+            return true;
+        }
         return false;
     }
 
-    g_cookieJson = json;
-    g_cookieTs = (long long)GetTickCount64();
-    g_lastScanTick = g_cookieTs;
-    applyCookieSummary(cs);
+    {
+        std::lock_guard<std::mutex> lk(g_cookieMutex);
+        g_cookieJson = json;
+        g_cookieTs = (long long)GetTickCount64();
+        g_pendingCookie = cs;
+        g_cookiePending = true;
+    }
     if (out) *out = cs;
     return true;
 }
 
 void backendScanCookies(BOOL userInitiated)
 {
-    if (g_scanningCookie) return;
-    g_scanningCookie = TRUE;
+    if (g_scanningCookie.exchange(true)) return;
     statusSet(userInitiated ? L"正在关闭 Chrome..." : L"正在检测 Cookie...");
     std::thread([userInitiated]() {
         CookieSummary cs;
@@ -1759,26 +2105,46 @@ void backendScanCookies(BOOL userInitiated)
             e.extra = userInitiated ? L"report" : L"silent";
             backendPost(e);
         }
-        g_scanningCookie = FALSE;
-        statusSet(g_downloading ? L"正在下载..." : L"就绪");
+        g_scanningCookie = false;
+        /* 状态文本交给主线程决定（text 为空 = 按是否在下载恢复） */
+        Event se;
+        se.type = EV_STATUSTEXT;
+        se.text = L"";
+        backendPost(se);
     }).detach();
 }
 
-// 进行下载前的 Cookie 预检：10 分钟缓存
+// 进行下载前的 Cookie 预检：10 分钟缓存（只有拿到可用 Cookie 才命中缓存）
 static bool ensureCookieForJob(CookieSummary *cs)
 {
     const long long ttl = 10 * 60 * 1000;
-    if (!g_cookieJson.empty() && g_lastScanTick > 0 &&
-        (long long)GetTickCount64() - g_lastScanTick < ttl) {
-        bool okFlag = false;
-        qy::Json j = qy::Json::parse(toUtf8(g_cookieJson), &okFlag);
-        if (okFlag) {
-            *cs = parseCookieJson(g_cookieJson, toUtf8(g_cookieJson));
-            return cs->valid;
+    auto readCache = [&](CookieSummary *dst, bool requireOk) -> bool {
+        std::lock_guard<std::mutex> lk(g_cookieMutex);
+        if (g_cookieJson.empty() || g_cookieTs <= 0) return false;
+        if ((long long)GetTickCount64() - g_cookieTs >= ttl) return false;
+        CookieSummary c = parseCookieJson(g_cookieJson, toUtf8(g_cookieJson));
+        if (!c.valid) return false;
+        if (requireOk && c.ok <= 0) return false;
+        *dst = c;
+        return true;
+    };
+    if (readCache(cs, true)) return true;
+
+    /* 与手动「导入 Cookie」互斥：手动扫描进行中就等它结束（最多 30 秒），避免并发读库/同时写 cookies_export.txt */
+    if (g_scanningCookie.exchange(true)) {
+        for (int i = 0; i < 300; i++) {
+            if (!g_scanningCookie.load()) break;
+            Sleep(100);
         }
+        if (readCache(cs, true)) return true;
+        CookieSummary c;
+        if (readCache(&c, false)) { *cs = c; return true; }
+        return false;
     }
     CookieSummary out;
-    if (scanCookiesBlocking(false, &out)) {
+    bool ok = scanCookiesBlocking(false, &out);
+    g_scanningCookie = false;
+    if (ok) {
         *cs = out;
         return true;
     }
@@ -1807,14 +2173,15 @@ struct Result {
     std::wstring reason;
 };
 
-static const wchar_t *QUALITY_FMT[5] = {
+static const wchar_t *QUALITY_FMT[6] = {
     L"bestvideo[height<=1080][fps>=58]+bestaudio/best[height<=1080][fps>=58]",
     L"bestvideo[height<=1080]+bestaudio/best[height<=1080]",
     L"bestvideo[height<=720]+bestaudio/best[height<=720]",
     L"bestvideo[height<=480]+bestaudio/best[height<=480]",
     L"bestvideo[height<=360]+bestaudio/best[height<=360]",
+    L"worstvideo+worstaudio/worst",
 };
-static const wchar_t *QUALITY_LABEL[5] = { L"1080p60", L"1080p", L"720p", L"480p", L"360p" };
+static const wchar_t *QUALITY_LABEL[6] = { L"1080p60", L"1080p", L"720p", L"480p", L"360p", L"最低画质" };
 
 static int startQualityIndex(int selected)
 {
@@ -1823,7 +2190,7 @@ static int startQualityIndex(int selected)
     case 2: return 2;
     case 3: return 3;
     case 4: return 4;
-    case 5: return 4;
+    case 5: return 5;   /* 最低画质：真正取最小体积的音视频流，不再按 360p 档取“≤360 里最好的” */
     default: return 0;
     }
 }
@@ -1863,7 +2230,7 @@ static bool runYtDlp(const Job &job, const std::wstring &url, int qIdx, const st
     const wchar_t *fmt = QUALITY_FMT[qIdx];
     const wchar_t *label = QUALITY_LABEL[qIdx];
 
-    std::wstring cmd = quoteArg(ytdlpExe()) + L" --no-warnings --newline";
+    std::wstring cmd = quoteArg(ytdlpExe()) + L" --no-warnings --newline --encoding utf-8";
     std::wstring ff = ffmpegExe();
     if (pathExists(ff)) cmd += L" --ffmpeg-location " + quoteArg(dirOf(ff));
     if (!job.cookiesTxt.empty() && pathExists(job.cookiesTxt)) cmd += L" --cookies " + quoteArg(job.cookiesTxt);
@@ -1922,10 +2289,12 @@ static bool runYtDlp(const Job &job, const std::wstring &url, int qIdx, const st
 
     /* 大会员判定只看错误流，且只在 B站：标题/日志里出现“会员”“4k”不能当作权限问题 */
     std::wstring errLow = lowerStr(errTail);
-    res->premium = job.platform == PLAT_BILI &&
-                   (errLow.find(L"premium") != std::wstring::npos ||
-                    errLow.find(L"会员") != std::wstring::npos ||
-                    errLow.find(L"大会员") != std::wstring::npos);
+    /* 只置真、不清零：jobRun 会在降级尝试之间累计，降级成功那次 stderr 里通常没有会员字样 */
+    if (job.platform == PLAT_BILI &&
+        (errLow.find(L"premium") != std::wstring::npos ||
+         errLow.find(L"会员") != std::wstring::npos ||
+         errLow.find(L"大会员") != std::wstring::npos))
+        res->premium = true;
 
     if (g_stopFlag.load()) { res->reason = L"用户停止"; return false; }
     if (rc == 0) { res->ok = true; return true; }
@@ -1942,6 +2311,24 @@ static bool runYtDlp(const Job &job, const std::wstring &url, int qIdx, const st
         }
     }
     return false;
+}
+
+/* 同名文件已存在时另起 "名称 (2).ext"，不覆盖用户之前的下载 */
+static std::wstring uniquePath(const std::wstring &p)
+{
+    if (!pathExists(p)) return p;
+    size_t slash = p.find_last_of(L"\\/");
+    size_t dot = p.find_last_of(L'.');
+    std::wstring base = p, ext;
+    if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash + 1)) {
+        base = p.substr(0, dot);
+        ext = p.substr(dot);
+    }
+    for (int k = 2; k < 1000; k++) {
+        std::wstring c = base + L" (" + std::to_wstring(k) + L")" + ext;
+        if (!pathExists(c)) return c;
+    }
+    return p;
 }
 
 /* 网页抓取 */
@@ -2093,18 +2480,22 @@ static bool runWebScan(const Job &job, const std::wstring &url, const std::wstri
         wchar_t idx[32];
         if (videos.size() == 1) fname = safeBase + ext;
         else { swprintf(idx, 32, L"-%d", (int)i + 1); fname = safeBase + idx + ext; }
-        std::wstring fpath = pathJoin(pageDir, fname);
+        std::wstring fpath = uniquePath(pathJoin(pageDir, fname));
 
         postLog(L"  [" + std::to_wstring(i + 1) + L"/" + std::to_wstring(videos.size()) + L"] " +
                 kind + L" " + std::to_wstring(reso) + L"p -> " + fname, LK_LINE);
 
         bool oneOk = false;
         if (kind == L"m3u8") {
-            std::wstring cmd = quoteArg(ffmpegExe()) + L" -y -i " + quoteArg(vurl) +
-                               L" -c copy -bsf:a aac_adtstoasc " + quoteArg(fpath);
+            /* hls 分片常带防盗链：把页面地址当 Referer，并带上 UA / Cookie；不再写死 aac_adtstoasc */
+            std::wstring hdr = L"Referer: " + url + L"\r\n";
+            hdr += L"User-Agent: " + defaultUA() + L"\r\n";
+            if (!opt.cookie.empty()) hdr += L"Cookie: " + opt.cookie + L"\r\n";
+            std::wstring cmd = quoteArg(ffmpegExe()) + L" -y -headers " + quoteArg(hdr) +
+                               L" -i " + quoteArg(vurl) + L" -c copy " + quoteArg(fpath);
             int rc = runChild(cmd, pageDir, [](const std::string &, bool) {}, NULL, 0, NULL);
             oneOk = (rc == 0 && pathExists(fpath));
-            if (!oneOk) postLog(L"    × ffmpeg 抓流失败", LK_FAIL);
+            if (!oneOk && !g_stopFlag.load()) postLog(L"    × ffmpeg 抓流失败", LK_FAIL);
         } else {
             size_t bi = 0, bs = 0;
             double pct = 0;
@@ -2302,13 +2693,16 @@ static void jobRun(Job job, int qualityIdx)
             ok = runPlaywright(job, norm, raw, &res);
         } else {
             int qBegin = startQualityIndex(job.qualityIdx);
-            for (int q = qBegin; q < 5; q++) {
+            bool premSeen = false;
+            for (int q = qBegin; q < 6; q++) {
                 if (g_stopFlag.load()) break;
-                res.premium = false;
                 if (runYtDlp(job, norm, q, job.outDir, &res)) { ok = true; break; }
+                premSeen = premSeen || res.premium;
                 if (g_stopFlag.load()) break;
-                if (q < 4) postLog(L"  " + std::wstring(QUALITY_LABEL[q]) + L" 失败，降级尝试...", LK_WARN);
+                if (q < 5) postLog(L"  " + std::wstring(QUALITY_LABEL[q]) + L" 失败，降级尝试...", LK_WARN);
             }
+            /* 任何一次尝试报过大会员限制都要保留下来：降级成功后仍要弹「需要大会员」提示 */
+            res.premium = premSeen || res.premium;
             if (!ok && res.reason.empty()) res.reason = L"全部画质失败";
         }
 
@@ -2376,6 +2770,35 @@ void backendStartJob(void)
         return;
     }
 
+    /* 网页抓取必须给完整网址：输入框里没有 http(s) 链接时 extractUrls 会把普通文字当链接放进任务，
+       结果浏览器打开 "B0xxxxx" 这种非法地址直接报 Protocol error */
+    if (g_platform == PLAT_WEB) {
+        std::vector<std::wstring> valid;
+        int bad = 0;
+        for (auto &u : urls) {
+            std::wstring lo = lowerStr(u);
+            if (lo.compare(0, 7, L"http://") == 0 || lo.compare(0, 8, L"https://") == 0) valid.push_back(u);
+            else bad++;
+        }
+        if (valid.empty()) {
+            g_modal.type = 3;
+            g_modal.title = L"网址格式不对";
+            g_modal.sub = L"网页抓取需要 http:// 或 https:// 开头的完整网址";
+            g_modal.lines.clear();
+            g_modal.lines.push_back({ L"输入框里的内容不是网址，无法用浏览器打开。", LK_WARN });
+            g_modal.lines.push_back({ L"请到浏览器地址栏复制完整链接再粘贴，例如：", LK_DIM });
+            g_modal.lines.push_back({ L"https://v.qq.com/x/cover/xxxx.html", LK_LINE });
+            g_modal.icon = 2;
+            g_modal.twoButtons = FALSE;
+            modalOpen(3);
+            return;
+        }
+        if (bad > 0) {
+            logAppend(L"已忽略 " + std::to_wstring(bad) + L" 行不是网址的内容（网页抓取只接受 http/https 链接）", LK_WARN);
+            urls.swap(valid);
+        }
+    }
+
     g_downloading = TRUE;
     g_stopping = FALSE;
     g_stopFlag = false;
@@ -2421,8 +2844,11 @@ void backendStartJob(void)
                 postLog(L"已检测到有效登录 Cookie（" + p + L"）", LK_OK);
                 j.cookiesTxt = cs.cookiesTxt;
             } else if (cs.ok > 0) {
-                postLog(L"Cookie 解密成功（" + std::to_wstring(cs.ok) + L"/" + std::to_wstring(cs.total) +
-                        L"），但 Chrome 未登录 B站/抖音，将以游客身份下载", LK_WARN);
+                if (cs.browser == L"cookies.txt")
+                    postLog(L"已加载 cookies.txt（" + std::to_wstring(cs.ok) + L" 条），但不含 B站/抖音登录态，将以游客身份下载", LK_WARN);
+                else
+                    postLog(L"Cookie 解密成功（" + std::to_wstring(cs.ok) + L"/" + std::to_wstring(cs.total) +
+                            L"），但 Chrome 未登录 B站/抖音，将以游客身份下载", LK_WARN);
             } else {
                 postLog(L"未检测到 Cookie，将以游客身份下载", LK_WARN);
             }
@@ -2483,6 +2909,30 @@ void backendInit(HWND hwnd)
     g_evtHwnd = hwnd;
     SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
     SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
+}
+
+/* 清理上次异常退出（下载中直接关窗口/断电）遗留的 .part_* 临时目录。
+   启动时还没有任何下载任务，可直接删；只在下载目录的一级子目录里找，不动其它文件 */
+void cleanupStaleParts(const std::wstring &dir)
+{
+    if (dir.empty() || !pathExists(dir)) return;
+    /* 只清 30 分钟前的旧目录：若用户双开了本程序，第二个实例启动时不能把第一个实例
+       正在下载的 .part_* 分块删掉 */
+    FILETIME nowFt;
+    GetSystemTimeAsFileTime(&nowFt);
+    ULONGLONG now = ((ULONGLONG)nowFt.dwHighDateTime << 32) | nowFt.dwLowDateTime;
+    const ULONGLONG staleTicks = 30ULL * 60ULL * 10000000ULL;   /* 30 分钟（100ns 单位） */
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pathJoin(dir, L".part_*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        ULONGLONG last = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        if (now > last && now - last >= staleTicks)
+            removeDir(pathJoin(dir, fd.cFileName));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
 }
 
 void backendDetect(void)
@@ -2550,7 +3000,6 @@ void backendDrain(void)
             if (okCount > 0)
                 logAppend(e.cookieUsed ? L"本次下载已携带登录 Cookie" : L"本次下载未使用 Cookie（游客身份）",
                           e.cookieUsed ? LK_OK : LK_DIM);
-            if (total > 0) g_progress = 100;
 
             if (e.ok && g_platform == PLAT_BILI) {
                 g_modal.type = 2;
@@ -2572,12 +3021,13 @@ void backendDrain(void)
                     g_modal.lines.push_back({ L"1080p60 及以上画质需要 B站大会员才能下载", LK_WARN });
                     g_modal.lines.push_back({ L"请点击「导入 Cookie」→ 扫描成功后再次下载", LK_LINE });
                 }
+                g_modal.twoButtons = FALSE;
                 modalOpen(2);
             }
             break;
         }
         case EV_STATUSTEXT:
-            statusTextSet(e.text);
+            statusTextSet(e.text.empty() ? (g_downloading ? L"正在下载..." : L"就绪") : e.text);
             break;
         case EV_STATUS: {            g_ytdlpOk = e.ok;
             g_ytdlpVer = e.text;
@@ -2588,11 +3038,22 @@ void backendDrain(void)
                       e.extra.empty() ? LK_FAIL : LK_OK);
             logAppend(L"默认下载目录: " + g_outDir, LK_LINE);
             logAppend(L"==================================================", LK_DIM);
-            if (!e.ok) logAppend(L"× 未找到 yt-dlp，B站等站点无法下载（请检查 runtime\\python）", LK_WARN);
+            if (!e.ok) logAppend(L"× 未找到 yt-dlp，B站等站点无法下载（请检查 video\\tools\\yt-dlp.exe）", LK_WARN);
             if (e.extra.empty()) logAppend(L"× 未找到 ffmpeg，音视频合成将不可用", LK_WARN);
             break;
         }
         case EV_COOKIE: {
+            /* 扫描结果由主线程落到 g_cookie，worker 不再直接改 UI 状态 */
+            std::wstring jsonCopy;
+            {
+                std::lock_guard<std::mutex> lk(g_cookieMutex);
+                if (g_cookiePending) {
+                    applyCookieSummary(g_pendingCookie);
+                    g_lastScanTick = g_cookieTs;
+                    g_cookiePending = false;
+                }
+                jsonCopy = g_cookieJson;
+            }
             if (g_cookie.valid) {
                 if (g_cookie.hasLogin) {
                     std::vector<std::wstring> plats;
@@ -2611,9 +3072,20 @@ void backendDrain(void)
                 } else {
                     logAppend(L"Cookie 扫描: 没有读到可用 Cookie", LK_FAIL);
                 }
-                if (e.extra == L"report" && !g_cookieJson.empty()) {
-                    CookieSummary cs = parseCookieJson(g_cookieJson, toUtf8(g_cookieJson));
+                if (e.extra == L"report" && !jsonCopy.empty()) {
+                    CookieSummary cs = parseCookieJson(jsonCopy, toUtf8(jsonCopy));
                     buildCookieReport(cs);
+                    g_modal.twoButtons = FALSE;
+                    g_modal.yesLabel.clear();
+                    g_modal.noLabel.clear();
+                    g_confirmAction = 0;
+                    if (cs.appBound && cs.ok == 0) {
+                        /* Chrome 127+ App-Bound 加密：主按钮改为选择 cookies.txt 文件 */
+                        g_modal.twoButtons = TRUE;
+                        g_modal.yesLabel = L"选择 cookies.txt…";
+                        g_modal.noLabel = L"取消";
+                        g_confirmAction = 3;
+                    }
                     modalOpen(1);
                 }
             }

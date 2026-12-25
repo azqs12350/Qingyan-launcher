@@ -275,9 +275,18 @@ class Json {
               pos += 2;
               uint32_t low = parseHex4();
               if (error) return out;
-              code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+              if (low >= 0xDC00 && low <= 0xDFFF) {
+                /* 合法代理对：0x10000 + (high-0xD800)*0x400 + (low-0xDC00) */
+                appendUtf8(out, 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00));
+              } else {
+                /* 高代理后面跟的不是低代理：不能对 low-0xDC00 做无符号减法（会下溢成垃圾字符），
+                   原样输出两个码元 */
+                appendUtf8(out, code);
+                appendUtf8(out, low);
+              }
+            } else {
+              appendUtf8(out, code);
             }
-            appendUtf8(out, code);
             break;
           }
           default: out.push_back(esc); break;

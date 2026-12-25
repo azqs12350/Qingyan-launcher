@@ -27,6 +27,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <cstdarg>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -95,8 +96,8 @@ enum {
     ID_NONE = 0,
     ID_MIN = 20, ID_MAX, ID_CLOSE,
     ID_SEL_ALL = 100, ID_SEL_NONE, ID_RUN, ID_ELEVATE, ID_LOG_CLEAR,
-    ID_MOD_BASE = 200,
-    ID_CFG_BASE = 240,
+    ID_ITEM_BASE = 200,
+    ID_CFG_BASE = 260,
     ID_FIELD_BASE = 280,
     ID_DLG_BASE = 500,
     ID_DLG_OK = 501, ID_DLG_CANCEL = 502,
@@ -190,6 +191,7 @@ static void clipApply(RECT r)
 static void ensureFramebuffer(int w, int h)
 {
     if (g_bmp && g_w == w && g_h == h) return;
+    if (w <= 0 || h <= 0) return;   /* 最小化等 0 尺寸状态：不创建位图 */
     if (g_bmp) { SelectObject(g_dc, g_bmpOld); DeleteObject(g_bmp); g_bmp = NULL; }
 
     BITMAPINFO bi;
@@ -201,7 +203,17 @@ static void ensureFramebuffer(int w, int h)
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
 
-    g_bmp = CreateDIBSection(g_dc, &bi, DIB_RGB_COLORS, (void **)&g_px, NULL, 0);
+    void *bits = nullptr;
+    g_bmp = CreateDIBSection(g_dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!g_bmp || !bits) {
+        /* 分配失败：清干净状态，绝不能把 NULL 选进 DC 或留下悬空的 g_px */
+        if (g_bmp) { DeleteObject(g_bmp); g_bmp = NULL; }
+        g_px = nullptr;
+        g_bmpOld = NULL;
+        g_w = 0; g_h = 0; g_pitch = 0;
+        return;
+    }
+    g_px = (BYTE *)bits;
     g_bmpOld = (HBITMAP)SelectObject(g_dc, g_bmp);
     g_w = w; g_h = h;
     g_pitch = w * 4;
@@ -764,11 +776,12 @@ struct FieldState {
 static FieldState g_field[FLD_COUNT];
 static int g_focusField = -1;
 
-static bool g_sel[eng::MODULE_COUNT];
+static bool g_sel[eng::IT_COUNT];
 static bool g_bloatSel[eng::BLOAT_COUNT];
 static eng::Params g_params;
 static bool g_running = false;
 static bool g_isAdmin = false;
+static HANDLE g_jobThread = nullptr;   /* 执行线程句柄：跑完再关闭，运行期间不允许退出 */
 
 /* ------------------------------------------------------------------- 日志 */
 struct LogLine {
@@ -779,7 +792,7 @@ struct LogLine {
 
 static std::vector<LogLine> g_logs;
 static CRITICAL_SECTION g_logCs;
-static bool g_logDirty = true;
+static std::atomic<bool> g_logDirty{true};   /* 执行线程写日志时会置位，必须用原子量避免数据竞争 */
 static int g_logScroll = 0;
 
 static std::wstring FmtW(const wchar_t *fmt, ...)
@@ -878,7 +891,10 @@ static void LoadRunState()
     DWORD type = 0, size = sizeof(buf);
     if (RegQueryValueExW(k, L"LastRun", nullptr, &type, (BYTE *)buf, &size) == ERROR_SUCCESS &&
         type == REG_SZ) {
-        buf[(size / sizeof(wchar_t)) < (MAX_PATH * 2) ? size / sizeof(wchar_t) : 0] = 0;
+        DWORD chars = size / sizeof(wchar_t);
+        if (chars > MAX_PATH * 2) chars = MAX_PATH * 2;
+        if (chars == 0) buf[0] = 0;
+        else buf[chars - 1] = 0;
         g_lastRunTime = buf;
         g_hasRun = !g_lastRunTime.empty();
     }
@@ -891,7 +907,10 @@ static void LoadRunState()
     size = sizeof(buf);
     if (RegQueryValueExW(k, L"LastReport", nullptr, &type, (BYTE *)buf, &size) == ERROR_SUCCESS &&
         type == REG_SZ) {
-        buf[(size / sizeof(wchar_t)) < (MAX_PATH * 2) ? size / sizeof(wchar_t) : 0] = 0;
+        DWORD chars = size / sizeof(wchar_t);
+        if (chars > MAX_PATH * 2) chars = MAX_PATH * 2;
+        if (chars == 0) buf[0] = 0;
+        else buf[chars - 1] = 0;
         g_lastReport = buf;
     }
     RegCloseKey(k);
@@ -922,10 +941,16 @@ static void SaveRunState(int ok, int total, const std::wstring &report)
     g_lastReport = report;
 }
 
+static std::wstring TrimW(const std::wstring &s);
+
 /* 这个工具是一次性的：如果历史版本或用户手动把 Optimize 加进了自启，启动时清掉。
-   只在值里出现 Optimize.exe 时才删，不动其它启动项。 */
+   只删「启动命令指向本 exe 本身」的值，不做子串匹配，免得误删 DellOptimize.exe 之类的其他软件。 */
 static void ClearSelfAutostart()
 {
+    wchar_t self[MAX_PATH] = { 0 };
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring selfPath = self;
+
     const wchar_t *roots[] = {
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
         L"Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"
@@ -941,15 +966,29 @@ static void ClearSelfAutostart()
             for (;;) {
                 wchar_t name[256];
                 DWORD nameLen = 256;
-                BYTE data[1024];
+                BYTE data[2048];
                 DWORD dataLen = sizeof(data), type = 0;
+                nameLen = 256;
+                dataLen = sizeof(data);
                 if (RegEnumValueW(k, i, name, &nameLen, nullptr, &type, data, &dataLen)
                     != ERROR_SUCCESS)
                     break;
                 if (type != REG_SZ && type != REG_EXPAND_SZ) { i++; continue; }
                 wchar_t *val = (wchar_t *)data;
-                val[(dataLen / sizeof(wchar_t)) < 512 ? dataLen / sizeof(wchar_t) : 511] = 0;
-                if (wcsstr(val, L"Optimize.exe")) {
+                DWORD chars = dataLen / sizeof(wchar_t);
+                val[chars < sizeof(data) / sizeof(wchar_t) ? chars : (sizeof(data) / sizeof(wchar_t)) - 1] = 0;
+                std::wstring v = TrimW(val);
+                /* 去掉引号与命令行参数，取出 exe 路径 */
+                if (!v.empty() && v[0] == L'"') {
+                    size_t q = v.find(L'"', 1);
+                    v = (q == std::wstring::npos) ? v.substr(1) : v.substr(1, q - 1);
+                } else {
+                    size_t sp = v.find(L' ');
+                    if (sp != std::wstring::npos) v = v.substr(0, sp);
+                }
+                bool isSelf = !selfPath.empty() &&
+                              _wcsicmp(TrimW(v).c_str(), selfPath.c_str()) == 0;
+                if (isSelf) {
                     /* 删掉后同索引会顶上来新值，这里原地重查，不要 i++ */
                     RegDeleteValueW(k, name);
                     removed++;
@@ -1011,7 +1050,7 @@ static void WriteRunReport()
 
 static void InitState()
 {
-    for (int i = 0; i < eng::MODULE_COUNT; i++) g_sel[i] = eng::MODULES[i].defaultOn;
+    for (int i = 0; i < eng::IT_COUNT; i++) g_sel[i] = eng::ITEMS[i].defaultOn;
     for (int i = 0; i < eng::BLOAT_COUNT; i++) g_bloatSel[i] = true;
 
     g_field[FLD_DRIVE].text = L"D";
@@ -1031,6 +1070,125 @@ static void InitState()
     g_field[FLD_TARGET].maxLen = 200;
 
     g_isAdmin = eng::IsAdmin();
+}
+
+/* ------------------------------------------- 提权状态传递（命令行 --state=） */
+static bool g_stateRestored = false;
+
+static std::wstring TrimW(const std::wstring &s)
+{
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return L"";
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+static std::wstring HexEncodeW(const std::wstring &s)
+{
+    static const wchar_t *H = L"0123456789ABCDEF";
+    int need = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0,
+                                   nullptr, nullptr);
+    std::string u8;
+    if (need > 0) {
+        u8.resize((size_t)need);
+        WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &u8[0], need, nullptr, nullptr);
+    }
+    std::wstring out;
+    for (size_t i = 0; i < u8.size(); i++) {
+        unsigned char c = (unsigned char)u8[i];
+        out.push_back(H[c >> 4]);
+        out.push_back(H[c & 15]);
+    }
+    return out;
+}
+
+static std::wstring HexDecodeW(const std::wstring &hex)
+{
+    auto hv = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return (int)(c - L'0');
+        if (c >= L'A' && c <= L'F') return (int)(c - L'A') + 10;
+        if (c >= L'a' && c <= L'f') return (int)(c - L'a') + 10;
+        return -1;
+    };
+    std::string u8;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        int a = hv(hex[i]), b = hv(hex[i + 1]);
+        if (a < 0 || b < 0) break;
+        u8.push_back((char)((a << 4) | b));
+    }
+    if (u8.empty()) return L"";
+    int need = MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), nullptr, 0);
+    if (need <= 0) return L"";
+    std::wstring w((size_t)need, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, u8.data(), (int)u8.size(), &w[0], need);
+    return w;
+}
+
+/* 把布尔数组编码成十六进制位串：每 4 项 1 个十六进制字符（第 0 项是最低位），去掉高位多余的 0 */
+static std::wstring EncodeBits(const bool *sel, int n)
+{
+    static const wchar_t *H = L"0123456789ABCDEF";
+    std::wstring out;
+    for (int base = 0; base < n; base += 4) {
+        int v = 0;
+        for (int b = 0; b < 4 && base + b < n; b++)
+            if (sel[base + b]) v |= 1 << b;
+        out.push_back(H[v]);
+    }
+    while (out.size() > 1 && out.back() == L'0') out.pop_back();
+    return out;
+}
+
+static void DecodeBits(const std::wstring &hex, bool *sel, int n)
+{
+    for (int i = 0; i < n; i++) sel[i] = false;
+    for (size_t k = 0; k < hex.size(); k++) {
+        wchar_t c = hex[k];
+        int v;
+        if (c >= L'0' && c <= L'9') v = (int)(c - L'0');
+        else if (c >= L'A' && c <= L'F') v = (int)(c - L'A') + 10;
+        else if (c >= L'a' && c <= L'f') v = (int)(c - L'a') + 10;
+        else break;
+        for (int b = 0; b < 4; b++) {
+            int idx = (int)k * 4 + b;
+            if (idx < n && (v & (1 << b))) sel[idx] = true;
+        }
+    }
+}
+
+/* 把当前全部开关、预装勾选和参数编码成 --state=ITEMS:BLOAT:DRIVE:INIT:MAX:TARGET */
+static std::wstring BuildStateArg(void)
+{
+    return FmtW(L"--state=%s:%s:%s:%d:%d:%s",
+                EncodeBits(g_sel, eng::IT_COUNT).c_str(),
+                EncodeBits(g_bloatSel, eng::BLOAT_COUNT).c_str(),
+                HexEncodeW(g_field[FLD_DRIVE].text).c_str(),
+                _wtoi(g_field[FLD_INIT].text.c_str()),
+                _wtoi(g_field[FLD_MAX].text.c_str()),
+                HexEncodeW(g_field[FLD_TARGET].text).c_str());
+}
+
+static bool ApplyStateArg(const std::wstring &payload)
+{
+    std::vector<std::wstring> f;
+    size_t p = 0;
+    for (;;) {
+        size_t c = payload.find(L':', p);
+        f.push_back(payload.substr(p, c == std::wstring::npos ? std::wstring::npos : c - p));
+        if (c == std::wstring::npos) break;
+        p = c + 1;
+    }
+    if (f.size() < 6) return false;
+    DecodeBits(f[0], g_sel, eng::IT_COUNT);
+    DecodeBits(f[1], g_bloatSel, eng::BLOAT_COUNT);
+    std::wstring drv = HexDecodeW(f[2]);
+    if (!drv.empty()) g_field[FLD_DRIVE].text = drv.substr(0, (size_t)g_field[FLD_DRIVE].maxLen);
+    int init = _wtoi(f[3].c_str()), maxv = _wtoi(f[4].c_str());
+    if (init > 0) g_field[FLD_INIT].text = FmtW(L"%d", init);
+    if (maxv > 0) g_field[FLD_MAX].text = FmtW(L"%d", maxv);
+    std::wstring tgt = HexDecodeW(f[5]);
+    if (!tgt.empty()) g_field[FLD_TARGET].text = tgt.substr(0, (size_t)g_field[FLD_TARGET].maxLen);
+    return true;
 }
 
 /* ------------------------------------------------------------------ 布局 */
@@ -1213,19 +1371,65 @@ static void paintTitleBar(RECT rc, HWND hwnd)
     }
 }
 
-/* ------------------------------------------------------------ 模块勾选卡片 */
+/* ------------------------------------------------------------ 优化开关卡片 */
 static int g_modScroll = 0;
 static int g_modContentH = 0, g_modViewH = 0;
+
+static int ItemRowH(void) { return PX(54); }
+static int GroupRowH(void) { return PX(30); }
+
+static int ModuleContentHeight(void)
+{
+    int h = PX(4);
+    const wchar_t *last = nullptr;
+    for (int i = 0; i < eng::IT_COUNT; i++) {
+        if (i == 0 || wcscmp(eng::ITEMS[i].group, last) != 0) {
+            h += GroupRowH();
+            last = eng::ITEMS[i].group;
+        }
+        h += ItemRowH();
+    }
+    h += PX(6);
+    return h;
+}
+
+/* 胶囊开关：点一下开、再点一下关；整行可点，开关本身单独登记热区以便优先命中 */
+static void drawSwitch(int xRight, int cy, bool on, int id)
+{
+    int w = PX(40), h = PX(22);
+    RECT r = mkrect(xRight - w, cy - h / 2, xRight, cy + h / 2);
+    DWORD track = on ? ARGB(235, R_OF(g_accent), G_OF(g_accent), B_OF(g_accent))
+                     : ARGB(64, 255, 255, 255);
+    rrFill(r, h / 2, track, track);
+    rrStroke(r, h / 2, 1, ARGB(on ? 110 : 56, 255, 255, 255));
+    int kd = h - PX(4);
+    int kx = on ? (r.right - PX(2) - kd) : (r.left + PX(2));
+    RECT k = mkrect(kx, r.top + PX(2), kx + kd, r.top + PX(2) + kd);
+    DWORD kc = on ? ARGB(255, 255, 255, 255) : ARGB(225, 232, 236, 244);
+    if (g_hover == id) kc = ARGB(255, 255, 255, 255);
+    circleFill((k.left + k.right) / 2, (k.top + k.bottom) / 2, kd, kc);
+    hotAdd(id, expand(r, PX(8)));
+}
 
 static void paintModuleCard()
 {
     RECT card = g_lay.mod;
     glassPanel(card, PX(16), g_th.panelT, g_th.panelB, g_th.panelEdge, TRUE, 0);
 
+    int enabled = 0;
+    for (int i = 0; i < eng::IT_COUNT; i++)
+        if (g_sel[i]) enabled++;
+
     {
-        RECT t = mkrect(card.left + PX(18), card.top + PX(10), card.left + PX(200),
+        RECT t = mkrect(card.left + PX(18), card.top + PX(10), card.left + PX(96),
                         card.top + PX(38));
-        txt(t, L"优化模块", g_th.text, fBold, DT_LEFT | DT_VCENTER);
+        txt(t, L"优化开关", g_th.text, fBold, DT_LEFT | DT_VCENTER);
+    }
+    {
+        RECT t = mkrect(card.left + PX(90), card.top + PX(12), card.right - PX(130),
+                        card.top + PX(38));
+        txt(t, FmtW(L"已开启 %d / %d", enabled, (int)eng::IT_COUNT).c_str(), g_th.sub, fSmall,
+            DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
     int bh = PX(26), bw = PX(50);
@@ -1236,11 +1440,10 @@ static void paintModuleCard()
     drawGhostButton(noneBtn, L"清空", ID_SEL_NONE);
     drawGhostButton(allBtn, L"全选", ID_SEL_ALL);
 
-    int rowH = PX(56);
     RECT view = mkrect(card.left + PX(8), card.top + PX(44),
                        card.right - PX(8), card.bottom - PX(12));
     g_modViewH = view.bottom - view.top;
-    g_modContentH = eng::MODULE_COUNT * rowH + PX(4);
+    g_modContentH = ModuleContentHeight();
 
     int maxScroll = g_modContentH - g_modViewH;
     if (maxScroll < 0) maxScroll = 0;
@@ -1251,37 +1454,36 @@ static void paintModuleCard()
         int savedCl = g_cl, savedCt = g_ct, savedCr = g_cr, savedCb = g_cb;
         clipApply(view);
 
-        for (int i = 0; i < eng::MODULE_COUNT; i++) {
-            RECT row = mkrect(view.left + PX(2), view.top + PX(2) + i * rowH - g_modScroll,
-                              view.right - PX(6), view.top + PX(2) + i * rowH - g_modScroll + rowH);
+        int y = view.top + PX(2) - g_modScroll;
+        const wchar_t *lastGroup = nullptr;
+        int rowH = ItemRowH();
+        for (int i = 0; i < eng::IT_COUNT; i++) {
+            const eng::ItemDef &it = eng::ITEMS[i];
+            if (i == 0 || wcscmp(it.group, lastGroup) != 0) {
+                lastGroup = it.group;
+                int gh = GroupRowH();
+                if (y + gh >= view.top && y <= view.bottom) {
+                    RECT gt = mkrect(view.left + PX(14), y + PX(8), view.right - PX(14), y + gh);
+                    txt(gt, it.group, g_th.sub, fSection, DT_LEFT | DT_VCENTER);
+                }
+                y += gh;
+            }
+            RECT row = mkrect(view.left + PX(2), y, view.right - PX(6), y + rowH);
+            y += rowH;
             if (row.bottom < view.top || row.top > view.bottom) continue;
 
-            int rowId = ID_MOD_BASE + i;
-            /* 整行先登记：后面画出来的复选框、「配置」按钮要盖在行热区之上，
-               否则点它们会先被整行吃掉（hitTest 倒序扫描，后登记者优先） */
+            int rowId = ID_ITEM_BASE + i;
+            /* 整行先登记：后面的开关和「配置」按钮盖在行热区上，优先命中 */
             hotAdd(rowId, row);
             if (g_hover == rowId)
                 rrFill(expand(row, -PX(2)), PX(10), g_th.hover, g_th.hover);
 
-            drawCheckbox(row.left + PX(12), row.top + (rowH - PX(20)) / 2, g_sel[i], rowId);
-
-            int tx = row.left + PX(48);
-            int tw = row.right - tx - PX(12);
-            bool cfg = eng::MODULES[i].configurable;
-            if (cfg) tw -= PX(66);
-
-            RECT t1 = mkrect(tx, row.top + PX(7), tx + tw, row.top + PX(29));
-            RECT t2 = mkrect(tx, row.top + PX(27), tx + tw, row.top + PX(49));
-            DWORD titleColor = eng::MODULES[i].adminOnly ? g_th.warn : g_th.text;
-            std::wstring title = eng::MODULES[i].title;
-            if (eng::MODULES[i].adminOnly) title += L"  [需管理员]";
-            txt(t1, title.c_str(), titleColor, fBold, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-            txt(t2, eng::MODULES[i].desc, g_th.sub, fSmall,
-                DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-
-            if (cfg) {
-                RECT cb = mkrect(row.right - PX(12) - PX(58), row.top + (rowH - PX(26)) / 2,
-                                 row.right - PX(12), row.top + (rowH - PX(26)) / 2 + PX(26));
+            int cy = (row.top + row.bottom) / 2;
+            int rightText = row.right - PX(14);
+            if (it.configurable) {
+                RECT cb = mkrect(row.right - PX(12) - PX(58), cy - PX(13),
+                                 row.right - PX(12), cy + PX(13));
+                rightText = cb.left - PX(10);
                 if (g_hover == ID_CFG_BASE + i) {
                     rrFill(cb, PX(8), g_th.hover, g_th.hover);
                     txt(cb, L"配置", g_th.text, fSmall, DT_CENTER | DT_VCENTER);
@@ -1293,9 +1495,20 @@ static void paintModuleCard()
                 }
                 hotAdd(ID_CFG_BASE + i, cb);
             }
+            drawSwitch(rightText, cy, g_sel[i], rowId);
+            int tx = row.left + PX(14);
+            int tw = rightText - PX(46) - tx;
+            if (tw < PX(80)) tw = PX(80);
 
-            if (i + 1 < eng::MODULE_COUNT)
-                rectFill(row.left + PX(14), row.bottom - 1, row.right - row.left - PX(28), 1, g_th.line);
+            RECT t1 = mkrect(tx, row.top + PX(6), tx + tw, row.top + PX(28));
+            RECT t2 = mkrect(tx, row.top + PX(26), tx + tw, row.top + PX(48));
+            DWORD titleColor = it.adminOnly ? g_th.warn : g_th.text;
+            std::wstring title = it.title;
+            if (it.adminOnly) title += L"  [需管理员]";
+            txt(t1, title.c_str(), titleColor, fBold, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+            txt(t2, it.desc, g_th.sub, fSmall, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+
+            rectFill(row.left + PX(14), row.bottom - 1, row.right - row.left - PX(28), 1, g_th.line);
         }
 
         g_cl = savedCl; g_ct = savedCt; g_cr = savedCr; g_cb = savedCb;
@@ -1392,7 +1605,7 @@ static void paintParamCard()
         drawAccentButton(runBtn, g_running ? L"执行中…"
                                         : (g_hasRun ? L"再次执行" : L"一键执行"),
                          ID_RUN, !g_running);
-        drawGhostButton(elevBtn, L"用管理员权限启动", ID_ELEVATE);
+        if (!g_isAdmin) drawGhostButton(elevBtn, L"用管理员权限启动", ID_ELEVATE);
     }
 }
 
@@ -1484,18 +1697,18 @@ static void paintLogCard()
 }
 
 /* ------------------------------------------------------------------ 弹窗 */
-enum { DLG_NONE = 0, DLG_MIGRATE, DLG_UNINSTALL, DLG_BLOAT };
+enum { DLG_NONE = 0, DLG_MIGRATE, DLG_UNINSTALL, DLG_BLOAT, DLG_FIREWALL, DLG_DEFENDER };
 static int g_dlg = DLG_NONE;
 static int g_dlgT = 1000;
 static int g_bloatScroll = 0;
 static int g_bloatContentH = 0, g_bloatViewH = 0;
-static int g_afterOk = 0;
 
 static RECT dialogRect(RECT rc)
 {
     int w = PX(480), h = PX(300);
     if (g_dlg == DLG_MIGRATE) { w = PX(500); h = PX(470); }
-    else if (g_dlg == DLG_UNINSTALL) { w = PX(420); h = PX(280); }
+    else if (g_dlg == DLG_UNINSTALL) { w = PX(440); h = PX(330); }
+    else if (g_dlg == DLG_FIREWALL || g_dlg == DLG_DEFENDER) { w = PX(560); h = PX(400); }
     else if (g_dlg == DLG_BLOAT) {
         w = PX(560);
         h = PX(640);
@@ -1521,6 +1734,33 @@ static const wchar_t *MIGRATE_BODY[] = {
     L"  • 没有自动回滚机制",
     L"",
     L"更安全的方案：右键文件夹 → 属性 → 位置 → 移动",
+    L"",
+    L"确定还要继续吗？",
+};
+
+static const wchar_t *FIREWALL_BODY[] = {
+    L"你勾选了「防火墙」模块。",
+    L"",
+    L"此操作会：",
+    L"  1. 关闭 域 / 专用 / 公用 三个配置文件的 Windows 防火墙",
+    L"",
+    L"风险：",
+    L"  • 本机对外开放的端口不再被拦截，连接公用 Wi-Fi 时风险更高",
+    L"  • 仅建议在已由路由器/硬件防火墙隔离的台式机上使用",
+    L"",
+    L"确定还要继续吗？",
+};
+
+static const wchar_t *DEFENDER_BODY[] = {
+    L"你勾选了「关闭 Defender」模块。",
+    L"",
+    L"此操作会：",
+    L"  1. 写入策略键，尝试关闭 Microsoft Defender 实时防护",
+    L"",
+    L"风险：",
+    L"  • 关闭后本机将失去实时病毒防护",
+    L"  • Win10/11 客户端开启「篡改防护」时，这些策略通常不生效",
+    L"  • 仅建议在已安装其他杀毒软件时继续",
     L"",
     L"确定还要继续吗？",
 };
@@ -1561,6 +1801,22 @@ static void paintDialog(RECT rc)
                 DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
             y += PX(22);
         }
+    } else if (g_dlg == DLG_FIREWALL || g_dlg == DLG_DEFENDER) {
+        size_t cnt = (g_dlg == DLG_FIREWALL)
+                         ? sizeof(FIREWALL_BODY) / sizeof(FIREWALL_BODY[0])
+                         : sizeof(DEFENDER_BODY) / sizeof(DEFENDER_BODY[0]);
+        RECT t = mkrect(x, y, x + w, y + PX(30));
+        txt(t, (g_dlg == DLG_FIREWALL) ? L"⚠ 危险操作 · 关闭 Windows 防火墙"
+                                       : L"⚠ 高风险 · 关闭 Microsoft Defender",
+            g_th.text, fPage, DT_LEFT | DT_VCENTER);
+        y += PX(44);
+        for (size_t i = 0; i < cnt; i++) {
+            const wchar_t *txtLine = (g_dlg == DLG_FIREWALL) ? FIREWALL_BODY[i] : DEFENDER_BODY[i];
+            if (!txtLine[0]) { y += PX(6); continue; }
+            RECT t2 = mkrect(x, y, x + w, y + PX(22));
+            txt(t2, txtLine, g_th.sub, fSmall, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+            y += PX(22);
+        }
     } else if (g_dlg == DLG_UNINSTALL) {
         int count = 0;
         for (int i = 0; i < eng::BLOAT_COUNT; i++) if (g_bloatSel[i]) count++;
@@ -1576,6 +1832,12 @@ static void paintDialog(RECT rc)
                 g_th.sub, fSmall, DT_LEFT | DT_VCENTER);
             y += PX(22);
             txt(mkrect(x, y, x + w, y + PX(22)), L"需要到 Microsoft Store 或 winget 找回来。",
+                g_th.sub, fSmall, DT_LEFT | DT_VCENTER);
+            y += PX(22);
+            txt(mkrect(x, y, x + w, y + PX(22)), L"注意：新版 Outlook、Xbox 游戏栏等删掉后需自行找回，",
+                g_th.sub, fSmall, DT_LEFT | DT_VCENTER);
+            y += PX(22);
+            txt(mkrect(x, y, x + w, y + PX(22)), L"确认当前用不到再勾选；「全选」会把它们全部勾上。",
                 g_th.sub, fSmall, DT_LEFT | DT_VCENTER);
             y += PX(28);
             txt(mkrect(x, y, x + w, y + PX(22)), L"继续？", g_th.text, fSmall,
@@ -1820,27 +2082,81 @@ static bool AnyBloatSelected()
     return false;
 }
 
-static void SyncParams()
+/* 校验并规范化界面上填的参数；不合法时写日志并返回 false，调用方不得开始执行 */
+static bool SyncParams()
 {
-    std::wstring d = g_field[FLD_DRIVE].text;
+    /* 盘符：只接受单个字母，允许带冒号（"D" / "D:"），其余一律报错，不默默截取第一个字符 */
+    std::wstring d = TrimW(g_field[FLD_DRIVE].text);
     if (d.empty()) d = L"D";
+    if (d.size() == 2 && d[1] == L':') d.resize(1);
+    if (d.size() != 1) {
+        LogAppend(eng::LV_FAIL, L"参数错误：盘符必须是单个字母 A–Z（例如 D 或 D:）");
+        return false;
+    }
     wchar_t ch = (wchar_t)towupper(d[0]);
+    if (ch < L'A' || ch > L'Z') {
+        LogAppend(eng::LV_FAIL, L"参数错误：盘符必须是单个字母 A–Z（例如 D）");
+        return false;
+    }
+    g_field[FLD_DRIVE].text = std::wstring(1, ch);
     g_params.drive = std::wstring(1, ch);
 
+    /* 虚拟内存大小：128–262144 MB，最大 ≥ 初始 */
     int init = _wtoi(g_field[FLD_INIT].text.c_str());
     int maxv = _wtoi(g_field[FLD_MAX].text.c_str());
     if (init <= 0) init = 4096;
     if (maxv <= 0) maxv = 8192;
-    if (maxv < init) maxv = init;
+    if (init < 128 || init > 262144) {
+        LogAppend(eng::LV_FAIL, L"参数错误：初始大小需在 128–262144 MB 之间");
+        return false;
+    }
+    if (maxv < init || maxv > 262144) {
+        LogAppend(eng::LV_FAIL, L"参数错误：最大大小需 ≥ 初始大小且不超过 262144 MB");
+        return false;
+    }
     g_params.initMb = init;
     g_params.maxMb = maxv;
 
-    g_params.migrateTarget = g_field[FLD_TARGET].text;
-    if (g_params.migrateTarget.empty()) g_params.migrateTarget = L"D:\\用户文件夹";
+    if (g_sel[eng::MOD_PAGEFILE]) {
+        std::wstring root = g_params.drive + L":\\";
+        if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) {
+            LogAppend(eng::LV_FAIL, FmtW(L"参数错误：%s 不存在或不是本地固定磁盘，请检查「盘符」",
+                                         root.c_str()));
+            return false;
+        }
+    }
+
+    /* 迁移目标目录：必须是绝对路径、不含引号、去掉末尾多余反斜杠 */
+    std::wstring t = TrimW(g_field[FLD_TARGET].text);
+    if (t.empty()) t = L"D:\\用户文件夹";
+    for (size_t i = 0; i < t.size(); i++) if (t[i] == L'/') t[i] = L'\\';
+    if (t.size() == 2 && iswalpha(t[0]) && t[1] == L':') t += L'\\';
+    bool abs = (t.size() >= 3 && iswalpha(t[0]) && t[1] == L':' && t[2] == L'\\') ||
+               (t.size() >= 3 && t[0] == L'\\' && t[1] == L'\\');
+    if (!abs) {
+        LogAppend(eng::LV_FAIL, L"参数错误：迁移目标必须是绝对路径，例如 D:\\用户文件夹");
+        return false;
+    }
+    if (t.find(L'"') != std::wstring::npos) {
+        LogAppend(eng::LV_FAIL, L"参数错误：迁移目标路径不能包含引号");
+        return false;
+    }
+    for (size_t i = 0; i < t.size(); i++) {
+        wchar_t c = t[i];
+        if (c < 32 || c == L'<' || c == L'>' || c == L'|' || c == L'?' || c == L'*' ||
+            c == L'%') {
+            LogAppend(eng::LV_FAIL, L"参数错误：迁移目标路径不能包含 < > | ? * % 等字符");
+            return false;
+        }
+    }
+    while (t.size() > 3 && t.back() == L'\\') t.pop_back();
+    g_field[FLD_TARGET].text = t;
+    g_params.migrateTarget = t;
 
     g_params.bloatSelection.clear();
     for (int i = 0; i < eng::BLOAT_COUNT; i++)
         if (g_bloatSel[i]) g_params.bloatSelection.push_back(i);
+    return true;
 }
 
 struct JobCtx {
@@ -1878,10 +2194,19 @@ static void StartRun()
         return;
     }
 
-    SyncParams();
+    if (!SyncParams()) return;
     g_params.bloatSelection.clear();
     for (int i = 0; i < eng::BLOAT_COUNT; i++)
         if (g_bloatSel[i]) g_params.bloatSelection.push_back(i);
+
+    /* 每次执行只保留本次日志，报告里不会混进上一次的记录 */
+    EnterCriticalSection(&g_logCs);
+    g_logs.clear();
+    LeaveCriticalSection(&g_logCs);
+    g_logScroll = 0;
+    g_logDirty = true;
+    g_runOk = 0;
+    g_runTotal = 0;
 
     JobCtx *ctx = new JobCtx();
     ctx->mods = mods;
@@ -1898,8 +2223,10 @@ static void StartRun()
     }
 
     HANDLE th = CreateThread(nullptr, 0, JobThread, ctx, 0, nullptr);
-    if (th) CloseHandle(th);
-    else {
+    if (th) {
+        if (g_jobThread) CloseHandle(g_jobThread);
+        g_jobThread = th;
+    } else {
         delete ctx;
         g_running = false;
         LogAppend(eng::LV_FAIL, L"无法创建执行线程");
@@ -1929,6 +2256,23 @@ static void CloseDialog()
     }
 }
 
+/* 需要用户确认的高风险模块：按顺序弹框，全部确认完才真正开始执行 */
+static std::vector<int> g_confirmQ;
+
+static void CancelDialog()
+{
+    g_confirmQ.clear();
+    CloseDialog();
+}
+
+static void AdvanceConfirm()
+{
+    if (g_confirmQ.empty()) { StartRun(); return; }
+    int k = g_confirmQ.front();
+    g_confirmQ.erase(g_confirmQ.begin());
+    OpenDialog(k);
+}
+
 static void OnRun()
 {
     if (g_running) return;
@@ -1936,26 +2280,26 @@ static void OnRun()
         LogAppend(eng::LV_WARN, L"没有勾选任何模块");
         return;
     }
-    bool migrate = g_sel[eng::MOD_MIGRATE];
-    bool uninstall = g_sel[eng::MOD_UNINSTALL] && AnyBloatSelected();
+    /* 先校验参数，避免弹完一串确认框才报参数错误（弹框期间参数已不可编辑，校验结果仍然有效） */
+    if (!SyncParams()) return;
 
-    if (migrate) {
-        g_afterOk = uninstall ? 1 : 0;
-        OpenDialog(DLG_MIGRATE);
-        return;
-    }
-    if (uninstall) {
-        g_afterOk = 0;
-        OpenDialog(DLG_UNINSTALL);
-        return;
-    }
-    StartRun();
+    g_confirmQ.clear();
+    if (g_sel[eng::MOD_MIGRATE]) g_confirmQ.push_back(DLG_MIGRATE);
+    if (g_sel[eng::MOD_UNINSTALL] && AnyBloatSelected()) g_confirmQ.push_back(DLG_UNINSTALL);
+    if (g_sel[eng::MOD_FIREWALL]) g_confirmQ.push_back(DLG_FIREWALL);
+    if (g_sel[eng::MOD_DEFENDER]) g_confirmQ.push_back(DLG_DEFENDER);
+    AdvanceConfirm();
 }
 
 static void OnElevate()
 {
+    if (g_running) return;
+    if (g_isAdmin) return;
     wchar_t exe[MAX_PATH] = { 0 };
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+
+    /* 把当前勾选和参数编码进 --state= 传给提权后的新实例，避免回到默认值（默认值会带上别的模块） */
+    std::wstring args = L"--elevated " + BuildStateArg();
 
     /* 先让出单实例锁：否则提权后的新进程一启动就看见锁已被占用，
        只会去激活即将关闭的旧窗口，等于什么都没发生 */
@@ -1965,7 +2309,7 @@ static void OnElevate()
         g_mutex = nullptr;
     }
 
-    HINSTANCE r = ShellExecuteW(nullptr, L"runas", exe, L"--elevated", nullptr, SW_SHOWNORMAL);
+    HINSTANCE r = ShellExecuteW(nullptr, L"runas", exe, args.c_str(), nullptr, SW_SHOWNORMAL);
     if ((INT_PTR)r > 32) {
         PostMessageW(g_hwndMain, WM_CLOSE, 0, 0);
     } else {
@@ -1986,23 +2330,13 @@ static void DialogOk()
         LogAppend(eng::LV_INFO, FmtW(L"预装推广已配置：%d/%d 项待卸载", count, eng::BLOAT_COUNT));
         return;
     }
-    if (kind == DLG_MIGRATE) {
-        if (g_afterOk == 1) {
-            g_afterOk = 0;
-            OpenDialog(DLG_UNINSTALL);
-            return;
-        }
-        StartRun();
-        return;
-    }
-    if (kind == DLG_UNINSTALL) {
-        g_afterOk = 0;
-        StartRun();
-    }
+    AdvanceConfirm();
 }
 
 static void doClick(HWND hwnd, int id)
 {
+    /* 执行中只允许最小化/最大化/清空日志，其余控件一律不响应 */
+    if (g_running && id != ID_MIN && id != ID_MAX && id != ID_LOG_CLEAR) return;
     if (id == ID_CLOSE) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return; }
     if (id == ID_MIN) { ShowWindow(hwnd, SW_MINIMIZE); return; }
     if (id == ID_MAX) {
@@ -2037,7 +2371,7 @@ static void doClick(HWND hwnd, int id)
         DialogOk();
         return;
     } else if (id == ID_DLG_CANCEL) {
-        CloseDialog();
+        CancelDialog();
         return;
     } else if (id == ID_DLG_SELALL) {
         for (int i = 0; i < eng::BLOAT_COUNT; i++) g_bloatSel[i] = true;
@@ -2411,6 +2745,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
+        /* 执行中：只放行最小化/最大化/清空日志，其余控件与关窗一律不响应 */
+        if (g_running && id != ID_MIN && id != ID_MAX && id != ID_LOG_CLEAR) {
+            if (id == ID_CLOSE || id == ID_ELEVATE)
+                LogAppend(eng::LV_WARN, L"正在执行中，请等执行完成后再关闭或切换权限");
+            return 0;
+        }
         /* 窗钮按参考实现「按下即执行」：这里只返回 HTCLIENT，点击靠自己的
            WM_LBUTTONDOWN 处理，所以必须当场动作，不能只挂按压态等 WM_LBUTTONUP */
         if (id == ID_CLOSE) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
@@ -2533,7 +2873,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_CHAR: {
         wchar_t ch = (wchar_t)wp;
-        if (g_dlg) return 0;
+        if (g_dlg || g_running) return 0;
         if (g_focusField < 0) return 0;
         FieldState &f = g_field[g_focusField];
         if (ch == L'\b') {
@@ -2548,8 +2888,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_KEYDOWN:
+        if (g_running) {
+            if (wp == VK_ESCAPE) { g_focusField = -1; InvalidateRect(hwnd, NULL, FALSE); }
+            return 0;
+        }
         if (g_dlg) {
-            if (wp == VK_ESCAPE) { CloseDialog(); return 0; }
+            if (wp == VK_ESCAPE) { CancelDialog(); return 0; }
             if (wp == VK_RETURN || wp == VK_SPACE) { DialogOk(); return 0; }
             return 0;
         }
@@ -2599,6 +2943,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_APP + 2:
         g_running = false;
+        if (g_jobThread) { CloseHandle(g_jobThread); g_jobThread = nullptr; }
         /* 一次性闭环：出报告 + 记完成标记，然后提示可以收工了 */
         WriteRunReport();
         LogAppend(eng::LV_INFO, L"本工具是一次性装机优化：确认结果后可直接关闭并删除程序目录，"
@@ -2607,10 +2952,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_CLOSE:
+        if (g_running) {
+            LogAppend(eng::LV_WARN, L"正在执行中，请等执行完成后再关闭");
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
         saveSettings(hwnd);
         break;
 
     case WM_DESTROY:
+        if (g_jobThread) { CloseHandle(g_jobThread); g_jobThread = nullptr; }
         releaseResources();
         PostQuitMessage(0);
         return 0;
@@ -2652,6 +3003,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int nShow)
     rebuildFonts();
     computeTheme();
     InitState();
+    /* 由「用管理员权限启动」拉起的实例：还原提权前的模块勾选、预装勾选和参数 */
+    {
+        const wchar_t *cl = GetCommandLineW();
+        const wchar_t *st = wcsstr(cl, L"--state=");
+        if (st) {
+            std::wstring payload = st + 8;
+            size_t sp = payload.find_first_of(L" \t\r\n");
+            if (sp != std::wstring::npos) payload.resize(sp);
+            g_stateRestored = ApplyStateArg(payload);
+        }
+    }
     eng::SetLogger(EngineLog);
 
     g_dc = CreateCompatibleDC(NULL);
@@ -2714,6 +3076,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int nShow)
     SetTimer(hwnd, 2, 16, NULL);
 
     LogAppend(eng::LV_INFO, L"系统优化已就绪（原生 C++ 版）");
+    if (g_stateRestored)
+        LogAppend(eng::LV_INFO, L"已沿用提权前窗口的模块勾选与参数");
     /* 一次性定位：不自动执行、不写自启，跑过就只提示 */
     if (g_hasRun) {
         LogAppend(eng::LV_INFO,
@@ -2729,7 +3093,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmd, int nShow)
     ClearSelfAutostart();
     LogAppend(g_isAdmin ? eng::LV_OK : eng::LV_WARN,
               g_isAdmin ? L"已获取管理员权限，HKLM / 服务相关模块可正常执行"
-                        : L"未获取管理员权限，HKLM / 服务相关模块会失败，可点「用管理员权限启动」");
+                        : L"未获取管理员权限，HKLM / 服务相关模块会失败，可点「用管理员权限启动」"
+                          L"（请在 UAC 窗口用当前账户提权，输入其他管理员账号会把用户设置改到那个账户）");
 
     while (GetMessageW(&msg, NULL, 0, 0)) {
         TranslateMessage(&msg);

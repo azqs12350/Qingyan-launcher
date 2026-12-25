@@ -114,6 +114,9 @@ std::string base36(double value) {
 std::string randomTail(int length) {
   static const char* alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
   static unsigned int seed = 0;
+  // 整库保存 / 增量保存 / 登录写盘可能在不同线程里同时规范化笔记，种子必须加锁
+  static std::mutex seedMutex;
+  std::lock_guard<std::mutex> lock(seedMutex);
   if (seed == 0) seed = static_cast<unsigned int>(GetTickCount64() ^ GetCurrentProcessId());
   std::string out;
   for (int i = 0; i < length; ++i) {
@@ -999,6 +1002,26 @@ bool App::writeStoreFile(const Json& data, std::string* error, const std::set<st
 
 Json App::loadStore() { return readStoreFile(); }
 
+void App::resetStoreMemory() {
+  std::lock_guard<std::mutex> lock(storeMutex_);
+  storeCache_ = Json::object();
+  storeCacheValid_ = false;
+  noteTexts_.clear();
+  indexText_.clear();
+}
+
+void App::clearPushState() {
+  std::lock_guard<std::mutex> lock(pushMutex_);
+  pushDirty_.clear();
+  pushDeleted_.clear();
+  pushMetaDirty_ = false;
+}
+
+bool App::accountStill(const std::string& account) const {
+  std::lock_guard<std::mutex> lock(configMutex_);
+  return account_ == account;
+}
+
 Json App::saveStore(const Json& payload) {
   std::lock_guard<std::recursive_mutex> saveLock(saveMutex_);
   Json result = Json::object();
@@ -1118,17 +1141,22 @@ Json App::saveDelta(const Json& payload) {
     keep.insert(id);
   }
 
+  // 只认页面显式声明的删除（payload.removed）。不能再按「缓存里有、页面 ids 里没有」反推删除：
+  // 页面正在打字时会推迟远端改动的重载，别的设备刚新建的笔记这时只在宿主缓存里，
+  // 反推会把它们当成已删除写进墓碑推给服务器，直接删掉别处的笔记。
   std::set<std::string> removed;
-  for (const auto& entry : existing) {
-    if (!keep.count(entry.first)) removed.insert(entry.first);
-  }
-  // 页面显式声明的删除也认（可能宿主缓存里本来就没有）
   const Json* removedPtr = payload.find("removed");
   if (removedPtr && removedPtr->isArray()) {
     for (const auto& value : removedPtr->items()) {
       std::string id = value.isString() ? value.str() : std::string();
       if (validNoteId(id) && !keep.count(id)) removed.insert(id);
     }
+  }
+  // 缓存里有、页面这次没列出的笔记：原样保留在库尾（不删、不改），等页面下次重载带上
+  for (const auto& entry : existing) {
+    if (keep.count(entry.first) || removed.count(entry.first)) continue;
+    next.push(entry.second);
+    keep.insert(entry.first);
   }
 
   store.set("notes", next);
@@ -1227,10 +1255,16 @@ Json App::attachSave(const Json& payload) {
     loggedIn = !account_.empty();
   }
   if (loggedIn) {
+    bool queued = false;
     {
       std::lock_guard<std::mutex> lock(uploadMutex_);
-      if (uploadQueue_.size() < 16) uploadQueue_.push_back(PendingUpload{name, std::move(bytes), 0, 0.0});
+      // 上限放宽到 512：以前 16 条以后直接静默丢弃，批量贴图时后面的图永远传不上去
+      if (uploadQueue_.size() < 512) {
+        uploadQueue_.push_back(PendingUpload{name, std::move(bytes), 0, 0.0});
+        queued = true;
+      }
     }
+    if (!queued) qy::appendLog(logsDir(), "cloud", "upload queue full (512), dropped: " + name);
     workerSignal_.notify_all();
   }
 
@@ -1367,7 +1401,8 @@ void App::workerLoop() {
     bool needPush = false;
     {
       std::lock_guard<std::mutex> lock(configMutex_);
-      if (!account_.empty() && pending_ && !pushing_ && pushDueAt_ > 0 && now >= pushDueAt_) {
+      if (!switching_.load() && !account_.empty() && pending_ && !pushing_ && pushDueAt_ > 0 &&
+          now >= pushDueAt_) {
         needPush = true;
         pushDueAt_ = 0;
       }
@@ -1387,7 +1422,7 @@ void App::workerLoop() {
       bool hasAccount = false;
       {
         std::lock_guard<std::mutex> lock(configMutex_);
-        hasAccount = !account_.empty();
+        hasAccount = !account_.empty() && !switching_.load();
       }
       if (hasAccount) {
         healthTick(false);
@@ -1401,7 +1436,7 @@ void App::workerLoop() {
       std::lock_guard<std::mutex> lock(workerMutex_);
       if (attachmentsDue_) {
         attachmentsDue_ = false;
-        pullAttach = true;
+        pullAttach = !switching_.load();  // 换账号过程中不拉旧账号的附件
       }
     }
     if (pullAttach) pullAttachments();
@@ -1453,7 +1488,7 @@ bool App::drainUploadQueue() {
     job.dueAt = now + kBackoff[index];
     {
       std::lock_guard<std::mutex> lock(uploadMutex_);
-      if (uploadQueue_.size() < 64) {
+      if (uploadQueue_.size() < 512) {
         uploadQueue_.push_back(std::move(job));
       } else {
         qy::appendLog(logsDir(), "cloud", "upload queue full, dropped: " + job.name);

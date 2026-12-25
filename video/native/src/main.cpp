@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <commdlg.h>
 #include <stdio.h>
 #include <fstream>
 #include <sstream>
@@ -12,7 +13,7 @@
 #define WM_APP_EVENT (WM_APP + 1)
 
 static BOOL g_tracking = FALSE;
-static int  g_confirmAction = 0;      // 1 = 关闭 Chrome 后扫描 Cookie
+int  g_confirmAction = 0;             // 1 = 关闭 Chrome 后扫描 Cookie / 2 = 退出 / 3 = 选择 cookies.txt
 static int  g_fadeAlpha = 0;
 static UINT g_timerCaret = 0, g_timerAnim = 0, g_timerFade = 0;
 
@@ -24,10 +25,24 @@ void logAppend(const std::wstring &text, int kind)
     l.text = text;
     l.kind = kind;
     g_log.push_back(l);
-    if (g_log.size() > 3000) g_log.erase(g_log.begin(), g_log.begin() + 1500);
+    if (g_log.size() > 3000) {
+        g_log.erase(g_log.begin(), g_log.begin() + 1500);
+        logFollowTail();   /* 旧日志被裁掉后扁平下标会错位，选区直接清掉并恢复跟随 */
+    }
     if (g_logAutoScroll) g_logScroll = 0;
-    else g_logScroll++;
+    else g_logScroll += logWrapRows(l.text);   /* 按折行后的实际行数补偿，视图才能停在原处 */
 }
+
+static Edit *editById(int id)
+{
+    if (id == ID_ED_URL) return &g_edUrl;
+    if (id == ID_ED_OUT) return &g_edOut;
+    if (id == ID_ED_W) return &g_edW;
+    if (id == ID_ED_H) return &g_edH;
+    return NULL;
+}
+
+static int g_dragEdit = 0;   /* 正在按住鼠标拖选的输入框 ID */
 
 void statusSet(const std::wstring &text) { g_statusText = text; }
 void progressSet(double pct, const std::wstring &label)
@@ -123,15 +138,41 @@ void saveAppSettings(void)
     if (out) out << text;
 }
 
-/* 输入框里的目录才是用户当前意图：失焦/点下载时同步到 g_outDir，非法目录不覆盖旧值 */
+/* 输入框里的目录才是用户当前意图：失焦/点下载时同步到 g_outDir。
+   只接受已存在的目录，或“绝对路径且父目录已存在”时自动新建；其余（相对路径/乱码/不存在的盘）恢复为当前有效目录 */
+static bool isAbsDirPath(const std::wstring &p)
+{
+    if (p.size() >= 3 && iswalpha(p[0]) && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) return true;
+    return p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\';
+}
+
 static std::wstring syncOutDir(void)
 {
     std::wstring typed = trimSpace(g_edOut.text);
+    /* 去掉末尾多余的反斜杠（保留 "E:\" 这种盘符根）：否则 dirOf("E:\新目录\") 会得到
+       "E:\新目录" 自己当父目录去判断，必然不存在而被误拒 */
+    while (typed.size() > 3 && (typed.back() == L'\\' || typed.back() == L'/')) typed.pop_back();
     if (!typed.empty() && typed != g_outDir) {
-        ensureDir(typed);
-        if (pathExists(typed)) {
+        bool accepted = false;
+        DWORD attr = GetFileAttributesW(typed.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            accepted = true;
+        } else if (attr == INVALID_FILE_ATTRIBUTES && isAbsDirPath(typed)) {
+            std::wstring parent = dirOf(typed);
+            DWORD pa = GetFileAttributesW(parent.c_str());
+            if (pa != INVALID_FILE_ATTRIBUTES && (pa & FILE_ATTRIBUTE_DIRECTORY)) {
+                CreateDirectoryW(typed.c_str(), NULL);
+                accepted = pathExists(typed);
+            }
+        }
+        if (accepted) {
             g_outDir = typed;
             g_edOut.text = typed;
+        } else {
+            g_edOut.text = g_outDir;
+            g_edOut.caret = (int)g_edOut.text.size();
+            g_edOut.anchor = -1;
+            g_edOut.scroll = 0;
         }
     }
     return g_outDir;
@@ -152,6 +193,26 @@ static void toastConfirmCookie(void)
     g_modal.lines.push_back({ L"", LK_DIM });
     g_modal.lines.push_back({ L"（只读取，不上传；已经导入过的 Cookie 也可直接沿用）", LK_DIM });
     g_confirmAction = 1;
+    g_modal.yesLabel = L"继续";
+    g_modal.noLabel = L"取消";
+    modalOpen(3);
+}
+
+static void toastConfirmExit(void)
+{
+    g_modal.type = 3;
+    g_modal.title = L"正在下载，确定退出？";
+    g_modal.sub = L"退出会中断当前下载任务";
+    g_modal.icon = 2;
+    g_modal.twoButtons = TRUE;
+    g_modal.lines.clear();
+    g_modal.lines.push_back({ L"当前还有下载任务在进行，直接退出会中断下载。", LK_WARN });
+    g_modal.lines.push_back({ L"已下载的分块会被丢弃，未完成文件不会保留。", LK_DIM });
+    g_modal.lines.push_back({ L"", LK_DIM });
+    g_modal.lines.push_back({ L"建议先点「停止」，等任务结束后再关闭窗口。", LK_LINE });
+    g_confirmAction = 2;
+    g_modal.yesLabel = L"继续";
+    g_modal.noLabel = L"取消";
     modalOpen(3);
 }
 
@@ -181,6 +242,25 @@ static void pickFolder(void)
         saveAppSettings();
     }
     CoTaskMemFree(pidl);
+}
+
+static void chooseCookiesFile(void)
+{
+    wchar_t buf[MAX_PATH * 2] = {0};
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"cookies.txt（Netscape 格式）\0*.txt\0所有文件\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH * 2;
+    ofn.lpstrTitle = L"选择浏览器扩展导出的 cookies.txt";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+    if (backendImportCookieFile(buf)) {
+        logAppend(L"已选择 cookies.txt: " + std::wstring(buf), LK_OK);
+    }
+    InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
 static void focusEdit(int id)
@@ -239,7 +319,8 @@ static void doCommand(int id, int mx, int my)
         ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE);
         return;
     case ID_CLOSE:
-        DestroyWindow(g_hwnd);
+        /* 走 WM_CLOSE：下载中先弹确认，空闲时直接销毁 */
+        PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
         return;
     case ID_SEG0: case ID_SEG0 + 1: case ID_SEG0 + 2: case ID_SEG0 + 3: case ID_SEG0 + 4:
         if (g_platform != id - ID_SEG0) {
@@ -309,6 +390,12 @@ static void doCommand(int id, int mx, int my)
         return;
     case ID_BTN_COOKIE:
         blurAllEdits();
+        if (g_downloading) {
+            /* 下载中重新杀 Chrome/重扫 Cookie 会打断解析并可能并发写 cookies_export.txt */
+            logAppend(L"下载进行中，暂不能重新导入 Cookie；请等下载结束后再操作", LK_WARN);
+            InvalidateRect(g_hwnd, NULL, FALSE);
+            return;
+        }
         toastConfirmCookie();
         return;
     case ID_BTN_STOP:
@@ -317,6 +404,7 @@ static void doCommand(int id, int mx, int my)
     case ID_BTN_START:
         blurAllEdits();
         syncOutDir();
+        logFollowTail();   /* 新任务开始：清掉旧选区并强制跟随最新日志，避免日志停在旧内容上像卡死 */
         backendStartJob();
         return;
     case ID_DLG_OK:
@@ -334,6 +422,8 @@ static void doCommand(int id, int mx, int my)
         g_modal.type = 0;
         g_confirmAction = 0;
         if (act == 1) backendScanCookies(TRUE);
+        else if (act == 2) { DestroyWindow(g_hwnd); return; }
+        else if (act == 3) chooseCookiesFile();
         InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
@@ -356,6 +446,21 @@ static void closePopup(void)
 static void onMouseMove(int x, int y)
 {
     int id;
+    /* 日志拖选进行中：只更新选区终点 */
+    if (g_logSelecting) {
+        logSelDrag(x, y);
+        return;
+    }
+    /* 输入框拖选进行中：只移动光标，锚点保持在按下位置 */
+    if (g_dragEdit) {
+        Edit *e = editById(g_dragEdit);
+        if (e) {
+            editDragTo(g_dragEdit, *e, x, y);
+            g_caretOn = TRUE;
+            InvalidateRect(g_hwnd, NULL, FALSE);
+        }
+        return;
+    }
     if (g_popup.open) {
         int pid = 0, idx = -1;
         if (popupHit(x, y, &pid, &idx)) {
@@ -419,12 +524,27 @@ static void onMouseDown(int x, int y)
     int id = hitTest(x, y);
     if (id == ID_NONE) {
         blurAllEdits();
+        if (logHasSel()) logFollowTail();   /* 清选区并恢复自动跟随最新日志 */
         if (g_focusId) { int old = g_focusId; g_focusId = 0; hoverRepaint(g_hwnd, old, 0); }
+        return;
+    }
+
+    if (id == ID_LOG) {
+        blurAllEdits();
+        g_focusId = 0;
+        logSelStart(x, y);
+        SetCapture(g_hwnd);
+        SetTimer(g_hwnd, 4, 45, NULL);   /* 拖选到上/下沿按住不动时持续滚动并延伸选区 */
+        InvalidateRect(g_hwnd, &L.logView, FALSE);
         return;
     }
 
     if (id == ID_ED_URL || id == ID_ED_OUT || id == ID_ED_IMG_W || id == ID_ED_IMG_H) {
         doCommand(id, x, y);
+        g_dragEdit = id;
+        SetCapture(g_hwnd);
+        g_caretOn = TRUE;
+        InvalidateRect(g_hwnd, NULL, FALSE);
         return;
     }
     blurAllEdits();
@@ -433,6 +553,22 @@ static void onMouseDown(int x, int y)
 
 static void onMouseUp(int x, int y)
 {
+    if (g_logSelecting) {
+        logSelDrag(x, y);
+        logSelEnd();
+        KillTimer(g_hwnd, 4);
+        if (GetCapture() == g_hwnd) ReleaseCapture();
+        return;
+    }
+    if (g_dragEdit) {
+        Edit *e = editById(g_dragEdit);
+        if (e) editDragTo(g_dragEdit, *e, x, y);
+        g_dragEdit = 0;
+        if (GetCapture() == g_hwnd) ReleaseCapture();
+        g_caretOn = TRUE;
+        InvalidateRect(g_hwnd, NULL, FALSE);
+        return;
+    }
     int id = g_pressId;
     uiPressEnd();
     if (!id) return;
@@ -448,10 +584,15 @@ static void onMouseUp(int x, int y)
 
 static void onKeyDown(WPARAM key, BOOL ctrl, BOOL shift)
 {
-    if (g_modal.type == 3 && key == VK_ESCAPE) {
-        g_modal.type = 0;
-        g_confirmAction = 0;
-        InvalidateRect(g_hwnd, NULL, FALSE);
+    if (g_modal.type) {
+        /* 弹窗打开时键盘只作用于弹窗：不能穿透触发背后的按钮、也不能把字打进背后的输入框 */
+        if (key == VK_ESCAPE) {
+            g_modal.type = 0;
+            g_confirmAction = 0;
+            InvalidateRect(g_hwnd, NULL, FALSE);
+        } else if (key == VK_RETURN || key == VK_SPACE) {
+            doCommand(g_modal.twoButtons ? ID_DLG_YES : ID_DLG_OK, 0, 0);
+        }
         return;
     }
     if (g_focusEdit) {
@@ -476,11 +617,15 @@ static void onKeyDown(WPARAM key, BOOL ctrl, BOOL shift)
         }
     }
     if (key == VK_TAB) { uiTabFocus(); return; }
+    if (ctrl && key == 'C' && logHasSel()) { logSelCopy(); return; }
+    if (key == VK_ESCAPE) {
+        if (g_popup.open) { closePopup(); return; }
+        if (logHasSel()) { logFollowTail(); return; }
+    }
     if ((key == VK_RETURN || key == VK_SPACE) && g_focusId) {
         doCommand(g_focusId, 0, 0);
         return;
     }
-    if (key == VK_ESCAPE && g_popup.open) closePopup();
 }
 
 // ------------------------------------------------------------------ 窗口绘制与消息
@@ -589,6 +734,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 KillTimer(hwnd, 3);
                 g_timerFade = 0;
             }
+        } else if (wp == 4) {
+            /* 日志拖选：鼠标按住停在上/下沿时持续滚动 */
+            if (g_logSelecting) logSelTick();
+            else KillTimer(hwnd, 4);
         }
         return 0;
     case WM_MOUSEMOVE:
@@ -608,6 +757,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONUP:
         onMouseUp(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
+    case WM_LBUTTONDBLCLK: {
+        /* 窗口带 CS_DBLCLKS：双击产生的第二下是 DBLCLK 而不是 LBUTTONDOWN，必须接住 */
+        int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        int id = g_modal.type ? ID_NONE : hitTest(x, y);
+        if (id == ID_ED_URL || id == ID_ED_OUT || id == ID_ED_IMG_W || id == ID_ED_IMG_H) {
+            Edit *e = editById(id);
+            if (e) {
+                if (g_focusEdit != id) doCommand(id, x, y);
+                else editSelectWord(id, *e, x, y);
+                g_dragEdit = 0;
+                g_caretOn = TRUE;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+        }
+        onMouseDown(x, y);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        /* 日志区已有选区时，右键直接复制 */
+        POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (logHasSel() && PtInRect(&L.logView, pt)) {
+            logSelCopy();
+            InvalidateRect(hwnd, &L.logView, FALSE);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if ((HWND)lp != hwnd) {
+            if (g_dragEdit) g_dragEdit = 0;
+            if (g_logSelecting) { logSelEnd(); KillTimer(hwnd, 4); }
+        }
+        return 0;
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -625,9 +807,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
+        RECT ur;
+        if (hotRect(ID_ED_URL, &ur) && PtInRect(&ur, pt) && g_edUrl.multiline) {
+            /* 多行链接输入框：滚轮翻行 */
+            editWheel(ID_ED_URL, g_edUrl, delta);
+            InvalidateRect(hwnd, &ur, FALSE);
+            return 0;
+        }
         RECT lv;
         if (hotRect(ID_LOG, &lv) && PtInRect(&lv, pt)) {
-            int lines = delta > 0 ? -3 : 3;
+            /* 滚轮向上 = 看更早的日志（g_logScroll 是从底部往上数了几行，越大越靠前） */
+            int lines = delta > 0 ? 3 : -3;
             int viewH = (int)(lv.bottom - lv.top) - PX(20);
             int visRows = viewH / PX(18);
             if (visRows < 1) visRows = 1;
@@ -636,7 +826,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_logScroll += lines;
             if (g_logScroll < 0) g_logScroll = 0;
             if (g_logScroll > maxScroll) g_logScroll = maxScroll;
-            g_logAutoScroll = (g_logScroll == 0);
+            if (g_logSelecting) {
+                /* 拖选时空格滚轮翻日志：选区终点跟着鼠标所在的新行走 */
+                g_logAutoScroll = FALSE;
+                logSelSync();
+            } else {
+                g_logAutoScroll = (g_logScroll == 0);
+            }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
@@ -646,6 +842,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         onKeyDown(wp, GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_SHIFT) < 0);
         return 0;
     case WM_CHAR: {
+        if (g_modal.type) return 0;   /* 弹窗打开时字符不落进背后的输入框 */
         wchar_t ch = (wchar_t)wp;
         if (g_focusEdit && ch >= 32 && ch != 127) {
             Edit *e = NULL;
@@ -682,7 +879,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
             int id = hitTest(pt.x, pt.y);
-            if (id == ID_ED_URL || id == ID_ED_OUT || id == ID_ED_IMG_W || id == ID_ED_IMG_H) {
+            if (id == ID_ED_URL || id == ID_ED_OUT || id == ID_ED_IMG_W || id == ID_ED_IMG_H || id == ID_LOG) {
                 SetCursor(LoadCursorW(NULL, IDC_IBEAM));
                 return TRUE;
             }
@@ -715,6 +912,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                      SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
+    case WM_CLOSE:
+        if (g_downloading) { blurAllEdits(); toastConfirmExit(); return 0; }
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         saveAppSettings();
         backendShutdown();
@@ -784,6 +985,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 
     applyRoundedCorners(hwnd);
     backendInit(hwnd);
+    cleanupStaleParts(g_outDir);   /* 清理上次异常退出遗留的 .part_* 分块临时目录 */
 
     SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
     ShowWindow(hwnd, SW_SHOW);

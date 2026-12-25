@@ -123,7 +123,8 @@
     searchTimer: null,
     statsTimer: null,
     previewTimer: null,
-    pendingDelete: null
+    pendingDelete: null,
+    lastSaveError: false
   }
 
   /* 增量保存的发送账本：宿主已经知道哪些 id、它们的签名是什么。
@@ -525,7 +526,12 @@
     if (!parts.length) return null
 
     var key = ''
-    if (/^[a-z0-9]$/i.test(e.key)) key = e.key.toUpperCase()
+    var code = e.code || ''
+    // 优先用物理键位：Shift+7 的 e.key 是 '&'、Alt+字母在部分键盘布局下会变符号，
+    // 用 code 才能稳定得到 7 / 字母，和宿主 parseAccelerator 的键名对得上
+    if (/^Key[A-Z]$/.test(code)) key = code.slice(3).toUpperCase()
+    else if (/^Digit[0-9]$/.test(code)) key = code.slice(5)
+    else if (/^[a-z0-9]$/i.test(e.key)) key = e.key.toUpperCase()
     else if (/^F\d{1,2}$/.test(e.key)) key = e.key
     else if (e.key === ' ') key = 'Space'
     else if (e.key === 'Enter') key = 'Return'
@@ -537,11 +543,20 @@
   }
 
   function applyQuickKey(accel, persist) {
+    var previous = state.settings.quickKey
     state.settings.quickKey = accel
     el.quickKey.value = accel
     api.shortcutSet(accel).then(function (res) {
       if (res && res.ok && res.registered) { setHint(''); return }
-      setHint('“' + accel + '” 已被其他程序占用，未能生效')
+      // 宿主注册失败时会保留旧快捷键仍然有效：设置和输入框也回滚到旧值，
+      // 不能显示一个根本没生效的新键
+      state.settings.quickKey = previous
+      el.quickKey.value = previous
+      setHint('“' + accel + '” 已被其他程序占用，未生效，仍使用 ' + previous)
+      flushSave()
+    }).catch(function () {
+      state.settings.quickKey = previous
+      el.quickKey.value = previous
     })
     if (persist !== false) flushSave()
   }
@@ -985,10 +1000,14 @@
     // 设置以渲染侧为唯一写入方，单向同步给主进程（托盘 / 全局快捷键 / 材质）
     api.syncSettings(state.settings)
     saveNow(false).then(function (res) {
-      if (!res || !res.ok) { setSaveStatus('error'); return }
+      if (res && res.stale) return  // 账号切换中作废的保存不算失败
+      if (!res || !res.ok) { state.lastSaveError = true; setSaveStatus('error'); return }
+      state.lastSaveError = false
       // 已登录但服务器不可达 / 有冲突：明确告诉用户「本地已存、待同步」
       setSaveStatus(res.cloud && res.cloud.pending ? 'pending' : 'saved')
+      scheduleMaybeReloadFromRemote()
     }).catch(function () {
+      state.lastSaveError = true
       setSaveStatus('error')
     })
   }
@@ -1781,11 +1800,15 @@
     api.toggleMaximize().then(syncMaximized)
   })
 
-  // 窗口失焦 / 关闭前落盘，避免丢内容
+  // 窗口失焦 / 关闭前落盘，避免丢内容；失焦也意味着不再打扰输入，补做推迟的远端重载
   window.addEventListener('blur', function () {
     if (state.saveTimer) flushSave()
     if (!el.popover.hidden) toggleThemePopover(false)
+    scheduleMaybeReloadFromRemote()
   })
+
+  el.title.addEventListener('blur', scheduleMaybeReloadFromRemote)
+  el.content.addEventListener('blur', scheduleMaybeReloadFromRemote)
 
   window.addEventListener('beforeunload', function () {
     api.saveStoreSync(payload())
@@ -1891,6 +1914,9 @@
     sendState.sig = {}
     sendState.ids = {}
     listNodes = {}
+    pendingRemoteReload = false
+    clearTimeout(reloadTimer)
+    state.lastSaveError = false
 
     var hasActive = store && store.activeId &&
       state.notes.some(function (n) { return n.id === store.activeId })
@@ -1934,9 +1960,10 @@
       el.serverLabel.title = cloud.server || '尚未连接服务器'
     }
     document.body.classList.toggle('is-offline', !!cloud.loggedIn && !cloud.online)
-    // 后台推送成功/失败时，顺手把状态栏的「待同步」收回或亮起
-    if (cloud.loggedIn && cloud.online && !cloud.pending) setSaveStatus('saved')
-    else if (cloud.loggedIn && cloud.pending) setSaveStatus('pending')
+    // 后台推送成功/失败时，顺手把状态栏的「待同步」收回或亮起；
+    // 但本地保存失败的红字不能被这里的「已同步」覆盖掉
+    if (cloud.loggedIn && cloud.pending) setSaveStatus('pending')
+    else if (cloud.loggedIn && cloud.online && !cloud.pending && !state.lastSaveError) setSaveStatus('saved')
   }
 
   /* target：'server' 聚焦服务器地址，其它值聚焦账号 */
@@ -2006,16 +2033,34 @@
     })
   }
 
-  /** 宿主拉到别的设备的改动后，重新载入库（正在输入时不打断） */
-  function reloadFromRemote() {
-    if (state.saveTimer) return
+  /** 宿主拉到别的设备的改动后，重新载入库（正在输入时不打断，记下来等失焦/保存完再补做） */
+  var pendingRemoteReload = false
+  var reloadTimer = null
+
+  function editorBusy() {
+    if (state.saveTimer) return true
     var active = document.activeElement
-    if (active && (active.id === 'note-title' || active.id === 'note-content')) return
+    return !!(active && (active.id === 'note-title' || active.id === 'note-content'))
+  }
+
+  function reloadFromRemote() {
+    if (editorBusy()) { pendingRemoteReload = true; return }
+    pendingRemoteReload = false
     api.loadStore().then(function (store) {
       applyStore(store)
-      setSaveStatus('saved')
+      setSaveStatus(state.lastSaveError ? 'error' : 'saved')
       setHint('已同步另一台设备的改动')
     }).catch(function () {})
+  }
+
+  /** 延后一拍执行：失焦常常发生在点击预览区复选框/按钮的同一拍，别把这次点击冲掉 */
+  function scheduleMaybeReloadFromRemote() {
+    if (!pendingRemoteReload || editorBusy()) return
+    clearTimeout(reloadTimer)
+    reloadTimer = setTimeout(function () {
+      if (!pendingRemoteReload || editorBusy()) return
+      reloadFromRemote()
+    }, 80)
   }
 
   function initCloud() {

@@ -62,7 +62,11 @@ function readBody(req, limit) {
 }
 
 function validAccount(raw) {
-  const account = String(raw || '').trim()
+  let account = String(raw || '').trim()
+  // HTTP 头里不能直接放非 ASCII（安卓端会把中文账号做百分号编码放进 X-Account），这里先还原再校验
+  if (/%[0-9a-fA-F]{2}/.test(account)) {
+    try { account = decodeURIComponent(account) } catch (err) {}
+  }
   return ACCOUNT_RE.test(account) ? account : null
 }
 
@@ -76,18 +80,47 @@ function attachDirOf(account) {
   return dir
 }
 
+const ATTACH_GRACE_MS = 24 * 60 * 60 * 1000 // 新上传附件的保护宽限，与客户端本地清理的 24h 对齐
+
+/**
+ * 从全量笔记正文里解析仍在引用的附件名。
+ * 规则与桌面端 referencedAttachments 一致：取 markdown ](name) 里的文件名部分。
+ */
+function collectAttachRefs(store) {
+  const refs = {}
+  const notes = store && Array.isArray(store.notes) ? store.notes : []
+  for (const note of notes) {
+    const text = note && typeof note.content === 'string' ? note.content : ''
+    const re = /\]\(([^)\s]+)\)/g
+    let m
+    while ((m = re.exec(text))) {
+      let name = m[1]
+      const cut = name.search(/[?#]/)
+      if (cut !== -1) name = name.slice(0, cut)
+      const slash = name.lastIndexOf('/')
+      if (slash !== -1) name = name.slice(slash + 1)
+      try { name = decodeURIComponent(name) } catch (err) {}
+      if (ATTACH_NAME_RE.test(name) && !name.includes('..')) refs[name] = true
+    }
+  }
+  return refs
+}
+
 /**
  * 删除该账号下已不再被任何笔记引用的图片。
- * keepNames 由客户端随笔记一起上传（正文里仍在引用的文件名）。
- * 刚落盘不到 5 秒的文件先跳过，避免和正在进行的图片上传抢时间。
+ * 以服务端自己保存的全量笔记为准计算引用（不再只信单个客户端带来的名单——没拉到
+ * 最新数据的设备会把别的设备刚上传的图片误删）；客户端附带的名单只作为并集保护。
+ * 刚落盘不到 24 小时的附件先跳过，给还没推上来的新笔记留足上传时间。
  */
-function pruneAttachments(account, keepNames) {
-  const keep = {}
-  for (const name of keepNames) {
-    if (typeof name === 'string' && ATTACH_NAME_RE.test(name) && !name.includes('..')) keep[name] = true
+function pruneAttachments(account, store, extraKeepNames) {
+  const keep = collectAttachRefs(store)
+  if (Array.isArray(extraKeepNames)) {
+    for (const name of extraKeepNames) {
+      if (typeof name === 'string' && ATTACH_NAME_RE.test(name) && !name.includes('..')) keep[name] = true
+    }
   }
   const dir = attachDirOf(account)
-  const cutoff = Date.now() - 5 * 1000
+  const cutoff = Date.now() - ATTACH_GRACE_MS
   let pruned = 0
   for (const name of fs.readdirSync(dir)) {
     if (!ATTACH_NAME_RE.test(name) || name.includes('..') || keep[name]) continue
@@ -168,7 +201,9 @@ function ensureNoteState(user) {
 }
 
 function validNoteId(raw) {
-  return typeof raw === 'string' && raw.length <= 128 && /^[\w.-]+$/.test(raw) ? raw : null
+  // 与客户端 validNoteId 对齐：只禁空串、超长与控制字符（id 不参与服务端文件名，无路径风险）
+  if (typeof raw !== 'string' || !raw.length || raw.length > 200) return null
+  return /[\u0000-\u001f\u007f]/.test(raw) ? null : raw
 }
 
 /** 墓碑只保留最近的若干条，避免无限增长 */
@@ -191,10 +226,16 @@ function pickMeta(store) {
 
 function applyMeta(store, meta) {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false
+  // 只有值真的变了才返回 true：客户端每次推送都会带 meta，不能因此无谓地抬 metaRev
+  let changed = false
   for (const key of META_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(meta, key)) store[key] = meta[key]
+    if (!Object.prototype.hasOwnProperty.call(meta, key)) continue
+    if (JSON.stringify(store[key]) !== JSON.stringify(meta[key])) {
+      store[key] = meta[key]
+      changed = true
+    }
   }
-  return true
+  return changed
 }
 
 /* ---------------- 路由 ---------------- */
@@ -250,10 +291,8 @@ async function handle(req, res) {
     user.deleted = {}
     user.metaRev = user.revision
     writeUser(accountParam, user)
-    // 客户端把正文里仍在引用的图片名单带上来，多余的旧图在这里删掉
-    const pruned = Array.isArray(payload.attachments)
-      ? pruneAttachments(accountParam, payload.attachments)
-      : 0
+    // 清理不再被任何笔记引用的旧图（引用名单由服务端按全量笔记计算）
+    const pruned = pruneAttachments(accountParam, user.store, payload.attachments)
     return sendJSON(res, 200, { ok: true, revision: user.revision, updatedAt: user.updatedAt, pruned })
   }
 
@@ -338,9 +377,7 @@ async function handle(req, res) {
     trimTombstones(user)
     writeUser(accountParam, user)
 
-    const pruned = Array.isArray(payload.attachments)
-      ? pruneAttachments(accountParam, payload.attachments)
-      : 0
+    const pruned = pruneAttachments(accountParam, user.store, payload.attachments)
     return sendJSON(res, 200, { ok: true, revision: user.revision, updatedAt: user.updatedAt, pruned })
   }
 

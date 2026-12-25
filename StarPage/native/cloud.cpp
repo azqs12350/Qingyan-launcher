@@ -390,6 +390,12 @@ Json App::login(const Json& payload) {
   }
   if (!store.isObject()) store = localBefore;
 
+  // 换账号 / 换服务器：旧账号留在内存里的落盘缓存（noteTexts_ 等）和待推送队列（含删除墓碑）
+  // 全部作废。否则会出现：新账号里内容相同的笔记被 skip 不写文件，重启后静默丢笔记；
+  // 或者把旧账号待删除的 id 推到新账号里去。
+  resetStoreMemory();
+  clearPushState();
+
   Json normalized = normalizeStore(store);
   std::string writeError;
   if (!writeStoreFile(normalized, &writeError)) {
@@ -397,6 +403,8 @@ Json App::login(const Json& payload) {
     result.set("message", writeError);
     return result;
   }
+  // 登录本身不是「本机改动」：写盘时被标脏的全部笔记不该触发一次回推
+  clearPushState();
   setSettingsMirror(*normalized.find("settings"));
   // 登录成功即视为完成一次同步：之后收到的远端删除，只对「这次之前」的内容生效
   {
@@ -418,11 +426,14 @@ Json App::login(const Json& payload) {
       if (!qy::fileExists(dst)) CopyFileW(path.c_str(), dst.c_str(), FALSE);
       std::vector<unsigned char> bytes;
       if (!qy::readFileBytes(dst, &bytes)) continue;
-      // 也走队列，别让「首次登录」被几十张图的上传卡住
+      // 也走队列，别让「首次登录」被几十张图的上传卡住；不设 16 张的小上限，避免后面的图被静默丢下
       {
         std::lock_guard<std::mutex> lock(uploadMutex_);
-        if (uploadQueue_.size() < 16)
+        if (uploadQueue_.size() < 512) {
           uploadQueue_.push_back(PendingUpload{name, std::move(bytes), 0, 0.0});
+        } else {
+          qy::appendLog(logsDir(), "cloud", "upload queue full (512), skipped seed: " + name);
+        }
       }
     }
     workerSignal_.notify_all();
@@ -447,10 +458,20 @@ Json App::login(const Json& payload) {
 }
 
 Json App::logout() {
+  // 登出也按「换库窗口」处理：独占 saveMutex_，期间到达的保存一律作废
+  switching_.store(true);
+  struct SwitchReset {
+    std::atomic<bool>* flag;
+    ~SwitchReset() { flag->store(false); }
+  } switchReset{&switching_};
+  std::lock_guard<std::recursive_mutex> switchLock(saveMutex_);
   {
     std::lock_guard<std::mutex> lock(workerMutex_);
     pushDueAt_ = 0;
   }
+  // 旧账号的内存缓存与待推送队列（含删除墓碑）不能留给下一个账号
+  clearPushState();
+  resetStoreMemory();
   Json patch = Json::object();
   patch.set("account", "");
   patch.set("revision", 0.0);
@@ -625,6 +646,22 @@ bool App::pushStore(bool force, Json* result) {
     useFull = true;
   }
 
+  // 请求在路上时账号被切换 / 登出：这份响应属于旧账号，不能写进新账号的版本号和推送队列
+  if (switching_.load() || !accountStill(account)) {
+    {
+      std::lock_guard<std::mutex> lock(configMutex_);
+      pushing_ = false;
+    }
+    if (result) {
+      Json aborted = Json::object();
+      aborted.set("ok", false);
+      aborted.set("aborted", true);
+      aborted.set("message", "账号已切换，本次同步已作废");
+      *result = aborted;
+    }
+    return false;
+  }
+
   bool retry = false;
   bool ok = false;
 
@@ -763,6 +800,10 @@ bool App::mergeRemote(std::string* error, std::set<std::string>* localWon) {
     if (error) *error = res.error.empty() ? "读取服务器版本失败" : res.error;
     return false;
   }
+  if (switching_.load() || !accountStill(account)) {
+    if (error) *error = "账号已切换";
+    return false;
+  }
   double remoteRevision = data.numAt("revision", 0);
   Json remote = objOrEmpty(data.find("store"));
   backupRemote(dataDir_, account, remote, remoteRevision);
@@ -813,6 +854,11 @@ bool App::mergeRemote(std::string* error, std::set<std::string>* localWon) {
   Json next = local;
   next.set("notes", merged);
   std::string writeError;
+  // 落盘前再确认一次：合并期间账号没被切走（写进别的账号目录比丢一次合并严重得多）
+  if (switching_.load() || !accountStill(account)) {
+    if (error) *error = "账号已切换";
+    return false;
+  }
   if (!writeStoreFile(next, &writeError)) {
     if (error) *error = writeError;
     return false;
@@ -845,7 +891,7 @@ bool App::pullIncremental() {
     account = account_;
     server = server_;
     since = revision_;
-    busy = pending_ || pushing_;
+    busy = pending_ || pushing_ || switching_.load();
   }
   if (account.empty() || busy) return false;
   // 刚落盘 / 正在打字时先不覆盖，避免和本机保存交叉
@@ -859,14 +905,18 @@ bool App::pullIncremental() {
       {{L"X-Account", qy::toWide(account)}}, nullptr, 10000);
   Json data = Json::parse(res.body);
   if (!res.error.empty() || !data.isObject() || !data.boolAt("ok", false)) return false;
+  // 请求在路上的时候切了账号：这批数据属于旧账号，不能合并进新账号的库
+  if (switching_.load() || !accountStill(account)) return false;
 
   double serverRevision = data.numAt("revision", since);
   const Json* incoming = data.find("notes");
   const Json* removed = data.find("deleted");
+  const Json* metaIn = data.find("meta");
   bool hasNotes = incoming && incoming->isArray() && !incoming->items().empty();
   bool hasDeleted = removed && removed->isArray() && !removed->items().empty();
+  bool hasMeta = metaIn && metaIn->isObject();
 
-  if (!hasNotes && !hasDeleted) {
+  if (!hasNotes && !hasDeleted && !hasMeta) {
     {
       std::lock_guard<std::mutex> lock(configMutex_);
       revision_ = serverRevision;
@@ -925,10 +975,44 @@ bool App::pullIncremental() {
 
   Json next = store;
   next.set("notes", merged);
+
+  // 远端元信息：合并外观类设置（主题 / 光晕 / 偏好设置），本机设备级字段保留；
+  // 当前选中、视图筛选、编辑模式属于各设备自己的界面状态，不跟着远端跳
+  if (hasMeta) {
+    static const char* kDeviceLocal[] = {"quickKey", "closeToTray", "tray", "quickNoteFocus",
+                                         "natOpacity", "winAlpha", "material"};
+    std::string theme = metaIn->strAt("theme");
+    if (isValidTheme(theme) && next.strAt("theme") != theme) {
+      next.set("theme", theme);
+      next.set("themeBg", themeBackground(theme));
+    }
+    bool localGlow = next.boolAt("glow", true);
+    bool remoteGlow = metaIn->find("glow") ? metaIn->find("glow")->boolean(localGlow) : localGlow;
+    if (remoteGlow != localGlow) next.set("glow", remoteGlow);
+    const Json* remoteSettings = metaIn->find("settings");
+    if (remoteSettings && remoteSettings->isObject()) {
+      Json localSettings = objOrEmpty(next.find("settings"));
+      Json mergedSettings = Json::object();
+      for (const auto& member : remoteSettings->members()) mergedSettings.set(member.first, member.second);
+      for (const char* key : kDeviceLocal) {
+        const Json* value = localSettings.find(key);
+        if (value) mergedSettings.set(key, *value);
+      }
+      if (mergedSettings.dump(0) != localSettings.dump(0)) next.set("settings", mergedSettings);
+    }
+  }
+
+  // 落盘前再确认一次账号没被切走
+  if (switching_.load() || !accountStill(account)) return false;
   std::string writeError;
   if (!writeStoreFile(next, &writeError)) {
     qy::appendLog(logsDir(), "cloud", "pull write failed: " + writeError);
     return false;
+  }
+
+  if (hasMeta) {
+    const Json* settings = next.find("settings");
+    if (settings) setSettingsMirror(*settings);
   }
 
   // 拉取期间用户又编辑过（saveStore 递增）：这次的本地改动还在队列里，
@@ -1007,8 +1091,8 @@ void App::healthTick(bool force) {
   bool shouldPull = false;
   {
     std::lock_guard<std::mutex> lock(configMutex_);
-    shouldPush = online && !account_.empty() && pending_ && !pushing_;
-    shouldPull = online && !account_.empty() && !pending_ && !pushing_;
+    shouldPush = online && !account_.empty() && pending_ && !pushing_ && !switching_.load();
+    shouldPull = online && !account_.empty() && !pending_ && !pushing_ && !switching_.load();
   }
   if (shouldPush) {
     Json result;
@@ -1035,7 +1119,10 @@ bool App::uploadAttachment(const std::string& name, const std::vector<unsigned c
       L"POST", url,
       {{L"Content-Type", L"application/octet-stream"}, {L"X-Account", qy::toWide(account)}},
       &payload, 15000);
-  if (!res.error.empty() || !res.ok()) {
+  if (res.error.empty() && res.ok()) return true;
+  // 上传失败：账号已经切走就不要再改新账号的 pending 状态
+  if (!accountStill(account)) return false;
+  {
     {
       std::lock_guard<std::mutex> lock(configMutex_);
       pending_ = true;
@@ -1044,9 +1131,8 @@ bool App::uploadAttachment(const std::string& name, const std::vector<unsigned c
     patch.set("pending", true);
     updateConfig(patch);
     if (statusCallback_) statusCallback_();
-    return false;
   }
-  return true;
+  return false;
 }
 
 void App::pullAttachments() {
@@ -1061,6 +1147,7 @@ void App::pullAttachments() {
       performRequest(L"GET", serverUrl("/api/attachments", {{"account", account}}),
                      {{L"X-Account", qy::toWide(account)}}, nullptr, 15000);
   if (!list.error.empty()) return;
+  if (switching_.load() || !accountStill(account)) return;
   Json data = Json::parse(list.body);
   if (!data.isObject() || !data.boolAt("ok", false)) return;
   const Json* names = data.find("names");
@@ -1073,6 +1160,7 @@ void App::pullAttachments() {
     if (!isSafeAttachName(name)) continue;
     std::wstring file = qy::joinPath(dir, qy::toWide(name));
     if (qy::fileExists(file)) continue;
+    if (switching_.load() || !accountStill(account)) return;
 
     HttpResult bytes = performRequest(
         L"GET", serverUrl("/api/attachment", {{"account", account}, {"name", name}}),

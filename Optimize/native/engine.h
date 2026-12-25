@@ -1,6 +1,6 @@
 /* ============================================================================
  *  系统优化 · 执行引擎（原生 C++ 版）
- *  对应 Python 版 optimizer.py：同样的模块清单、同样的注册表/服务/命令行动作
+ *  每一条优化是一个独立开关项（ItemDef），可以单独开启 / 关闭
  * ==========================================================================*/
 #pragma once
 
@@ -24,31 +24,81 @@ struct Params {
     std::vector<int> bloatSelection;      /* BLOAT 下标，空 = 一个都不卸 */
 };
 
-struct ModuleDef {
-    const wchar_t *title;
-    const wchar_t *desc;
-    bool adminOnly;
-    bool configurable;
-    bool defaultOn;
+/* 需要单独弹危险确认框的项 */
+enum ConfirmKind {
+    CFM_NONE = 0,
+    CFM_MIGRATE,
+    CFM_UNINSTALL,
+    CFM_FIREWALL,
+    CFM_DEFENDER
 };
 
-extern const ModuleDef MODULES[];
-enum { MODULE_COUNT = 13 };
+struct ItemDef {
+    const wchar_t *group;     /* 分组标题（同一 group 连续排列即为一组） */
+    const wchar_t *title;     /* 开关名称 */
+    const wchar_t *desc;      /* 简短说明 */
+    int confirm;              /* ConfirmKind：执行前是否需要危险确认 */
+    bool adminOnly;
+    bool defaultOn;
+    bool configurable;        /* 右侧带「配置」按钮（预装应用清单） */
+};
 
+extern const ItemDef ITEMS[];
+
+/* 顺序即执行顺序：所有写注册表的项都排在「重启资源管理器」之前 */
 enum {
-    MOD_EXPLORER = 0,
-    MOD_TASKBAR,
-    MOD_TASKBAR_COMBINED,
-    MOD_PRIVACY,
-    MOD_PERFORMANCE,
-    MOD_NO_REBOOT,
-    MOD_FIREWALL,
-    MOD_PAGEFILE,
-    MOD_DEFENDER,
-    MOD_UNINSTALL,
-    MOD_RESTART_EXPLORER,
-    MOD_MIGRATE,
-    MOD_HIDE_EXT
+    IT_EXPLORER_THISPC = 0,
+    IT_EXPLORER_HIDDEN,
+    IT_EXPLORER_LINK,
+
+    IT_TASKBAR_SEARCH,
+    IT_TASKBAR_WIDGETS_DA,
+    IT_TASKBAR_WIDGETS,
+    IT_TASKBAR_CHAT,
+    IT_TASKBAR_VIEW,
+    IT_TASKBAR_COPILOT_BTN,
+    IT_TASKBAR_START_TRACK,
+    IT_TASKBAR_START_RECENT,
+    IT_TASKBAR_FEEDS,
+    IT_TASKBAR_COPILOT_POLICY,
+    IT_TASKBAR_COMBINE,
+
+    IT_PRIVACY_ADID,
+    IT_PRIVACY_ACTIVITY,
+    IT_PRIVACY_DIAG,
+    IT_PRIVACY_INPUT,
+    IT_PRIVACY_SUGGEST,
+    IT_PRIVACY_LOCKSCREEN,
+    IT_PRIVACY_SILENT_APPS,
+    IT_PRIVACY_SYNC_NOTIFY,
+    IT_PRIVACY_BING,
+    IT_PRIVACY_CLOUD,
+    IT_PRIVACY_LOCATION,
+
+    IT_PERF_POWER_PLAN,
+    IT_PERF_HIBERNATE,
+    IT_PERF_DIAGTRACK,
+    IT_PERF_DMAPUSH,
+    IT_PERF_UWP_BG,
+    IT_PERF_GAMEBAR,
+    IT_PERF_GAMEDVR,
+    IT_PERF_ONEDRIVE,
+    IT_PERF_ANIMATION,
+    IT_PERF_MENU_DELAY,
+
+    IT_SYS_NO_REBOOT,
+    IT_SYS_FIREWALL,
+    IT_SYS_DEFENDER,
+
+    IT_MEM_PAGEFILE,
+    IT_MEM_MIGRATE,
+
+    IT_APPS_UNINSTALL,
+    IT_APPS_HIDE_EXT,
+
+    IT_LAST_RESTART_EXPLORER,
+
+    IT_COUNT
 };
 
 struct BloatItem {
@@ -60,7 +110,7 @@ struct BloatItem {
 extern const BloatItem BLOAT[];
 enum { BLOAT_COUNT = 20 };
 
-/* 执行一个模块，成功返回 true；所有过程通过 logger 汇报 */
-bool RunModule(int index, const Params &params);
+/* 执行一个优化项，成功返回 true；所有过程通过 logger 汇报 */
+bool RunItem(int index, const Params &params);
 
 } /* namespace eng */

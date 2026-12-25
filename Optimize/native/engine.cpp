@@ -72,13 +72,18 @@ bool IsAdmin()
 /* --------------------------------------------------------------- 命令行 */
 struct CmdOut {
     int code;
+    bool timedOut;
     std::wstring out;
 };
 
-static CmdOut RunCmd(const std::wstring &cmd, DWORD timeoutMs = 60000)
+/* 直接 CreateProcess 启动命令行（不经过 cmd.exe）：
+   - 超时用 Job Object 连同子进程树一起结束，并标记 timedOut，调用方不能把被杀当成成功
+   - stdin 接 NUL，避免需要读输入的命令碰到无效句柄 */
+static CmdOut RunExe(const std::wstring &cmdLine, DWORD timeoutMs = 60000)
 {
     CmdOut r;
     r.code = -1;
+    r.timedOut = false;
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -86,28 +91,54 @@ static CmdOut RunCmd(const std::wstring &cmd, DWORD timeoutMs = 60000)
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return r;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE hNul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, OPEN_EXISTING, 0, nullptr);
 
-    std::wstring full = L"cmd.exe /c " + cmd;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = wr;
     si.hStdError = wr;
-    si.hStdInput = nullptr;
+    si.hStdInput = hNul ? hNul : nullptr;
 
+    std::wstring mutableCmd = cmdLine;
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(nullptr, (LPWSTR)full.c_str(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    BOOL ok = CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
     CloseHandle(wr);
+    if (hNul) CloseHandle(hNul);
     if (!ok) {
         CloseHandle(rd);
         return r;
     }
 
+    /* 先挂进 Job 再恢复线程，保证 cmd / powershell / robocopy / winget 的子进程都在同一个 Job 里，
+       超时或句柄关闭时整棵进程树一起结束 */
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl{};
+        jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof(jl));
+        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+    ResumeThread(pi.hThread);
+
     std::string bytes;
     DWORD start = GetTickCount();
+    bool timedOut = false;
     for (;;) {
+        /* 超时判断放循环顶部：即使子进程一直狂吐输出，也不会因为 continue 读管道而永远跳过超时 */
+        if (GetTickCount() - start > timeoutMs) {
+            timedOut = true;
+            if (job) TerminateJobObject(job, 1);
+            else TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            break;
+        }
         DWORD avail = 0;
         if (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
             char buf[4096];
@@ -129,29 +160,43 @@ static CmdOut RunCmd(const std::wstring &cmd, DWORD timeoutMs = 60000)
             }
             break;
         }
-        if (GetTickCount() - start > timeoutMs) {
-            TerminateProcess(pi.hProcess, 1);
-            break;
-        }
     }
 
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
-    r.code = (int)code;
+    r.timedOut = timedOut;
+    r.code = timedOut ? -1 : (int)code;
 
     if (!bytes.empty()) {
-        int n = MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)bytes.size(), nullptr, 0);
+        /* 先按 UTF-8 严格解码（winget / 新版控制台工具输出 UTF-8），不合法再退回本地代码页（cmd 内建命令） */
+        std::wstring w;
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.c_str(),
+                                    (int)bytes.size(), nullptr, 0);
         if (n > 0) {
-            std::wstring w((size_t)n, L'\0');
-            MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)bytes.size(), &w[0], n);
-            r.out = Trim(w);
+            w.resize((size_t)n);
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.c_str(), (int)bytes.size(),
+                                &w[0], n);
+        } else {
+            n = MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)bytes.size(), nullptr, 0);
+            if (n > 0) {
+                w.resize((size_t)n);
+                MultiByteToWideChar(CP_ACP, 0, bytes.c_str(), (int)bytes.size(), &w[0], n);
+            }
         }
+        r.out = Trim(w);
     }
 
+    if (job) CloseHandle(job);
     CloseHandle(rd);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return r;
+}
+
+/* 经 cmd.exe /c 执行：只用于代码里写死的固定命令，不拼接任何用户输入 */
+static CmdOut RunCmd(const std::wstring &cmd, DWORD timeoutMs = 60000)
+{
+    return RunExe(L"cmd.exe /c " + cmd, timeoutMs);
 }
 
 /* ----------------------------------------------------------------- 注册表 */
@@ -280,6 +325,19 @@ static bool RegSetMulti(const wchar_t *path, const wchar_t *name,
     return RegSet(path, name, REG_MULTI_SZ, data.c_str(), cb);
 }
 
+/* 删除一个注册表值（值不存在也算成功） */
+static bool RegDeleteVal(const wchar_t *path, const wchar_t *name)
+{
+    HKEY hive = nullptr;
+    std::wstring sub;
+    if (!SplitHive(path, &hive, &sub)) return false;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(hive, sub.c_str(), 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return false;
+    LONG r = RegDeleteValueW(k, name);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
+}
+
 /* 幂等写 DWORD：已是目标值就跳过 */
 static bool ApplyDword(const wchar_t *path, const wchar_t *name, DWORD want,
                        bool warnOnly = false)
@@ -327,10 +385,21 @@ static void SvcStop(const wchar_t *name)
 {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return;
-    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_STOP);
+    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (svc) {
         SERVICE_STATUS st{};
-        ControlService(svc, SERVICE_CONTROL_STOP, &st);
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+            /* 等它真正进入 STOPPED 再改配置，否则 ChangeServiceConfig 可能失败 */
+            for (int i = 0; i < 100; i++) {
+                SERVICE_STATUS_PROCESS ssp{};
+                DWORD need = 0;
+                if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp,
+                                          sizeof(ssp), &need))
+                    break;
+                if (ssp.dwCurrentState == SERVICE_STOPPED) break;
+                Sleep(50);
+            }
+        }
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
@@ -352,196 +421,163 @@ static bool SvcDisable(const wchar_t *name)
     return ok;
 }
 
-/* ------------------------------------------------------------------- 各步骤 */
-static bool StepExplorer()
-{
-    const wchar_t *adv =
-        L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
-    const wchar_t *ex =
-        L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer";
-    bool ok = true;
-    ok = ApplyDword(adv, L"LaunchTo", 1) && ok;
-    ok = ApplyDword(adv, L"Hidden", 1) && ok;
 
-    DWORD zero = 0;
-    if (RegBin(ex, L"link", (const BYTE *)&zero, sizeof(zero)))
-        logMsg(LV_OK, L"  link = 0（取消快捷方式后缀）");
-    else {
-        logMsg(LV_FAIL, L"  link: 写入失败");
-        ok = false;
+/* ------------------------------------------------------------------ GUID */
+/* 从命令输出里抓第一个 8-4-4-4-12 形式的 GUID（小写） */
+static std::wstring ParseGuid(const std::wstring &s)
+{
+    for (size_t i = 0; i + 36 <= s.size(); i++) {
+        bool ok = true;
+        for (size_t j = 0; j < 36 && ok; j++) {
+            wchar_t c = s[i + j];
+            if (j == 8 || j == 13 || j == 18 || j == 23) ok = (c == L'-');
+            else ok = iswxdigit(c) != 0;
+        }
+        if (ok) return Lower(s.substr(i, 36));
     }
-    return ok;
+    return L"";
 }
 
-static bool StepTaskbar()
+/* ------------------------------------------------------------- 单项实现 */
+static bool StepTaskbarCombined()
 {
+    /* TaskbarGlomLevel 只在 Win10 生效；Win11 任务栏固定合并按钮，写它没有任何效果 */
+    std::wstring build;
+    if (RegGetStr(L"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                  L"CurrentBuildNumber", &build)) {
+        long b = wcstol(build.c_str(), nullptr, 10);
+        if (b >= 22000) {
+            logMsg(LV_OK, L"  Windows 11 任务栏已固定合并按钮，无需修改（跳过）");
+            return true;
+        }
+    }
     const wchar_t *adv =
         L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
-    struct D {
-        const wchar_t *name;
-        DWORD val;
-        bool protect;
-    };
-    const D list[] = {
-        { L"TaskbarAl", 1, false },
-        { L"SearchboxTaskbarMode", 0, false },
-        { L"TaskbarDa", 0, true },
-        { L"TaskbarWidgets", 0, false },
-        { L"TaskbarMn", 0, false },
-        { L"ShowTaskViewButton", 1, false },
-        { L"TaskbarSd", 0, false },
-        { L"ShowCopilotButton", 0, false },
-        { L"Start_TrackProgs", 0, false },
-        { L"Start_ShowRecentDocs", 0, false },
-    };
-    bool ok = true;
-    for (size_t i = 0; i < sizeof(list) / sizeof(list[0]); i++)
-        if (!ApplyDword(adv, list[i].name, list[i].val, list[i].protect)) ok = false;
-
-    ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Feeds",
-               L"ShellFeedsTaskbarViewMode", 2, true);
-    ApplyDword(L"HKCU\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot",
-               L"AllowWindowsCopilot", 0);
-    return ok;
+    DWORD cur = 0;
+    if (RegGetDword(adv, L"TaskbarGlomLevel", &cur) && cur == 0) {
+        logMsg(LV_OK, L"  TaskbarGlomLevel = 0（始终合并，已是）");
+        return true;
+    }
+    if (RegDword(adv, L"TaskbarGlomLevel", 0)) {
+        logMsg(LV_OK, L"  TaskbarGlomLevel = 0（始终合并任务栏按钮）");
+        return true;
+    }
+    logMsg(LV_FAIL, L"  写入失败：TaskbarGlomLevel");
+    return false;
 }
 
-static bool StepPrivacy()
-{
-    const wchar_t *adv =
-        L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
-    const wchar_t *cdm =
-        L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
-    const wchar_t *search = L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Search";
-    bool ok = true;
-
-    ok = ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
-                    L"Enabled", 0) && ok;
-    ok = ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
-                    L"RegisteredByUser", 0) && ok;
-    ok = ApplyDword(adv, L"ActivityHistoryEnabled", 0) && ok;
-    ok = ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Diagnostics",
-                    L"DiagnosticsLevel", 0) && ok;
-    ok = ApplyDword(L"HKCU\\Software\\Microsoft\\Input\\Settings",
-                    L"IsExpansionEnabled", 0) && ok;
-
-    const wchar_t *cdmNames[] = {
-        L"SubscribedContent-338388Enabled",
-        L"SubscribedContent-338389Enabled",
-        L"SubscribedContent-310093Enabled",
-        L"SubscribedContent-353698Enabled",
-        L"SubscribedContent-353694Enabled",
-        L"SystemSettingsSuggestionsEnabled",
-        L"RotatingLockScreenEnabled",
-        L"RotatingLockScreenOverlayEnabled",
-        L"SoftLandingEnabled",
-        L"SilentInstalledAppsEnabled",
-    };
-    for (size_t i = 0; i < sizeof(cdmNames) / sizeof(cdmNames[0]); i++)
-        ok = ApplyDword(cdm, cdmNames[i], 0) && ok;
-
-    ok = ApplyDword(adv, L"ShowSyncProviderNotifications", 0) && ok;
-
-    /* Win11 新版对搜索项有保护，失败只警告 */
-    ok = ApplyDword(search, L"BingSearchEnabled", 0, true) && ok;
-    ok = ApplyDword(search, L"AllowSearchToUseCloud", 0, true) && ok;
-    ok = ApplyDword(search, L"AllowSearchToUseLocation", 0, true) && ok;
-    return ok;
-}
-
-static bool StepPerformance()
+static bool StepPowerPlan()
 {
     const wchar_t *kHighPerf = L"8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
-
-    /* 电源计划：先查当前激活方案 */
     CmdOut act = RunCmd(L"powercfg /getactivescheme");
     std::wstring lower = Lower(act.out);
     if (act.code == 0 && lower.find(kHighPerf) != std::wstring::npos) {
         logMsg(LV_OK, L"  电源计划已是高性能，跳过");
-    } else {
-        RunCmd(std::wstring(L"powercfg /duplicatescheme ") + kHighPerf);
-        CmdOut s = RunCmd(std::wstring(L"powercfg /setactive ") + kHighPerf);
-        if (s.code == 0)
-            logMsg(LV_OK, L"  电源计划 → 高性能");
-        else
-            logMsg(LV_WARN, L"  切换高性能失败（可能系统不同）");
+        return true;
     }
+    /* duplicatescheme 会生成一个新 GUID 的方案，激活必须用它输出的新 GUID，
+       直接用原始模板 GUID 在部分笔记本（Modern Standby，只有平衡模式）上会失败 */
+    CmdOut dup = RunCmd(std::wstring(L"powercfg /duplicatescheme ") + kHighPerf);
+    std::wstring g = ParseGuid(dup.out);
+    bool created = !g.empty();
+    if (g.empty()) g = kHighPerf;
+    CmdOut s = RunCmd(std::wstring(L"powercfg /setactive ") + g);
+    if (s.code == 0) {
+        logMsg(LV_OK, L"  电源计划 → 高性能");
+        return true;
+    }
+    /* 激活失败：把刚复制出来的重复方案删掉，不在电源计划列表里留垃圾 */
+    if (created && g != kHighPerf) RunCmd(std::wstring(L"powercfg /delete ") + g);
+    logMsg(LV_WARN, L"  切换高性能失败（该系统可能只支持平衡模式，已保持当前计划）");
+    return false;
+}
 
-    /* 休眠：查 HibernateEnabled，已是 0 就跳过 */
+static bool StepHibernate()
+{
     DWORD hib = 1;
     bool hasHib = RegGetDword(L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Power",
                               L"HibernateEnabled", &hib);
     if (hasHib && hib == 0) {
         logMsg(LV_OK, L"  休眠已关闭，跳过");
-    } else {
-        CmdOut o = RunCmd(L"powercfg /hibernate off");
-        if (o.code == 0)
-            logMsg(LV_OK, L"  休眠已关闭");
-        else
-            logMsg(LV_WARN, L"  关闭休眠失败（可能不支持休眠）");
+        return true;
     }
-
-    /* 服务 */
-    const wchar_t *svcs[] = {
-        L"SysMain", L"DiagTrack", L"dmwappushservice",
-        L"XblAuthManager", L"XblGameSave", L"XboxNetApiSvc",
-    };
-    for (size_t i = 0; i < sizeof(svcs) / sizeof(svcs[0]); i++) {
-        DWORD st = 0;
-        if (!SvcQueryStart(svcs[i], &st)) {
-            logMsg(LV_INFO, Fmt(L"  服务 %s 不存在，跳过", svcs[i]));
-            continue;
-        }
-        if (st == SERVICE_DISABLED) {
-            logMsg(LV_OK, Fmt(L"  服务 %s 已是 disabled，跳过", svcs[i]));
-            continue;
-        }
-        SvcStop(svcs[i]);
-        if (SvcDisable(svcs[i]))
-            logMsg(LV_OK, Fmt(L"  服务 %s → disabled", svcs[i]));
-        else
-            logMsg(LV_WARN, Fmt(L"  %s: 需要管理员权限才能禁用服务", svcs[i]));
+    CmdOut o = RunCmd(L"powercfg /hibernate off");
+    if (o.code == 0) {
+        logMsg(LV_OK, L"  休眠已关闭");
+        return true;
     }
+    logMsg(LV_WARN, L"  关闭休眠失败（可能不支持休眠）");
+    return false;
+}
 
-    /* UWP 后台 */
-    const wchar_t *bg =
-        L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications";
-    DWORD cur = 0;
-    if (RegGetDword(bg, L"GlobalUserDisabled", &cur) && cur == 1)
-        logMsg(LV_OK, L"  UWP 后台限制已开启，跳过");
-    else if (RegDword(bg, L"GlobalUserDisabled", 1))
-        logMsg(LV_OK, L"  限制 UWP 后台");
-    else
-        logMsg(LV_WARN, L"  UWP 后台: 写入失败");
+static bool StepDisableService(const wchar_t *name)
+{
+    DWORD st = 0;
+    if (!SvcQueryStart(name, &st)) {
+        logMsg(LV_INFO, Fmt(L"  服务 %s 不存在，跳过", name));
+        return true;
+    }
+    if (st == SERVICE_DISABLED) {
+        logMsg(LV_OK, Fmt(L"  服务 %s 已是 disabled，跳过", name));
+        return true;
+    }
+    SvcStop(name);
+    if (SvcDisable(name)) {
+        logMsg(LV_OK, Fmt(L"  服务 %s → disabled", name));
+        return true;
+    }
+    logMsg(LV_WARN, Fmt(L"  %s: 需要管理员权限才能禁用服务", name));
+    return false;
+}
 
-    /* 游戏栏 / GameDVR */
-    RegDword(L"HKCU\\Software\\Microsoft\\GameBar", L"UseNexusForGameBarEnabled", 0);
-    RegDword(L"HKCU\\Software\\Microsoft\\GameBar", L"ShowStartupPanel", 0);
-    RegDword(L"HKCU\\System\\GameConfigStore", L"GameDVR_Enabled", 0);
-    RegDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
-             L"AppCaptureEnabled", 0);
-
-    /* OneDrive 自启 */
+static bool StepOneDriveAutostart()
+{
+    /* 删除 Run 值（不要写成空字符串），不强行结束正在同步的 OneDrive 进程 */
     std::wstring od;
     if (RegGetStr(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                   L"OneDrive", &od) && !od.empty()) {
-        RegSz(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"OneDrive", L"");
-        RunCmd(L"taskkill /f /im OneDrive.exe", 20000);
-        logMsg(LV_OK, L"  OneDrive 自启已禁用");
-    } else {
-        logMsg(LV_OK, L"  OneDrive 自启已禁用，跳过");
+        if (RegDeleteVal(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"OneDrive")) {
+            logMsg(LV_OK, L"  OneDrive 自启已移除（当前正在运行的 OneDrive 不受影响，下次登录不再自启）");
+            return true;
+        }
+        logMsg(LV_WARN, L"  OneDrive 自启: 删除失败");
+        return false;
     }
-
-    /* 窗口动画 */
-    std::wstring anim;
-    if (!RegGetStr(L"HKCU\\Control Panel\\Desktop\\WindowMetrics", L"MinAnimate", &anim)
-        || anim != L"1")
-        RegSz(L"HKCU\\Control Panel\\Desktop\\WindowMetrics", L"MinAnimate", L"1");
-    std::wstring delay;
-    if (!RegGetStr(L"HKCU\\Control Panel\\Desktop", L"MenuShowDelay", &delay)
-        || delay != L"400")
-        RegSz(L"HKCU\\Control Panel\\Desktop", L"MenuShowDelay", L"400");
-
+    logMsg(LV_OK, L"  OneDrive 自启已禁用，跳过");
     return true;
+}
+
+static bool StepAnimations()
+{
+    /* MinAnimate=0 才是关闭（1 是开启） */
+    std::wstring anim;
+    if (RegGetStr(L"HKCU\\Control Panel\\Desktop\\WindowMetrics", L"MinAnimate", &anim) &&
+        anim == L"0") {
+        logMsg(LV_OK, L"  窗口动画已关闭（已是）");
+        return true;
+    }
+    if (RegSz(L"HKCU\\Control Panel\\Desktop\\WindowMetrics", L"MinAnimate", L"0")) {
+        logMsg(LV_OK, L"  窗口动画 → 关闭");
+        return true;
+    }
+    logMsg(LV_WARN, L"  窗口动画: 写入失败");
+    return false;
+}
+
+static bool StepMenuDelay()
+{
+    std::wstring delay;
+    if (RegGetStr(L"HKCU\\Control Panel\\Desktop", L"MenuShowDelay", &delay) &&
+        (delay == L"0" || delay == L"20")) {
+        logMsg(LV_OK, L"  菜单弹出延迟已是最短（已是）");
+        return true;
+    }
+    if (RegSz(L"HKCU\\Control Panel\\Desktop", L"MenuShowDelay", L"0")) {
+        logMsg(LV_OK, L"  菜单弹出延迟 → 0");
+        return true;
+    }
+    logMsg(LV_WARN, L"  菜单延迟: 写入失败");
+    return false;
 }
 
 static bool StepNoReboot()
@@ -564,15 +600,39 @@ static bool StepNoReboot()
 static bool StepFirewall()
 {
     CmdOut cur = RunCmd(L"netsh advfirewall show allprofiles state");
-    std::wstring low = Lower(cur.out);
-    if (cur.code == 0 && low.find(L"off") != std::wstring::npos &&
-        low.find(L"on") == std::wstring::npos) {
+    /* 按行按词识别状态：英文输出是「State   ON / OFF」，中文输出是「状态  启用 / 关闭」。
+       不能对整段输出做 on/off 子串匹配——"Configuration"/"Connection" 之类的单词里也含 on，
+       会导致把已关闭误判成没关、或者反过来。 */
+    bool anyOn = false, anyOff = false;
+    size_t pos = 0;
+    const std::wstring &o = cur.out;
+    while (pos <= o.size()) {
+        size_t nl = o.find(L'\n', pos);
+        std::wstring line = o.substr(pos, nl == std::wstring::npos ? std::wstring::npos : nl - pos);
+        size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() && iswspace(line[i])) i++;
+            size_t j = i;
+            while (j < line.size() && !iswspace(line[j])) j++;
+            if (j > i) {
+                std::wstring w = Lower(line.substr(i, j - i));
+                while (!w.empty() && (w.back() == L'.' || w.back() == L':' || w.back() == L'\r'))
+                    w.pop_back();
+                if (w == L"on" || w == L"启用") anyOn = true;
+                else if (w == L"off" || w == L"关闭") anyOff = true;
+            }
+            i = j;
+        }
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+    }
+    if (cur.code == 0 && anyOff && !anyOn) {
         logMsg(LV_OK, L"  防火墙已是关闭状态，跳过");
         return true;
     }
     CmdOut r = RunCmd(L"netsh advfirewall set allprofiles state off");
     if (r.code == 0) {
-        logMsg(LV_OK, L"  防火墙 → 关闭");
+        logMsg(LV_OK, L"  防火墙 → 关闭（域 / 专用 / 公用）");
         return true;
     }
     logMsg(LV_FAIL, L"  防火墙: 关闭失败（需要管理员权限）");
@@ -581,33 +641,64 @@ static bool StepFirewall()
 
 static bool StepPagefile(const Params &p)
 {
-    const wchar_t *mm =
-        L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
-    if (!RegDword(mm, L"AutomaticManagedPagefile", 0)) {
-        logMsg(LV_FAIL, L"  关闭自动管理页面文件失败（需管理员）");
+    wchar_t letter = p.drive.empty() ? L'D' : (wchar_t)towupper(p.drive[0]);
+    if (!(letter >= L'A' && letter <= L'Z')) {
+        logMsg(LV_FAIL, L"  盘符无效，已中止（未改动任何页面文件设置）");
         return false;
     }
-    logMsg(LV_OK, L"  自动管理页面文件 → 关闭");
+    wchar_t root[4] = { letter, L':', L'\\', 0 };
+    if (GetDriveTypeW(root) != DRIVE_FIXED) {
+        logMsg(LV_FAIL, Fmt(L"  %c: 不存在或不是本地固定磁盘，已中止（未改动任何页面文件设置）",
+                            letter));
+        return false;
+    }
+
+    int initMb = p.initMb, maxMb = p.maxMb;
+    if (initMb < 128 || initMb > 262144 || maxMb < initMb || maxMb > 262144) {
+        logMsg(LV_FAIL, Fmt(L"  页面文件大小不合理（%d–%d MB）：允许 128–262144MB 且最大≥初始，已中止",
+                            initMb, maxMb));
+        return false;
+    }
+    ULARGE_INTEGER avail{};
+    if (!GetDiskFreeSpaceExW(root, &avail, nullptr, nullptr)) {
+        logMsg(LV_FAIL, Fmt(L"  无法读取 %c: 可用空间，已中止", letter));
+        return false;
+    }
+    ULONGLONG need = (ULONGLONG)initMb * 1024ULL * 1024ULL + 256ULL * 1024ULL * 1024ULL;
+    if (avail.QuadPart < need) {
+        logMsg(LV_FAIL, Fmt(L"  %c: 可用空间不足（至少需要 %dMB，含 256MB 余量），已中止",
+                            letter, initMb));
+        return false;
+    }
+
+    const wchar_t *mm =
+        L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
 
     std::vector<std::wstring> list;
     RegGetMulti(mm, L"PagingFiles", &list);
-
-    wchar_t letter = p.drive.empty() ? L'D' : (wchar_t)towupper(p.drive[0]);
-    if (!((letter >= L'A' && letter <= L'Z'))) letter = L'D';
 
     std::vector<std::wstring> kept;
     for (size_t i = 0; i < list.size(); i++) {
         if (!list[i].empty() && (wchar_t)towupper(list[i][0]) == letter) continue;
         kept.push_back(list[i]);
     }
-    kept.push_back(Fmt(L"%c:\\pagefile.sys %d %d", letter, p.initMb, p.maxMb));
+    kept.push_back(Fmt(L"%c:\\pagefile.sys %d %d", letter, initMb, maxMb));
 
+    /* 先写列表、再关自动管理：任一步失败都不会留下「自动管理已关、列表又没写进去」的状态 */
     if (!RegSetMulti(mm, L"PagingFiles", kept)) {
-        logMsg(LV_FAIL, L"  写入 PagingFiles 失败（需管理员）");
+        logMsg(LV_FAIL, L"  写入 PagingFiles 失败（需管理员），已中止");
         return false;
     }
-    logMsg(LV_OK, Fmt(L"  页面文件 → %c:\\pagefile.sys (%d-%dMB)", letter,
-                      p.initMb, p.maxMb));
+    DWORD autoCur = 1;
+    if (RegGetDword(mm, L"AutomaticManagedPagefile", &autoCur) && autoCur == 0) {
+        logMsg(LV_OK, L"  自动管理页面文件已是关闭（已是）");
+    } else if (RegDword(mm, L"AutomaticManagedPagefile", 0)) {
+        logMsg(LV_OK, L"  自动管理页面文件 → 关闭");
+    } else {
+        logMsg(LV_FAIL, L"  关闭自动管理页面文件失败（需管理员）；列表已写入但自动管理仍生效");
+        return false;
+    }
+    logMsg(LV_OK, Fmt(L"  页面文件 → %c:\\pagefile.sys (%d-%dMB)", letter, initMb, maxMb));
     logMsg(LV_WARN, L"  提示：页面文件改动需重启生效");
     return true;
 }
@@ -642,7 +733,8 @@ static bool StepDefender()
     if (!changed)
         logMsg(LV_OK, L"  Defender 策略已写入（已是）");
     else if (ok)
-        logMsg(LV_OK, L"  Defender 策略已写入（防篡改开启时需手动关闭或重启进安全中心）");
+        logMsg(LV_WARN, L"  Defender 策略已写入；注意 Win10/11 客户端开了「篡改防护」时这些键会被忽略或拦下，"
+                        L"是否真正生效请到 Windows 安全中心确认");
     else
         logMsg(LV_WARN, L"  部分项写入失败（需管理员 / 防篡改开启）");
     return ok;
@@ -652,7 +744,8 @@ static bool StepDefender()
 const BloatItem BLOAT[] = {
     { L"Microsoft Teams", L"Teams$|Teams\\.", L"MicrosoftTeams" },
     { L"Xbox 应用", L"XboxApp|Xbox\\.App", L"Microsoft.XboxApp" },
-    { L"Xbox 游戏吧", L"XboxGaming|XboxIdentity", L"Microsoft.XboxGamingOverlay" },
+    /* 只匹配 Xbox 游戏栏本体；不再匹配 XboxIdentity（Xbox Identity Provider，删了会影响 Game Pass/微软游戏登录） */
+    { L"Xbox 游戏吧", L"XboxGamingOverlay", L"Microsoft.XboxGamingOverlay" },
     { L"糖果传奇 Candy Crush", L"CandyCrush|CandySaga", L"king.com.CandyCrushSaga" },
     { L"微软纸牌 Solitaire", L"Solitaire|MicrosoftSolitaire",
       L"Microsoft.MicrosoftSolitaireCollection" },
@@ -697,18 +790,48 @@ static bool StepUninstall(const Params &p)
         return true;
     }
 
-    /* Appx 清理：写临时 ps1 再执行，避免命令行引号地狱 */
-    {
+    bool ok = true;
+
+    /* Appx 清理：写临时 ps1 再执行，避免命令行引号地狱。
+       - 非管理员时 Get-AppxPackage -AllUsers 必然失败，不再吞掉错误假报「完成」
+       - 同时清理预置(provisioned)包，否则新建系统用户后这些应用会被重新装上 */
+    if (!IsAdmin()) {
+        logMsg(LV_FAIL, L"  Appx 清理需要管理员权限，已跳过（winget 部分仍会尝试）");
+        ok = false;
+    } else {
         std::wstring script;
+        script += L"$ErrorActionPreference = 'Stop'\r\n";
         script += L"$patterns = @(" + patterns + L")\r\n";
-        script += L"$pkgNames = Get-AppxPackage -AllUsers | Select-Object -ExpandProperty Name -Unique\r\n";
-        script += L"$targets = $pkgNames | Where-Object { $pn = $_; $patterns | ForEach-Object "
-                  L"{ if ($pn -match $_) { $pn } } } | Select-Object -Unique\r\n";
-        script += L"if ($targets) {\r\n";
-        script += L"  $targets | ForEach-Object { Write-Host \"Appx: $_\"; "
-                  L"Get-AppxPackage $_ -AllUsers | Remove-AppxPackage -ErrorAction SilentlyContinue }\r\n";
-        script += L"} else { Write-Host 'Appx: no match' }\r\n";
-        script += L"Write-Host 'OK'\r\n";
+        script += L"try { $all = @(Get-AppxPackage -AllUsers -ErrorAction Stop) } "
+                  L"catch { Write-Host 'NEED_ADMIN'; exit 3 }\r\n";
+        script += L"$names = @($all | Select-Object -ExpandProperty Name -Unique)\r\n";
+        script += L"$targets = @($names | Where-Object { $pn = $_; "
+                  L"@($patterns | Where-Object { $pn -match $_ }).Count -gt 0 })\r\n";
+        script += L"if ($targets.Count -eq 0) { Write-Host 'NO_MATCH' }\r\n";
+        script += L"foreach ($t in $targets) {\r\n";
+        script += L"  Write-Host ('Appx: ' + $t)\r\n";
+        script += L"  try {\r\n";
+        script += L"    Get-AppxPackage -Name $t -AllUsers | ForEach-Object {\r\n";
+        script += L"      try { Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction Stop }\r\n";
+        script += L"      catch { try { Remove-AppxPackage -Package $_.PackageFullName -ErrorAction SilentlyContinue } catch {} }\r\n";
+        script += L"    }\r\n";
+        script += L"  } catch {}\r\n";
+        script += L"}\r\n";
+        script += L"try {\r\n";
+        script += L"  $prov = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | "
+                  L"Where-Object { $dn = $_.DisplayName; @($patterns | Where-Object { $dn -match $_ }).Count -gt 0 })\r\n";
+        script += L"  foreach ($p in $prov) {\r\n";
+        script += L"    Write-Host ('Prov: ' + $p.DisplayName)\r\n";
+        script += L"    Remove-AppxProvisionedPackage -Online -PackageName $p.PackageName -ErrorAction SilentlyContinue | Out-Null\r\n";
+        script += L"  }\r\n";
+        script += L"} catch {}\r\n";
+        script += L"try {\r\n";
+        script += L"  $still = @(Get-AppxPackage -AllUsers | Select-Object -ExpandProperty Name -Unique | "
+                  L"Where-Object { $pn = $_; @($patterns | Where-Object { $pn -match $_ }).Count -gt 0 })\r\n";
+        script += L"  Write-Host ('LEFT: ' + $still.Count)\r\n";
+        script += L"} catch { Write-Host 'LEFT: 0' }\r\n";
+        script += L"Write-Host 'DONE'\r\n";
+        script += L"exit 0\r\n";
 
         wchar_t tmpDir[MAX_PATH];
         GetTempPathW(MAX_PATH, tmpDir);
@@ -716,6 +839,7 @@ static bool StepUninstall(const Params &p)
         /* 用系统生成的不重复文件名，别用固定名：固定名等于给提权留了可预测的落点 */
         if (!GetTempFileNameW(tmpDir, L"qyo", 0, tmpFile)) {
             logMsg(LV_WARN, L"  无法创建临时脚本，跳过 Appx 清理");
+            ok = false;
             tmpFile[0] = 0;
         }
         if (tmpFile[0]) {
@@ -723,6 +847,8 @@ static bool StepUninstall(const Params &p)
                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (h == INVALID_HANDLE_VALUE) {
                 logMsg(LV_WARN, L"  临时脚本无法写入，跳过 Appx 清理");
+                ok = false;
+                DeleteFileW(tmpFile);
             } else {
                 /* 纯 ASCII 脚本：直接按 UTF-8（与 ASCII 等价）写入，无 BOM */
                 std::string utf8;
@@ -732,32 +858,66 @@ static bool StepUninstall(const Params &p)
                     utf8.resize((size_t)need);
                     WideCharToMultiByte(CP_UTF8, 0, script.c_str(), (int)script.size(),
                                         &utf8[0], need, nullptr, nullptr);
-                    DWORD written = 0;
-                    WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
                 }
+                DWORD written = 0;
+                BOOL wrote = need > 0 &&
+                             WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr) &&
+                             written == (DWORD)utf8.size();
                 CloseHandle(h);
+                if (!wrote) {
+                    logMsg(LV_WARN, L"  临时脚本写入失败，跳过 Appx 清理");
+                    ok = false;
+                    DeleteFileW(tmpFile);
+                } else {
+                    /* 直接调 powershell.exe 全路径，不再套一层 cmd /c，临时目录带空格或特殊字符也不受影响 */
+                    wchar_t sysDir[MAX_PATH] = { 0 };
+                    GetSystemDirectoryW(sysDir, MAX_PATH);
+                    std::wstring ps = std::wstring(sysDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+                    CmdOut r = RunExe(L"\"" + ps + L"\" -NoProfile -ExecutionPolicy Bypass -File \""
+                                      + std::wstring(tmpFile) + L"\"", 180000);
 
-                std::wstring ps = L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
-                CmdOut r = RunCmd(L"\"" + ps + L"\" -NoProfile -ExecutionPolicy Bypass -File \""
-                                  + std::wstring(tmpFile) + L"\"", 180000);
-                /* 逐行汇报匹配到的包 */
-                size_t pos = 0;
-                while (pos <= r.out.size()) {
-                    size_t nl = r.out.find(L'\n', pos);
-                    std::wstring line = Trim(r.out.substr(pos, nl == std::wstring::npos
-                                                                  ? std::wstring::npos
-                                                                  : nl - pos));
-                    if (!line.empty() && line != L"OK" &&
-                        line.compare(0, 7, L"Appx: no") != 0)
-                        logMsg(LV_OK, L"  " + line);
-                    if (nl == std::wstring::npos) break;
-                    pos = nl + 1;
+                    bool needAdmin = false, done = false, noMatch = false;
+                    int appxCount = 0, provCount = 0, left = 0;
+                    size_t pos = 0;
+                    while (pos <= r.out.size()) {
+                        size_t nl = r.out.find(L'\n', pos);
+                        std::wstring line = Trim(r.out.substr(pos, nl == std::wstring::npos
+                                                                      ? std::wstring::npos
+                                                                      : nl - pos));
+                        if (line == L"NEED_ADMIN") needAdmin = true;
+                        else if (line == L"DONE") done = true;
+                        else if (line == L"NO_MATCH") noMatch = true;
+                        else if (line.compare(0, 6, L"Appx: ") == 0) {
+                            appxCount++;
+                            logMsg(LV_OK, L"  移除 Appx：" + line.substr(6));
+                        } else if (line.compare(0, 6, L"Prov: ") == 0) {
+                            provCount++;
+                            logMsg(LV_OK, L"  移除预置包：" + line.substr(6));
+                        } else if (line.compare(0, 6, L"LEFT: ") == 0) {
+                            left = _wtoi(line.c_str() + 6);
+                        }
+                        if (nl == std::wstring::npos) break;
+                        pos = nl + 1;
+                    }
+
+                    if (needAdmin || r.code == 3) {
+                        logMsg(LV_FAIL, L"  Appx 清理失败：Get-AppxPackage -AllUsers 需要管理员权限");
+                        ok = false;
+                    } else if (r.timedOut || !done) {
+                        logMsg(LV_WARN, Fmt(L"  Appx 清理未正常完成（exit %d）", r.code));
+                        ok = false;
+                    } else if (noMatch || (appxCount == 0 && provCount == 0)) {
+                        logMsg(LV_INFO, L"  没有匹配到已安装的预装包（可能已经卸载过）");
+                    } else {
+                        logMsg(LV_OK, Fmt(L"  Appx 清理完成：处理包 %d 个，预置包 %d 个", appxCount,
+                                          provCount));
+                        if (left > 0) {
+                            logMsg(LV_WARN, Fmt(L"  仍有 %d 个包未能移除（被系统占用或受保护）", left));
+                            ok = false;
+                        }
+                    }
+                    DeleteFileW(tmpFile);
                 }
-                if (r.code == 0 && r.out.find(L"OK") != std::wstring::npos)
-                    logMsg(LV_OK, L"  Appx 清理完成");
-                else
-                    logMsg(LV_WARN, L"  Appx 部分失败（需管理员 / 应用被占用）");
-                DeleteFileW(tmpFile);
             }
         }
     }
@@ -765,30 +925,149 @@ static bool StepUninstall(const Params &p)
     /* winget 逐个试 */
     for (size_t i = 0; i < wingets.size(); i++) {
         CmdOut r = RunCmd(L"winget uninstall --id " + wingets[i] + L" -e --silent", 90000);
+        std::wstring lo = Lower(r.out);
         if (r.code == 0)
             logMsg(LV_OK, L"  winget 卸载 " + wingets[i]);
-        else if (Lower(r.out).find(L"not found") != std::wstring::npos ||
-                 Lower(r.out).find(L"没有找到") != std::wstring::npos)
+        else if (lo.find(L"not found") != std::wstring::npos ||
+                 lo.find(L"没有找到") != std::wstring::npos)
             logMsg(LV_INFO, L"  winget " + wingets[i] + L": 未安装，跳过");
-        else
+        else if (lo.find(L"不是内部或外部命令") != std::wstring::npos ||
+                 lo.find(L"is not recognized") != std::wstring::npos) {
+            logMsg(LV_INFO, L"  系统里没有 winget（或不在 PATH），跳过 winget 卸载");
+            break;
+        } else {
             logMsg(LV_WARN, Fmt(L"  winget %s: exit %d", wingets[i].c_str(), r.code));
+            ok = false;
+        }
     }
-    return true;
+    return ok;
+}
+
+/* 脱离本进程启动一个后台程序：不等它退出、也不放进 Job（否则超时会连它的子进程一起杀掉） */
+static void SpawnDetached(const std::wstring &cmdLine)
+{
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring m = cmdLine;
+    if (CreateProcessW(nullptr, &m[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                       &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static bool ExplorerAlive()
+{
+    return FindWindowW(L"Progman", nullptr) != nullptr ||
+           FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr;
 }
 
 static bool StepRestartExplorer()
 {
-    RunCmd(L"taskkill /f /im explorer.exe", 20000);
-    Sleep(1200);
-    ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    /* taskkill：0 = 已结束；128 = 没有找到 explorer 进程（原本就没在运行）；其它多为拒绝访问 */
+    CmdOut k = RunCmd(L"taskkill /f /im explorer.exe", 20000);
+    if (k.timedOut || (k.code != 0 && k.code != 128)) {
+        logMsg(LV_FAIL, Fmt(L"  无法结束资源管理器（taskkill 退出码 %d，可能需要管理员权限），未重启",
+                            k.code));
+        return false;
+    }
+    bool gone = false;
+    for (int i = 0; i < 30 && !gone; i++) {
+        Sleep(100);
+        gone = !ExplorerAlive();
+    }
+    if (!gone) {
+        logMsg(LV_FAIL, L"  资源管理器进程未能结束，未重启");
+        return false;
+    }
+    Sleep(300);
+
+    bool started = false;
+    if (IsAdmin()) {
+        /* 从提权进程直接 ShellExecute("explorer.exe") 可能得到一个带管理员令牌的 shell
+           （拖放、映射盘会异常）。用 runas /trustlevel 以普通用户权限启动。
+           注意 runas 可能会一直等到 explorer 退出，所以只能脱离本进程启动，不能挂进 RunExe 的 Job，
+           否则轮询超时会把 explorer 一起杀掉；这里启动后轮询窗口出现，没起来再兜底 */
+        wchar_t sys[MAX_PATH] = { 0 };
+        GetSystemDirectoryW(sys, MAX_PATH);
+        std::wstring cmd = std::wstring(L"\"") + sys + L"\\runas.exe\" /trustlevel:0x20000 explorer.exe";
+        SpawnDetached(cmd);
+    } else {
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    for (int i = 0; i < 40 && !started; i++) {
+        Sleep(150);
+        started = ExplorerAlive();
+    }
+    if (!started && IsAdmin()) {
+        /* runas 降权启动没成功，兜底：直接启动 explorer（此时会是管理员令牌，但总比没有桌面好） */
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        for (int i = 0; i < 20 && !started; i++) {
+            Sleep(150);
+            started = ExplorerAlive();
+        }
+    }
+    if (!started) {
+        logMsg(LV_FAIL, L"  资源管理器未能重新启动，请按 Ctrl+Shift+Esc 手动运行 explorer.exe");
+        return false;
+    }
     logMsg(LV_OK, L"  资源管理器已重启");
     return true;
 }
 
+/* 规范化迁移目标目录：去空白、统一斜杠、去掉末尾多余反斜杠 */
+static bool NormalizeTargetDir(const std::wstring &in, std::wstring *out, bool *err)
+{
+    *err = false;
+    std::wstring s = in;
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) s.clear();
+    else {
+        size_t b = s.find_last_not_of(L" \t\r\n");
+        s = s.substr(a, b - a + 1);
+    }
+    if (s.empty()) s = L"D:\\用户文件夹";
+    /* 引号会破坏 robocopy 命令行参数；< > | ? * 不是合法路径字符；% 在 REG_EXPAND_SZ 下会被展开 */
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c < 32 || c == L'"' || c == L'<' || c == L'>' || c == L'|' || c == L'?' ||
+            c == L'*' || c == L'%') {
+            *err = true;
+            return false;
+        }
+    }
+    for (size_t i = 0; i < s.size(); i++)
+        if (s[i] == L'/') s[i] = L'\\';
+    if (s.size() == 2 && iswalpha(s[0]) && s[1] == L':') s += L'\\';   /* "D:" → "D:\\" */
+    bool abs = (s.size() >= 3 && iswalpha(s[0]) && s[1] == L':' && s[2] == L'\\') ||
+               (s.size() >= 3 && s[0] == L'\\' && s[1] == L'\\');
+    if (!abs) {
+        *err = true;
+        return false;
+    }
+    while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+    /* 盘符根（"D:\\"）保留末尾反斜杠，拼子目录时单独处理 */
+    *out = s;
+    return true;
+}
+
+static std::wstring JoinDir(const std::wstring &base, const wchar_t *sub)
+{
+    if (!base.empty() && base.back() == L'\\') return base + sub;
+    return base + L"\\" + sub;
+}
+
 static bool StepMigrate(const Params &p)
 {
-    std::wstring root = p.migrateTarget.empty() ? std::wstring(L"D:\\用户文件夹")
-                                                : p.migrateTarget;
+    std::wstring root;
+    bool err = false;
+    if (!NormalizeTargetDir(p.migrateTarget, &root, &err)) {
+        logMsg(LV_FAIL, L"  目标路径无效（需要形如 D:\\用户文件夹 的绝对路径，且不能含引号或 < > | ? * % 等字符），已中止");
+        return false;
+    }
     CreateDirectoryW(root.c_str(), nullptr);
 
     wchar_t prof[MAX_PATH] = { 0 };
@@ -799,6 +1078,10 @@ static bool StepMigrate(const Params &p)
         return false;
     }
 
+    wchar_t sys[MAX_PATH] = { 0 };
+    GetSystemDirectoryW(sys, MAX_PATH);
+    std::wstring robocopyExe = std::wstring(L"\"") + sys + L"\\robocopy.exe\"";
+
     struct Pair {
         const wchar_t *sub;
         const wchar_t *regName;
@@ -808,32 +1091,57 @@ static bool StepMigrate(const Params &p)
         { L"Documents", L"Personal" },
         { L"Downloads", L"{374DE290-123F-4565-9164-39C4925E467B}" },
     };
+
     const wchar_t *usf =
         L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
 
     bool ok = true;
+    bool anyMoved = false;
     for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
         std::wstring src = profile + L"\\" + pairs[i].sub;
-        std::wstring dst = root + L"\\" + pairs[i].sub;
+        std::wstring dst = JoinDir(root, pairs[i].sub);
+
+        /* 源和目标是同一个目录时 robocopy 只会报错，直接跳过，别碰注册表 */
+        if (Lower(src) == Lower(dst)) {
+            logMsg(LV_FAIL, Fmt(L"  %s: 目标与源目录相同（%s），跳过且不改注册表",
+                                pairs[i].sub, dst.c_str()));
+            ok = false;
+            continue;
+        }
+
         CreateDirectoryW(dst.c_str(), nullptr);
         logMsg(LV_INFO, L"  复制 " + std::wstring(pairs[i].sub) + L": " + src + L" → " + dst);
-        CmdOut r = RunCmd(Fmt(L"robocopy \"%s\" \"%s\" /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS /NP",
-                              src.c_str(), dst.c_str()), 180000);
-        if (r.code >= 0 && r.code <= 7)
-            logMsg(LV_OK, L"  " + std::wstring(pairs[i].sub) + L" 复制完成");
-        else {
-            logMsg(LV_FAIL, Fmt(L"  %s robocopy 异常退出码 %d", pairs[i].sub, r.code));
+        /* 直接 CreateProcess 调 robocopy，不经 cmd：路径里的 & % ^ 等字符不会被 shell 解释 */
+        std::wstring cmd = robocopyExe + L" \"" + src + L"\" \"" + dst +
+                           L"\" /E /XO /R:1 /W:1 /NFL /NDL /NJH /NJS /NP";
+        CmdOut r = RunExe(cmd, 180000);
+        if (r.timedOut) {
+            logMsg(LV_FAIL, Fmt(L"  %s 复制超时（超过 180 秒）已被终止，注册表保持不变", pairs[i].sub));
             ok = false;
+            continue;
         }
+        if (r.code < 0 || r.code > 7) {
+            logMsg(LV_FAIL, Fmt(L"  %s robocopy 异常退出码 %d，注册表保持不变", pairs[i].sub, r.code));
+            ok = false;
+            continue;
+        }
+        logMsg(LV_OK, L"  " + std::wstring(pairs[i].sub) + L" 复制完成");
+
+        /* 先记下原注册表值（以便手动回滚），复制成功后才写入新位置 */
+        std::wstring oldVal;
+        if (RegGetStr(usf, pairs[i].regName, &oldVal))
+            logMsg(LV_INFO, Fmt(L"  原 %s = %s（已记录，可手动还原）", pairs[i].regName, oldVal.c_str()));
         if (!RegSz(usf, pairs[i].regName, dst, REG_EXPAND_SZ)) {
             logMsg(LV_FAIL, Fmt(L"  注册表 %s 写入失败", pairs[i].regName));
             ok = false;
         } else {
+            anyMoved = true;
             logMsg(LV_OK, Fmt(L"  注册表 %s = %s", pairs[i].regName, dst.c_str()));
         }
     }
 
-    StepRestartExplorer();
+    if (anyMoved) logMsg(LV_INFO, L"  注册表已更新，重启资源管理器或重新登录后生效");
+    else logMsg(LV_WARN, L"  没有目录迁移成功");
     logMsg(LV_WARN, L"  原 C 盘文件保留未删除，请确认后手动清理");
     return ok;
 }
@@ -855,59 +1163,245 @@ static bool StepHideExtensions()
     return false;
 }
 
-static bool StepTaskbarCombined()
+/* --------------------------------------------------------------- 优化项清单 */
+const ItemDef ITEMS[] = {
+    /* 文件资源管理器 */
+    { L"文件资源管理器", L"Win+E 打开此电脑", L"LaunchTo = 1，资源管理器默认进「此电脑」",
+      CFM_NONE, false, true, false },
+    { L"文件资源管理器", L"显示隐藏文件", L"Hidden = 1，资源管理器显示隐藏项目",
+      CFM_NONE, false, true, false },
+    { L"文件资源管理器", L"取消快捷方式「- 快捷方式」后缀", L"link = 0",
+      CFM_NONE, false, true, false },
+
+    /* 任务栏与开始菜单 */
+    { L"任务栏与开始菜单", L"隐藏任务栏搜索框", L"SearchboxTaskbarMode = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭任务栏小组件（Win11 部件）", L"TaskbarDa = 0，受系统策略保护时仅告警",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭任务栏小组件（旧版键）", L"TaskbarWidgets = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭任务栏聊天 / Teams 按钮", L"TaskbarMn = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭任务栏任务视图按钮", L"TaskbarSd = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭任务栏 Copilot 按钮", L"ShowCopilotButton = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭开始菜单常用程序跟踪", L"Start_TrackProgs = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭开始菜单最近文档", L"Start_ShowRecentDocs = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"关闭任务栏资讯与兴趣", L"ShellFeedsTaskbarViewMode = 2",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"策略禁用 Windows Copilot", L"HKCU 策略 AllowWindowsCopilot = 0",
+      CFM_NONE, false, true, false },
+    { L"任务栏与开始菜单", L"任务栏按钮始终合并（仅 Win10）", L"TaskbarGlomLevel = 0；Win11 已固定合并，自动跳过",
+      CFM_NONE, false, true, false },
+
+    /* 隐私与广告 */
+    { L"隐私与广告", L"关闭广告 ID", L"AdvertisingInfo Enabled / RegisteredByUser = 0",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭活动历史", L"ActivityHistoryEnabled = 0",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"降低诊断数据级别", L"DiagnosticsLevel = 0",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭输入个性化与手写数据收集", L"IsExpansionEnabled = 0",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭系统推荐与建议内容", L"开始菜单 / 设置的推荐、建议与提示（CDM 7 个键）",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭锁屏 Windows 聚焦轮换", L"RotatingLockScreenEnabled / OverlayEnabled = 0",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"禁止后台静默安装推广应用", L"SilentInstalledAppsEnabled = 0",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭 OneDrive 同步通知", L"ShowSyncProviderNotifications = 0",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭搜索的 Bing 网络搜索", L"BingSearchEnabled = 0（新系统可能受保护，仅告警）",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭搜索云内容", L"AllowSearchToUseCloud = 0（可能受保护）",
+      CFM_NONE, false, true, false },
+    { L"隐私与广告", L"关闭搜索使用定位", L"AllowSearchToUseLocation = 0（可能受保护）",
+      CFM_NONE, false, true, false },
+
+    /* 性能与服务 */
+    { L"性能与服务", L"电源计划切换为高性能", L"powercfg 复制并激活「高性能」方案",
+      CFM_NONE, true, true, false },
+    { L"性能与服务", L"关闭休眠", L"powercfg /hibernate off，同时删除 hiberfil.sys",
+      CFM_NONE, true, true, false },
+    { L"性能与服务", L"禁用遥测服务 DiagTrack", L"停止并禁用「连接用户体验和遥测」服务",
+      CFM_NONE, true, true, false },
+    { L"性能与服务", L"禁用推送服务 dmwappushservice", L"停止并禁用 WAP 推送消息路由服务",
+      CFM_NONE, true, true, false },
+    { L"性能与服务", L"限制 UWP 后台应用", L"BackgroundAccessApplications GlobalUserDisabled = 1",
+      CFM_NONE, false, true, false },
+    { L"性能与服务", L"关闭 Xbox 游戏栏", L"UseNexusForGameBarEnabled / ShowStartupPanel = 0",
+      CFM_NONE, false, true, false },
+    { L"性能与服务", L"关闭 GameDVR 录制", L"GameDVR_Enabled / AppCaptureEnabled = 0",
+      CFM_NONE, false, true, false },
+    { L"性能与服务", L"移除 OneDrive 开机自启", L"删除 Run\\OneDrive，不结束正在运行的 OneDrive",
+      CFM_NONE, false, true, false },
+    { L"性能与服务", L"关闭窗口动画", L"WindowMetrics MinAnimate = 0",
+      CFM_NONE, false, true, false },
+    { L"性能与服务", L"关闭菜单弹出延迟", L"Desktop MenuShowDelay = 0",
+      CFM_NONE, false, true, false },
+
+    /* 系统与安全 */
+    { L"系统与安全", L"禁止更新时自动重启", L"WindowsUpdate AU NoAutoRebootWithLoggedOnUsers = 1",
+      CFM_NONE, true, true, false },
+    { L"系统与安全", L"关闭 Windows 防火墙", L"（高风险）关闭 域 / 专用 / 公用 三个配置文件，执行前单独确认",
+      CFM_FIREWALL, true, false, false },
+    { L"系统与安全", L"关闭 Microsoft Defender 实时防护", L"（高风险）写入策略键，执行前单独确认",
+      CFM_DEFENDER, true, false, false },
+
+    /* 虚拟内存与文件夹迁移 */
+    { L"虚拟内存与文件夹迁移", L"虚拟内存迁移到指定盘", L"使用右上角「盘符 / 初始 MB / 最大 MB」参数，会校验盘符与空间",
+      CFM_NONE, true, true, false },
+    { L"虚拟内存与文件夹迁移", L"迁移桌面 / 文档 / 下载", L"使用右上角目标路径；robocopy 成功才改注册表，执行前单独确认",
+      CFM_MIGRATE, false, false, false },
+
+    /* 预装应用与外观 */
+    { L"预装应用与外观", L"卸载预装推广应用", L"清理 Appx 推广包 + winget 卸载，点右侧「配置」自选，执行前确认",
+      CFM_UNINSTALL, true, false, true },
+    { L"预装应用与外观", L"隐藏已知文件类型扩展名", L"HideFileExt = 1（默认不勾选，属安全降级项）",
+      CFM_NONE, false, false, false },
+
+    /* 收尾 */
+    { L"收尾", L"重启资源管理器", L"结束并重新启动 explorer.exe，使上面的改动立即生效",
+      CFM_NONE, false, true, false },
+};
+static_assert(sizeof(ITEMS) / sizeof(ITEMS[0]) == IT_COUNT, "ITEMS 条目数与 engine.h 不一致");
+
+/* --------------------------------------------------------------- 各项执行 */
+bool RunItem(int index, const Params &p)
 {
     const wchar_t *adv =
         L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
-    DWORD cur = 0;
-    if (RegGetDword(adv, L"TaskbarGlomLevel", &cur) && cur == 0) {
-        logMsg(LV_OK, L"  TaskbarGlomLevel = 0（始终合并，已是）");
-        return true;
-    }
-    if (RegDword(adv, L"TaskbarGlomLevel", 0)) {
-        logMsg(LV_OK, L"  TaskbarGlomLevel = 0（始终合并任务栏按钮）");
-        return true;
-    }
-    logMsg(LV_FAIL, L"  写入失败：TaskbarGlomLevel");
-    return false;
-}
-
-/* --------------------------------------------------------------- 模块定义 */
-const ModuleDef MODULES[] = {
-    { L"文件资源管理器", L"Win+E 打开此电脑 / 显示隐藏文件 / 取消快捷方式后缀", false, false, true },
-    { L"任务栏与开始菜单", L"隐藏搜索 / 关闭小组件/Teams/Copilot/推荐", false, false, true },
-    { L"始终合并任务栏", L"任务栏按钮始终合并，节省任务栏空间", false, false, true },
-    { L"隐私与广告", L"关闭广告 ID / 活动历史 / 诊断 / Bing 搜索 / OneDrive 广告", false, false, true },
-    { L"性能与服务", L"高性能电源计划 / 关休眠 / 关 SysMain/DiagTrack/Xbox / 关 GameBar", true, false, true },
-    { L"关闭更新自动重启", L"Windows Update 有登录用户时不自动重启", true, false, true },
-    { L"防火墙", L"（高风险）一键关闭 Windows 防火墙", true, false, true },
-    { L"虚拟内存到 D 盘", L"页面文件移到指定盘（默认 D，4096-8192MB）", true, false, true },
-    { L"关闭 Defender", L"（高风险）写入策略关闭 Defender 实时防护", true, false, false },
-    { L"卸载预装推广应用", L"清理 Appx 推广包 + winget 卸载，点右侧「配置」可自选", false, true, false },
-    { L"重启资源管理器", L"结束并重新启动 explorer.exe，使注册表改动立即生效", false, false, true },
-    { L"迁移桌面/文档/下载", L"复制并改注册表到指定根目录（默认 D:\\用户文件夹）", false, false, false },
-    { L"隐藏扩展名", L"隐藏已知文件类型的扩展名，Windows 默认行为", false, false, true },
-};
-static_assert(sizeof(MODULES) / sizeof(MODULES[0]) == MODULE_COUNT, "MODULES 条目数与 engine.h 不一致");
-
-bool RunModule(int index, const Params &p)
-{
+    const wchar_t *cdm =
+        L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
+    const wchar_t *search = L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Search";
     switch (index) {
-    case MOD_EXPLORER:          return StepExplorer();
-    case MOD_TASKBAR:           return StepTaskbar();
-    case MOD_TASKBAR_COMBINED:  return StepTaskbarCombined();
-    case MOD_PRIVACY:           return StepPrivacy();
-    case MOD_PERFORMANCE:       return StepPerformance();
-    case MOD_NO_REBOOT:         return StepNoReboot();
-    case MOD_FIREWALL:          return StepFirewall();
-    case MOD_PAGEFILE:          return StepPagefile(p);
-    case MOD_DEFENDER:          return StepDefender();
-    case MOD_UNINSTALL:         return StepUninstall(p);
-    case MOD_RESTART_EXPLORER:  return StepRestartExplorer();
-    case MOD_MIGRATE:           return StepMigrate(p);
-    case MOD_HIDE_EXT:          return StepHideExtensions();
+    case IT_EXPLORER_THISPC:      return ApplyDword(adv, L"LaunchTo", 1);
+    case IT_EXPLORER_HIDDEN:      return ApplyDword(adv, L"Hidden", 1);
+    case IT_EXPLORER_LINK: {
+        DWORD zero = 0;
+        if (RegBin(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer", L"link",
+                   (const BYTE *)&zero, sizeof(zero))) {
+            logMsg(LV_OK, L"  link = 0（取消快捷方式后缀）");
+            return true;
+        }
+        logMsg(LV_FAIL, L"  link: 写入失败");
+        return false;
+    }
+
+    case IT_TASKBAR_SEARCH:       return ApplyDword(adv, L"SearchboxTaskbarMode", 0);
+    case IT_TASKBAR_WIDGETS_DA:   return ApplyDword(adv, L"TaskbarDa", 0, true);
+    case IT_TASKBAR_WIDGETS:      return ApplyDword(adv, L"TaskbarWidgets", 0);
+    case IT_TASKBAR_CHAT:         return ApplyDword(adv, L"TaskbarMn", 0);
+    case IT_TASKBAR_VIEW:         return ApplyDword(adv, L"TaskbarSd", 0);
+    case IT_TASKBAR_COPILOT_BTN:  return ApplyDword(adv, L"ShowCopilotButton", 0);
+    case IT_TASKBAR_START_TRACK:  return ApplyDword(adv, L"Start_TrackProgs", 0);
+    case IT_TASKBAR_START_RECENT: return ApplyDword(adv, L"Start_ShowRecentDocs", 0);
+    case IT_TASKBAR_FEEDS:
+        return ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Feeds",
+                          L"ShellFeedsTaskbarViewMode", 2, true);
+    case IT_TASKBAR_COPILOT_POLICY:
+        return ApplyDword(L"HKCU\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot",
+                          L"AllowWindowsCopilot", 0);
+    case IT_TASKBAR_COMBINE:      return StepTaskbarCombined();
+
+    case IT_PRIVACY_ADID: {
+        bool ok = ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
+                             L"Enabled", 0);
+        ok = ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo",
+                        L"RegisteredByUser", 0) && ok;
+        return ok;
+    }
+    case IT_PRIVACY_ACTIVITY:
+        return ApplyDword(adv, L"ActivityHistoryEnabled", 0);
+    case IT_PRIVACY_DIAG:
+        return ApplyDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Diagnostics",
+                          L"DiagnosticsLevel", 0);
+    case IT_PRIVACY_INPUT:
+        return ApplyDword(L"HKCU\\Software\\Microsoft\\Input\\Settings", L"IsExpansionEnabled", 0);
+    case IT_PRIVACY_SUGGEST: {
+        const wchar_t *names[] = {
+            L"SubscribedContent-338388Enabled",
+            L"SubscribedContent-338389Enabled",
+            L"SubscribedContent-310093Enabled",
+            L"SubscribedContent-353698Enabled",
+            L"SubscribedContent-353694Enabled",
+            L"SystemSettingsSuggestionsEnabled",
+            L"SoftLandingEnabled",
+        };
+        bool ok = true;
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+            ok = ApplyDword(cdm, names[i], 0) && ok;
+        return ok;
+    }
+    case IT_PRIVACY_LOCKSCREEN: {
+        bool ok = ApplyDword(cdm, L"RotatingLockScreenEnabled", 0);
+        ok = ApplyDword(cdm, L"RotatingLockScreenOverlayEnabled", 0) && ok;
+        return ok;
+    }
+    case IT_PRIVACY_SILENT_APPS:
+        return ApplyDword(cdm, L"SilentInstalledAppsEnabled", 0);
+    case IT_PRIVACY_SYNC_NOTIFY:
+        return ApplyDword(adv, L"ShowSyncProviderNotifications", 0);
+    case IT_PRIVACY_BING:
+        return ApplyDword(search, L"BingSearchEnabled", 0, true);
+    case IT_PRIVACY_CLOUD:
+        return ApplyDword(search, L"AllowSearchToUseCloud", 0, true);
+    case IT_PRIVACY_LOCATION:
+        return ApplyDword(search, L"AllowSearchToUseLocation", 0, true);
+
+    case IT_PERF_POWER_PLAN:      return StepPowerPlan();
+    case IT_PERF_HIBERNATE:       return StepHibernate();
+    case IT_PERF_DIAGTRACK:       return StepDisableService(L"DiagTrack");
+    case IT_PERF_DMAPUSH:         return StepDisableService(L"dmwappushservice");
+    case IT_PERF_UWP_BG: {
+        const wchar_t *bg =
+            L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications";
+        DWORD cur = 0;
+        if (RegGetDword(bg, L"GlobalUserDisabled", &cur) && cur == 1) {
+            logMsg(LV_OK, L"  UWP 后台限制已开启，跳过");
+            return true;
+        }
+        if (RegDword(bg, L"GlobalUserDisabled", 1)) {
+            logMsg(LV_OK, L"  限制 UWP 后台");
+            return true;
+        }
+        logMsg(LV_WARN, L"  UWP 后台: 写入失败");
+        return false;
+    }
+    case IT_PERF_GAMEBAR: {
+        bool ok = RegDword(L"HKCU\\Software\\Microsoft\\GameBar", L"UseNexusForGameBarEnabled", 0);
+        RegDword(L"HKCU\\Software\\Microsoft\\GameBar", L"ShowStartupPanel", 0);
+        logMsg(ok ? LV_OK : LV_FAIL, ok ? L"  游戏栏已关闭" : L"  游戏栏: 写入失败");
+        return ok;
+    }
+    case IT_PERF_GAMEDVR: {
+        bool ok = RegDword(L"HKCU\\System\\GameConfigStore", L"GameDVR_Enabled", 0);
+        ok = RegDword(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+                      L"AppCaptureEnabled", 0) && ok;
+        logMsg(ok ? LV_OK : LV_FAIL, ok ? L"  GameDVR 录制已关闭" : L"  GameDVR: 写入失败");
+        return ok;
+    }
+    case IT_PERF_ONEDRIVE:        return StepOneDriveAutostart();
+    case IT_PERF_ANIMATION:       return StepAnimations();
+    case IT_PERF_MENU_DELAY:      return StepMenuDelay();
+
+    case IT_SYS_NO_REBOOT:        return StepNoReboot();
+    case IT_SYS_FIREWALL:         return StepFirewall();
+    case IT_SYS_DEFENDER:         return StepDefender();
+
+    case IT_MEM_PAGEFILE:         return StepPagefile(p);
+    case IT_MEM_MIGRATE:          return StepMigrate(p);
+
+    case IT_APPS_UNINSTALL:       return StepUninstall(p);
+    case IT_APPS_HIDE_EXT:        return StepHideExtensions();
+
+    case IT_LAST_RESTART_EXPLORER: return StepRestartExplorer();
+
     default:
-        logMsg(LV_FAIL, Fmt(L"未知模块: %d", index));
+        logMsg(LV_FAIL, Fmt(L"未知优化项: %d", index));
         return false;
     }
 }

@@ -107,6 +107,11 @@ void applyBackdrop(HWND window) {
   DWORD borderNone = 0xFFFFFFFEu;  // DWMWA_COLOR_NONE
   DwmSetWindowAttribute(window, 34, &borderNone, sizeof(borderNone));
 
+  // 把 DWM 玻璃框延伸满整个窗口：否则云母只在 WS_THICKFRAME 的 6~8px 边框带里绘制，
+  // 窗口四周会多出一圈灰蒙蒙的粗边，圆角也接不上（星页/内存清理同款修复）。
+  MARGINS glassFrame = {-1, -1, -1, -1};
+  DwmExtendFrameIntoClientArea(window, &glassFrame);
+
   HRESULT result = E_FAIL;
   if (systemBuild() >= 22000) {
     int backdrop = 2;  // DWMSBT_MAINWINDOW

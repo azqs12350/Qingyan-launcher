@@ -90,3 +90,7 @@ StarPage/native/w2loader.dll
 # ========== 便携版打包中间目录 ==========
 package/stage/
 package/payload.zip
+
+# ========== 完整便携版打包暂存 ==========
+package/stage-full/
+package/*.log

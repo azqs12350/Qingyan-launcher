@@ -20,6 +20,221 @@ int g_logScroll = 0;
 int g_logRows = 0;
 BOOL g_logAutoScroll = TRUE;
 
+// ------------------------------------------------------------------ 日志选区
+// 全部日志拼成一整段文本（条目间以 \n 分隔），选区用扁平文本下标表示；
+// 折行只影响屏幕行号，不影响选区本身，所以拖选期间仍有新日志追加也不会错位
+std::wstring g_logFlat;
+struct LogRowSpan { int start, end; };
+static std::vector<LogRowSpan> g_logSpan;
+int  g_logSelAnchor = -1;
+int  g_logSelCaret = -1;
+BOOL g_logSelecting = FALSE;
+
+static BOOL setClipboardText(const std::wstring &text)
+{
+    if (text.empty()) return FALSE;
+    if (!OpenClipboard(g_hwnd)) return FALSE;
+    EmptyClipboard();
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+    BOOL ok = FALSE;
+    if (h) {
+        wchar_t *p = (wchar_t *)GlobalLock(h);
+        if (p) {
+            memcpy(p, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(h);
+            ok = SetClipboardData(CF_UNICODETEXT, h) != NULL;
+        }
+        if (!ok) GlobalFree(h);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+// 日志等宽字体单字符宽度缓存（调用前 g_dc 必须已选中 fMonoSm）
+static std::map<wchar_t, int> g_logCharW;
+static int g_logCharWScale = -1;
+static int logCharW(wchar_t ch)
+{
+    if (g_logCharWScale != g_scale) { g_logCharW.clear(); g_logCharWScale = g_scale; }
+    auto it = g_logCharW.find(ch);
+    if (it != g_logCharW.end()) return it->second;
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(g_dc, &ch, 1, &sz);
+    g_logCharW[ch] = sz.cx;
+    return sz.cx;
+}
+
+BOOL logHasSel(void)
+{
+    return g_logSelAnchor >= 0 && g_logSelCaret >= 0 && g_logSelAnchor != g_logSelCaret;
+}
+
+void logSelClear(void)
+{
+    g_logSelAnchor = -1;
+    g_logSelCaret = -1;
+    g_logSelecting = FALSE;
+}
+
+/* 恢复日志自动跟随（回到最新一行）。此前清掉选区/取消暂停后没有恢复自动跟随，
+   日志会一直停在被选中的旧内容上，新日志全在视野外，看起来像「卡死」 */
+void logFollowTail(void)
+{
+    g_logSelAnchor = -1;
+    g_logSelCaret = -1;
+    g_logSelecting = FALSE;
+    g_logAutoScroll = TRUE;
+    g_logScroll = 0;
+    InvalidateRect(g_hwnd, &L.logView, FALSE);
+}
+
+/* 一条日志按日志区宽度折成几行（与日志绘制里的折行算法一致）。
+   暂停自动跟随时每追加一条就要多滚这么多行，视图才会真正停在原处 */
+int logWrapRows(const std::wstring &s)
+{
+    if (s.empty()) return 1;
+    RECT v = L.logView;
+    int pad = PX(10);
+    int maxW = v.right - PX(8) - (v.left + pad);
+    if (maxW <= 0) return 1;
+    HGDIOBJ oldF = SelectObject(g_dc, fMonoSm);
+    int rows = 1, w = 0;
+    for (wchar_t c : s) {
+        int cw = logCharW(c);
+        if (w + cw > maxW && w > 0) { rows++; w = 0; }
+        w += cw;
+    }
+    SelectObject(g_dc, oldF);
+    return rows;
+}
+
+static int logPosAt(int x, int y)
+{
+    if (g_logSpan.empty()) return 0;
+    RECT v = L.logView;
+    int pad = PX(10);
+    int lineH = PX(18);
+    int rows = (v.bottom - v.top - pad * 2) / lineH;
+    if (rows < 1) rows = 1;
+    int totalRows = (int)g_logSpan.size();
+    int bottom = totalRows - g_logScroll;
+    if (bottom > totalRows) bottom = totalRows;
+    if (bottom < 0) bottom = 0;
+    int first = bottom - rows;
+    if (first < 0) first = 0;
+
+    int row = first + (y - (v.top + pad)) / lineH;
+    if (row < 0) row = 0;
+    if (row >= totalRows) row = totalRows - 1;
+    const LogRowSpan &sp = g_logSpan[row];
+    if (sp.end <= sp.start) return sp.start;
+
+    HGDIOBJ oldF = SelectObject(g_dc, fMonoSm);
+    int localX = x - (v.left + pad);
+    int pos = sp.start, w = 0;
+    for (int i = sp.start; i < sp.end && i < (int)g_logFlat.size(); i++) {
+        int cw = logCharW(g_logFlat[i]);
+        if (localX < w + cw / 2) break;
+        w += cw;
+        pos = i + 1;
+    }
+    SelectObject(g_dc, oldF);
+    return pos;
+}
+
+void logSelStart(int x, int y)
+{
+    int pos = logPosAt(x, y);
+    g_logSelAnchor = pos;
+    g_logSelCaret = pos;
+    g_logSelecting = TRUE;
+    /* 不在这里关自动跟随：只是单击定位时仍要跟随最新日志；
+       真正拖出选区后由 logSelDrag 关闭 */
+}
+
+static int g_logDragX = 0, g_logDragY = 0;   // 拖选时鼠标最后位置（边缘自动滚动、滚轮滚动后重算选区终点用）
+
+/* 拖选时滚一格（方向由鼠标相对日志区的位置决定），返回是否真的滚动了 */
+static BOOL logSelScrollByMouse(void)
+{
+    RECT v = L.logView;
+    int pad = PX(10);
+    int lineH = PX(18);
+    int rows = (v.bottom - v.top - pad * 2) / lineH;
+    if (rows < 1) rows = 1;
+    int maxScroll = (int)g_logSpan.size() - rows;
+    if (maxScroll < 0) maxScroll = 0;
+    /* 拖出可视区下沿 → 往新日志方向滚；拖出上沿 → 往旧日志方向滚 */
+    if (g_logDragY >= v.bottom - pad && g_logScroll > 0) {
+        g_logScroll--;
+        return TRUE;
+    }
+    if (g_logDragY < v.top + pad && g_logScroll < maxScroll) {
+        g_logScroll++;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void logSelDrag(int x, int y)
+{
+    if (!g_logSelecting || g_logSpan.empty()) return;
+    g_logDragX = x;
+    g_logDragY = y;
+    if (logSelScrollByMouse()) g_logAutoScroll = FALSE;
+    g_logSelCaret = logPosAt(x, y);
+    if (logHasSel()) g_logAutoScroll = FALSE;   /* 真的拖出了选区才暂停跟随，便于复制 */
+    InvalidateRect(g_hwnd, &L.logView, FALSE);
+}
+
+/* 鼠标停在日志区上/下沿不动时键盘不再有 WM_MOUSEMOVE，由定时器驱动持续滚动并延伸选区 */
+void logSelTick(void)
+{
+    if (!g_logSelecting || g_logSpan.empty()) return;
+    if (logSelScrollByMouse()) {
+        g_logAutoScroll = FALSE;
+        g_logSelCaret = logPosAt(g_logDragX, g_logDragY);
+        InvalidateRect(g_hwnd, &L.logView, FALSE);
+    }
+}
+
+/* 拖选过程中用鼠标滚轮滚动：视图滚了，选区终点也要按鼠标所在的新行重算 */
+void logSelSync(void)
+{
+    if (!g_logSelecting || g_logSpan.empty()) return;
+    g_logSelCaret = logPosAt(g_logDragX, g_logDragY);
+    InvalidateRect(g_hwnd, &L.logView, FALSE);
+}
+
+void logSelEnd(void)
+{
+    g_logSelecting = FALSE;
+    if (!logHasSel()) {
+        g_logSelAnchor = -1;
+        g_logSelCaret = -1;
+        /* 只是单击没拖出选区：恢复自动跟随；否则用户滑一下就再也看不到新日志了 */
+        if (g_logScroll == 0) g_logAutoScroll = TRUE;
+    }
+    InvalidateRect(g_hwnd, &L.logView, FALSE);
+}
+
+BOOL logSelCopy(void)
+{
+    if (!logHasSel() || g_logFlat.empty()) return FALSE;
+    int a = std::min(g_logSelAnchor, g_logSelCaret);
+    int b = std::max(g_logSelAnchor, g_logSelCaret);
+    if (a < 0) a = 0;
+    if (b > (int)g_logFlat.size()) b = (int)g_logFlat.size();
+    if (b <= a) return FALSE;
+    std::wstring out;
+    for (int i = a; i < b; i++) {
+        wchar_t c = g_logFlat[i];
+        if (c == L'\n') { out += L"\r\n"; }
+        else if (c != L'\r') out.push_back(c);
+    }
+    return setClipboardText(out);
+}
+
 // ------------------------------------------------------------------ 热区
 #define MAXHOT 260
 struct Hot { RECT r; int id; };
@@ -280,114 +495,260 @@ int editDraw(int id, Edit &e, RECT box, HFONT f, BOOL focused)
     return 0;
 }
 
+/* ---------- 编辑框快捷键辅助 ---------- */
+
+static bool editIsWordChar(wchar_t c)
+{
+    return !(c == L' ' || c == L'\t' || c == L'\r' || c == L'\n');
+}
+
+static int editWordLeft(const std::wstring &t, int p)
+{
+    while (p > 0 && !editIsWordChar(t[p - 1])) p--;
+    while (p > 0 && editIsWordChar(t[p - 1])) p--;
+    return p;
+}
+
+static int editWordRight(const std::wstring &t, int p)
+{
+    int n = (int)t.size();
+    while (p < n && editIsWordChar(t[p])) p++;
+    while (p < n && !editIsWordChar(t[p])) p++;
+    return p;
+}
+
+/* 光标所在可视行的首/尾（Home / End 用；单行即整段文本首尾） */
+static void editLineRange(int id, Edit &e, int *lstart, int *lend)
+{
+    int ls = 0, le = (int)e.text.size();
+    RECT box;
+    if (e.multiline && hotRect(id, &box)) {
+        RECT inner = box;
+        inner.left += PX(10);
+        inner.right -= PX(10);
+        std::vector<VLine> lines;
+        doLayout(e, inner.right - inner.left, lines, editLineH(e));
+        int cx = 0;
+        int li = lineOfCaret(e, lines, e.caret, &cx);
+        ls = lines[li].start;
+        le = lines[li].end;
+    }
+    *lstart = ls;
+    *lend = le;
+}
+
+/* 光标上下移动若干可视行（↑↓ / PageUp / PageDown 共用），保持横向大致位置 */
+static void editMoveLines(int id, Edit &e, int delta)
+{
+    RECT vr;
+    if (!hotRect(id, &vr)) return;
+    int wrapW = vr.right - vr.left - PX(20);
+    std::vector<VLine> lines;
+    doLayout(e, wrapW, lines, editLineH(e));
+    int cx = 0, li = lineOfCaret(e, lines, e.caret, &cx);
+    int nl = li + delta;
+    if (nl < 0) nl = 0;
+    if (nl >= (int)lines.size()) nl = (int)lines.size() - 1;
+    const VLine &v = lines[nl];
+    int best = v.start, bestd = 1 << 30;
+    for (int i = v.start; i <= v.end; i++) {
+        int w = 0;
+        if (i > v.start) measureRun(&e.text[v.start], i - v.start, &w);
+        int d = abs(w - cx);
+        if (d < bestd) { bestd = d; best = i; }
+    }
+    e.caret = best;
+}
+
+static void editPushUndo(Edit &e)
+{
+    EditSnap s;
+    s.text = e.text;
+    s.caret = e.caret;
+    s.anchor = e.anchor;
+    e.undo.push_back(s);
+    if (e.undo.size() > 200) e.undo.erase(e.undo.begin(), e.undo.begin() + 100);
+    e.redo.clear();
+}
+
+static void editRestoreSnap(Edit &e, const EditSnap &s)
+{
+    e.text = s.text;
+    e.caret = s.caret;
+    e.anchor = s.anchor;
+    if (e.caret < 0) e.caret = 0;
+    if (e.caret > (int)e.text.size()) e.caret = (int)e.text.size();
+}
+
+static BOOL editUndo(Edit &e)
+{
+    if (e.undo.empty()) return FALSE;
+    EditSnap cur;
+    cur.text = e.text; cur.caret = e.caret; cur.anchor = e.anchor;
+    e.redo.push_back(cur);
+    editRestoreSnap(e, e.undo.back());
+    e.undo.pop_back();
+    return TRUE;
+}
+
+static BOOL editRedo(Edit &e)
+{
+    if (e.redo.empty()) return FALSE;
+    EditSnap cur;
+    cur.text = e.text; cur.caret = e.caret; cur.anchor = e.anchor;
+    e.undo.push_back(cur);
+    editRestoreSnap(e, e.redo.back());
+    e.redo.pop_back();
+    return TRUE;
+}
+
+static void editCopySel(Edit &e)
+{
+    if (!(e.anchor >= 0 && e.anchor != e.caret)) return;
+    int a = std::min(e.anchor, e.caret), b = std::max(e.anchor, e.caret);
+    std::wstring sel = e.text.substr(a, b - a);
+    if (!OpenClipboard(g_hwnd)) return;
+    EmptyClipboard();
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (sel.size() + 1) * sizeof(wchar_t));
+    if (h) {
+        wchar_t *p = (wchar_t *)GlobalLock(h);
+        memcpy(p, sel.c_str(), (sel.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(h);
+        SetClipboardData(CF_UNICODETEXT, h);
+    }
+    CloseClipboard();
+}
+
 void editKey(int id, Edit &e, WPARAM key, BOOL ctrl, BOOL shift)
 {
     int len = (int)e.text.size();
-    BOOL selecting = shift;
+    if (e.caret < 0) e.caret = 0;
+    if (e.caret > len) e.caret = len;
+    BOOL hasSel = (e.anchor >= 0 && e.anchor != e.caret);
+    int from = hasSel ? std::min(e.anchor, e.caret) : e.caret;
+    int to = hasSel ? std::max(e.anchor, e.caret) : e.caret;
+    int origCaret = e.caret;
 
-    if (ctrl) {
-        if (key == 'A') { e.anchor = 0; e.caret = len; return; }
-        if (key == 'C') {
-            if (e.anchor >= 0 && e.anchor != e.caret) {
-                int a = std::min(e.anchor, e.caret), b = std::max(e.anchor, e.caret);
-                std::wstring sel = e.text.substr(a, b - a);
-                if (OpenClipboard(g_hwnd)) {
-                    EmptyClipboard();
-                    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (sel.size() + 1) * sizeof(wchar_t));
-                    if (h) {
-                        wchar_t *p = (wchar_t *)GlobalLock(h);
-                        memcpy(p, sel.c_str(), (sel.size() + 1) * sizeof(wchar_t));
-                        GlobalUnlock(h);
-                        SetClipboardData(CF_UNICODETEXT, h);
-                    }
-                    CloseClipboard();
-                }
-            }
-            return;
-        }
-        if (key == 'V') { editPaste(id, e); return; }
-        if (key == 'X') {
-            if (e.anchor >= 0 && e.anchor != e.caret) {
-                int a = std::min(e.anchor, e.caret), b = std::max(e.anchor, e.caret);
-                std::wstring sel = e.text.substr(a, b - a);
-                if (OpenClipboard(g_hwnd)) {
-                    EmptyClipboard();
-                    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (sel.size() + 1) * sizeof(wchar_t));
-                    if (h) {
-                        wchar_t *p = (wchar_t *)GlobalLock(h);
-                        memcpy(p, sel.c_str(), (sel.size() + 1) * sizeof(wchar_t));
-                        GlobalUnlock(h);
-                        SetClipboardData(CF_UNICODETEXT, h);
-                    }
-                    CloseClipboard();
-                }
-                e.text.erase(a, b - a);
-                e.caret = a;
-                e.anchor = -1;
-            }
-            return;
-        }
+    auto moveTo = [&](int pos) {
+        if (pos < 0) pos = 0;
+        if (pos > len) pos = len;
+        if (shift) { if (e.anchor < 0) e.anchor = origCaret; }
+        else e.anchor = -1;
+        e.caret = pos;
+    };
+    auto moveLines = [&](int delta) {
+        if (!e.multiline) return;
+        if (shift) { if (e.anchor < 0) e.anchor = origCaret; }
+        else e.anchor = -1;
+        editMoveLines(id, e, delta);
+    };
+    auto deleteRange = [&](int a, int b) {
+        if (b <= a) return;
+        editPushUndo(e);
+        e.text.erase(a, b - a);
+        e.caret = a;
+        e.anchor = -1;
+    };
+    auto cutSel = [&]() {
+        if (!hasSel) return;
+        editCopySel(e);
+        deleteRange(from, to);
+    };
+    auto delWordBack = [&]() {
+        if (hasSel) { deleteRange(from, to); return; }
+        if (e.caret <= 0) return;
+        int p = editWordLeft(e.text, e.caret);
+        if (p >= e.caret) p = e.caret - 1;
+        deleteRange(p, e.caret);
+    };
+    auto delWordFwd = [&]() {
+        if (hasSel) { deleteRange(from, to); return; }
+        if (e.caret >= len) return;
+        int p = editWordRight(e.text, e.caret);
+        if (p <= e.caret) p = e.caret + 1;
+        deleteRange(e.caret, p);
+    };
+
+    if (key == VK_INSERT) {               /* Shift+Insert 粘贴 / Ctrl+Insert 复制 */
+        if (shift) editPaste(id, e);
+        else if (ctrl) editCopySel(e);
         return;
     }
 
-    int from = e.caret, to = e.caret;
-    if (e.anchor >= 0 && e.anchor != e.caret) {
-        from = std::min(e.anchor, e.caret);
-        to = std::max(e.anchor, e.caret);
+    if (ctrl) {
+        switch (key) {
+        case 'A': e.anchor = 0; e.caret = len; return;          /* 全选 */
+        case 'C': editCopySel(e); return;                       /* 复制 */
+        case 'V': editPaste(id, e); return;                     /* 粘贴 */
+        case 'X': cutSel(); return;                             /* 剪切 */
+        case 'Z': if (shift) editRedo(e); else editUndo(e); return;   /* 撤销 / Ctrl+Shift+Z 重做 */
+        case 'Y': editRedo(e); return;                          /* 重做 */
+        case VK_LEFT:  moveTo(hasSel && !shift ? from : editWordLeft(e.text, e.caret)); return;    /* 按词左移 */
+        case VK_RIGHT: moveTo(hasSel && !shift ? to : editWordRight(e.text, e.caret)); return;     /* 按词右移 */
+        case VK_HOME:  moveTo(0); return;                       /* 到全文开头 */
+        case VK_END:   moveTo(len); return;                     /* 到全文结尾 */
+        case VK_BACK:  delWordBack(); return;                   /* 删前一个词 */
+        case VK_DELETE: delWordFwd(); return;                   /* 删后一个词 */
+        case VK_UP:    moveLines(-1); return;
+        case VK_DOWN:  moveLines(1); return;
+        default: return;
+        }
     }
 
     switch (key) {
     case VK_LEFT:
-        e.caret = (e.anchor >= 0 && !shift && e.anchor != e.caret) ? from : std::max(0, e.caret - 1);
-        if (!selecting) e.anchor = -1; else if (e.anchor < 0) e.anchor = e.caret + 1;
-        break;
+        moveTo((hasSel && !shift) ? from : std::max(0, e.caret - 1));
+        return;
     case VK_RIGHT:
-        e.caret = (e.anchor >= 0 && !shift && e.anchor != e.caret) ? to : std::min(len, e.caret + 1);
-        if (!selecting) e.anchor = -1; else if (e.anchor < 0) e.anchor = e.caret - 1;
-        break;
-    case VK_HOME: e.caret = 0; if (!selecting) e.anchor = -1; else if (e.anchor < 0) e.anchor = len; break;
-    case VK_END:  e.caret = len; if (!selecting) e.anchor = -1; else if (e.anchor < 0) e.anchor = 0; break;
+        moveTo((hasSel && !shift) ? to : std::min(len, e.caret + 1));
+        return;
+    case VK_HOME: {
+        int ls = 0, le = len;
+        editLineRange(id, e, &ls, &le);
+        moveTo(ls);                                        /* 行首 */
+        return;
+    }
+    case VK_END: {
+        int ls = 0, le = len;
+        editLineRange(id, e, &ls, &le);
+        moveTo(le);                                        /* 行尾 */
+        return;
+    }
     case VK_UP: case VK_DOWN:
-        if (e.multiline) {
-            RECT vr; vr = {0,0,0,0};
-            int wrapW = 0;
-            if (hotRect(id, &vr)) wrapW = vr.right - vr.left - PX(20);
-            std::vector<VLine> lines;
-            doLayout(e, wrapW, lines, editLineH(e));
-            int cx = 0, li = lineOfCaret(e, lines, e.caret, &cx);
-            int nl = li + (key == VK_UP ? -1 : 1);
-            if (nl < 0) nl = 0;
-            if (nl >= (int)lines.size()) nl = (int)lines.size() - 1;
-            int x = 0;
-            int best = lines[nl].start, bestd = 1 << 30;
-            const VLine &v = lines[nl];
-            for (int i = v.start; i <= v.end; i++) {
-                int w = 0;
-                if (i > v.start) measureRun(&e.text[v.start], i - v.start, &w);
-                int d = abs(w - cx);
-                if (d < bestd) { bestd = d; best = i; }
-            }
-            (void)x;
-            e.caret = best;
-            if (!selecting) e.anchor = -1;
-            return;
+        if (e.multiline) moveLines(key == VK_UP ? -1 : 1);
+        return;
+    case VK_PRIOR: case VK_NEXT: {                         /* PageUp / PageDown：翻一屏 */
+        if (!e.multiline) return;
+        int vis = 3;
+        RECT vr;
+        if (hotRect(id, &vr)) {
+            int vh = (vr.bottom - vr.top) - PX(13);
+            vis = vh / editLineH(e);
+            if (vis < 1) vis = 1;
         }
-        break;
+        moveLines(key == VK_PRIOR ? -vis : vis);
+        return;
+    }
     case VK_BACK:
-        if (from != to) { e.text.erase(from, to - from); e.caret = from; e.anchor = -1; }
-        else if (e.caret > 0) { e.text.erase(e.caret - 1, 1); e.caret--; e.anchor = -1; }
+        if (hasSel) deleteRange(from, to);
+        else if (e.caret > 0) deleteRange(e.caret - 1, e.caret);
         return;
     case VK_DELETE:
-        if (from != to) { e.text.erase(from, to - from); e.caret = from; e.anchor = -1; }
-        else if (e.caret < len) { e.text.erase(e.caret, 1); e.anchor = -1; }
+        if (shift) { cutSel(); return; }                   /* Shift+Delete = 剪切 */
+        if (hasSel) deleteRange(from, to);
+        else if (e.caret < len) deleteRange(e.caret, e.caret + 1);
         return;
     case VK_RETURN:
         if (e.multiline) {
-            if (from != to) { e.text.erase(from, to - from); e.caret = from; }
-            e.text.insert(e.caret, 1, L'\n');
-            e.caret++;
+            editPushUndo(e);
+            int at = e.caret;
+            if (hasSel) { e.text.erase(from, to - from); at = from; }
+            e.text.insert(e.text.begin() + at, L'\n');
+            e.caret = at + 1;
             e.anchor = -1;
         }
+        return;
+    default:
         return;
     }
 }
@@ -402,6 +763,7 @@ void editChar(int id, Edit &e, wchar_t ch)
         to = std::max(e.anchor, e.caret);
     }
     if (e.maxLen > 0 && (int)e.text.size() - (to - from) >= e.maxLen) return;
+    editPushUndo(e);
     if (from != to) e.text.erase(from, to - from);
     e.text.insert(e.text.begin() + from, ch);
     e.caret = from + 1;
@@ -433,30 +795,45 @@ void editPaste(int id, Edit &e)
             if (e.anchor >= 0 && e.anchor != e.caret) {
                 from = std::min(e.anchor, e.caret);
                 to = std::max(e.anchor, e.caret);
-                e.text.erase(from, to - from);
             }
-            e.text.insert(e.text.begin() + from, clean.begin(), clean.end());
-            e.caret = from + (int)clean.size();
-            e.anchor = -1;
+            int after = (int)e.text.size() - (to - from);
+            if (e.maxLen > 0) {
+                /* 粘贴同样受 maxLen 限制：宽/高输入框只能留 5 位数字 */
+                int room = e.maxLen - after;
+                if (room < 0) room = 0;
+                if ((int)clean.size() > room) clean.resize(room);
+            }
+            if (clean.empty() && from == to) { e.caret = from; e.anchor = -1; }
+            else {
+                editPushUndo(e);
+                if (to > from) e.text.erase(from, to - from);
+                if (!clean.empty()) e.text.insert(e.text.begin() + from, clean.begin(), clean.end());
+                e.caret = from + (int)clean.size();
+                e.anchor = -1;
+            }
         }
     }
     CloseClipboard();
 }
 
-void editClick(int id, Edit &e, int x, int y, BOOL extend)
+static int editPosFromPoint(Edit &e, int id, int x, int y)
 {
     RECT box;
-    if (!hotRect(id, &box)) return;
+    if (!hotRect(id, &box)) return e.caret;
     RECT inner = box;
     inner.left += PX(10); inner.right -= PX(10);
-    inner.top += PX(7);
+    if (e.multiline) inner.top += PX(7);
 
     int lineH = editLineH(e);
     int wrapW = e.multiline ? inner.right - inner.left : 0;
     std::vector<VLine> lines;
     doLayout(e, wrapW, lines, lineH);
 
-    int wantLine = e.multiline ? (e.scroll + (y - inner.top) / lineH) : 0;
+    int wantLine = 0;
+    if (e.multiline) {
+        wantLine = e.scroll + (y - inner.top) / lineH;
+        if (y < inner.top) wantLine = e.scroll;
+    }
     if (wantLine < 0) wantLine = 0;
     if (wantLine >= (int)lines.size()) wantLine = (int)lines.size() - 1;
     const VLine &v = lines[wantLine];
@@ -469,9 +846,68 @@ void editClick(int id, Edit &e, int x, int y, BOOL extend)
         int d = abs(w - localX);
         if (d < bestd) { bestd = d; best = i; }
     }
+    return best;
+}
+
+void editClick(int id, Edit &e, int x, int y, BOOL extend)
+{
+    int oldCaret = e.caret;
+    int best = editPosFromPoint(e, id, x, y);
+    if (extend) {
+        if (e.anchor < 0 || e.anchor == oldCaret) e.anchor = oldCaret;
+    } else {
+        /* 普通点击：锚点落在点击处，随后按住拖动即可拉选范围 */
+        e.anchor = best;
+    }
     e.caret = best;
-    if (extend) { if (e.anchor < 0) e.anchor = e.caret; }
-    else e.anchor = -1;
+}
+
+void editDragTo(int id, Edit &e, int x, int y)
+{
+    if (e.anchor < 0) e.anchor = e.caret;
+    e.caret = editPosFromPoint(e, id, x, y);
+    if (e.anchor == e.caret) e.anchor = -1;
+}
+
+/* 双击选中一个词（连续非空白字符；链接/路径会被整段选中） */
+void editSelectWord(int id, Edit &e, int x, int y)
+{
+    int p = editPosFromPoint(e, id, x, y);
+    int n = (int)e.text.size();
+    if (p > n) p = n;
+    auto isWordChar = [](wchar_t c) {
+        return !(c == L' ' || c == L'\t' || c == L'\r' || c == L'\n');
+    };
+    int a = p, b = p;
+    while (a > 0 && isWordChar(e.text[a - 1])) a--;
+    while (b < n && isWordChar(e.text[b])) b++;
+    if (a == b) { e.anchor = -1; e.caret = p; }
+    else { e.anchor = a; e.caret = b; }
+}
+
+/* 多行输入框滚轮翻行 */
+void editWheel(int id, Edit &e, int delta)
+{
+    if (!e.multiline) return;
+    RECT box;
+    if (!hotRect(id, &box)) return;
+    int lineH = editLineH(e);
+    RECT inner = box;
+    inner.left += PX(10);
+    inner.right -= PX(10);
+    inner.top += PX(7);
+    inner.bottom -= PX(6);
+    int viewH = inner.bottom - inner.top;
+    if (viewH < lineH) return;
+    std::vector<VLine> lines;
+    doLayout(e, inner.right - inner.left, lines, lineH);
+    int visible = viewH / lineH;
+    if (visible < 1) visible = 1;
+    int maxFirst = (int)lines.size() - visible;
+    if (maxFirst < 0) maxFirst = 0;
+    e.scroll += (delta > 0 ? -1 : 1);
+    if (e.scroll < 0) e.scroll = 0;
+    if (e.scroll > maxFirst) e.scroll = maxFirst;
 }
 
 void editBlur(int id, Edit &e)
@@ -957,6 +1393,10 @@ static void paintLogCard(void)
     cardPanel(L.logCard);
     RECT t = { L.logCard.left + PX(16), L.logCard.top + PX(14), L.logCard.right - PX(16), L.logCard.top + PX(14) + PX(20) };
     txt(t, L"运行日志", g_th.sub, fSection, DT_LEFT | DT_VCENTER);
+    {
+        RECT hint = { t.left, t.top, t.right - PX(2), t.bottom };
+        txt(hint, L"拖动选择  Ctrl+C / 右键复制", g_th.faint, fTiny, DT_RIGHT | DT_VCENTER);
+    }
 
     RECT v = L.logView;
     rrFill(v, PX(10), ARGB(90, 0, 0, 0), ARGB(90, 0, 0, 0));
@@ -973,10 +1413,8 @@ static void paintLogCard(void)
     std::vector<LRow> all;
     int maxW = v.right - PX(8) - (v.left + pad);
     HGDIOBJ oldF = SelectObject(g_dc, fMonoSm);
-    /* 字符宽度缓存：避免每帧对每个字符做一次 GetTextExtentPoint32W */
-    static std::map<wchar_t, int> charW;
-    static int charWScale = -1;
-    if (charWScale != g_scale) { charW.clear(); charWScale = g_scale; }
+    g_logFlat.clear();
+    g_logSpan.clear();
     for (int i = 0; i < total; i++) {
         DWORD c = ARGB(235, 236, 240, 248);
         switch (g_log[i].kind) {
@@ -988,28 +1426,54 @@ static void paintLogCard(void)
         default: c = ARGB(235, 236, 240, 248); break;
         }
         const std::wstring &s = g_log[i].text;
-        if (s.empty()) { LRow z = { L"", c }; all.push_back(z); continue; }
-        size_t p = 0;
+        int base = (int)g_logFlat.size();
+        g_logFlat += s;
+        g_logFlat.push_back(L'\n');
+        if (s.empty()) {
+            LRow z = { L"", c };
+            all.push_back(z);
+            LogRowSpan sp = { base, base };
+            g_logSpan.push_back(sp);
+            continue;
+        }
+        size_t p = 0, start = 0, end = 0;
         while (p < s.size()) {
             size_t q = p;
             int w = 0;
             while (q < s.size()) {
-                auto it = charW.find(s[q]);
-                int cw;
-                if (it != charW.end()) cw = it->second;
-                else {
-                    SIZE sz = { 0, 0 };
-                    GetTextExtentPoint32W(g_dc, &s[q], 1, &sz);
-                    cw = sz.cx;
-                    charW[s[q]] = cw;
-                }
+                int cw = logCharW(s[q]);
                 if (w + cw > maxW && q > p) break;
                 w += cw;
                 q++;
             }
             LRow z = { s.substr(p, q - p), c };
             all.push_back(z);
+            LogRowSpan sp = { base + (int)p, base + (int)q };
+            g_logSpan.push_back(sp);
+            (void)start; (void)end;
             p = q;
+        }
+    }
+
+    /* 选区像素范围：在 fMonoSm 选中的状态下量宽 */
+    int selA = -1, selB = -1;
+    if (logHasSel()) {
+        selA = std::min(g_logSelAnchor, g_logSelCaret);
+        selB = std::max(g_logSelAnchor, g_logSelCaret);
+        if (selB > (int)g_logFlat.size()) selB = (int)g_logFlat.size();
+        if (selA >= selB) selA = selB = -1;
+    }
+    std::vector<int> hlX0(all.size(), 0), hlX1(all.size(), 0);
+    if (selA >= 0) {
+        for (size_t i = 0; i < all.size() && i < g_logSpan.size(); i++) {
+            const LogRowSpan &sp = g_logSpan[i];
+            int a = std::max(selA, sp.start), b = std::min(selB, sp.end);
+            if (b <= a) continue;
+            int xa = 0, xb = 0;
+            for (int k = sp.start; k < a && k < (int)g_logFlat.size(); k++) xa += logCharW(g_logFlat[k]);
+            for (int k = sp.start; k < b && k < (int)g_logFlat.size(); k++) xb += logCharW(g_logFlat[k]);
+            hlX0[i] = xa;
+            hlX1[i] = xb;
         }
     }
     SelectObject(g_dc, oldF);
@@ -1028,7 +1492,12 @@ static void paintLogCard(void)
     HRGN rg = CreateRectRgn(v.left + PX(2), v.top + PX(2), v.right - PX(2), v.bottom - PX(2));
     SelectClipRgn(g_dc, rg);
     for (int i = first; i < bottom; i++) {
-        RECT r = { v.left + pad, v.top + pad + (i - first) * lineH, v.right - PX(8), v.top + pad + (i - first + 1) * lineH };
+        int y = v.top + pad + (i - first) * lineH;
+        if (hlX1[i] > hlX0[i]) {
+            rectFill(v.left + pad + hlX0[i], y, hlX1[i] - hlX0[i], lineH,
+                     ARGB(90, R_OF(g_accent), G_OF(g_accent), B_OF(g_accent)));
+        }
+        RECT r = { v.left + pad, y, v.right - PX(8), y + lineH };
         txtClip(r, all[i].s.c_str(), all[i].c, fMonoSm, DT_LEFT | DT_VCENTER);
     }
     SelectClipRgn(g_dc, NULL);
@@ -1323,12 +1792,22 @@ void paintModal(void)
 
     /* 底部按钮 */
     {
-        int bh = PX(34), bw = PX(116);
-        RECT ok = { d.right - PX(20) - bw, d.bottom - PX(20) - bh, d.right - PX(20), d.bottom - PX(20) };
+        int bh = PX(34), bw = PX(116), noW = bw, yesW = bw;
         if (g_modal.twoButtons) {
-            RECT no = { ok.left - PX(10) - bw, ok.top, ok.left - PX(10), ok.bottom };
-            drawButton(ID_DLG_NO, no, L"取消", BTN_GHOST, TRUE, 0);
-            drawButton(ID_DLG_YES, ok, L"继续", BTN_ACCENT, TRUE, 0);
+            if (!g_modal.yesLabel.empty()) {
+                int tw = textW(fBtn, g_modal.yesLabel.c_str()) + PX(30);
+                if (tw > yesW) yesW = tw;      /* 文案较长（如「选择 cookies.txt…」）时按钮加宽 */
+            }
+            if (!g_modal.noLabel.empty()) {
+                int tw = textW(fBtn, g_modal.noLabel.c_str()) + PX(30);
+                if (tw > noW) noW = tw;
+            }
+        }
+        RECT ok = { d.right - PX(20) - yesW, d.bottom - PX(20) - bh, d.right - PX(20), d.bottom - PX(20) };
+        if (g_modal.twoButtons) {
+            RECT no = { ok.left - PX(10) - noW, ok.top, ok.left - PX(10), ok.bottom };
+            drawButton(ID_DLG_NO, no, g_modal.noLabel.empty() ? L"取消" : g_modal.noLabel.c_str(), BTN_GHOST, TRUE, 0);
+            drawButton(ID_DLG_YES, ok, g_modal.yesLabel.empty() ? L"继续" : g_modal.yesLabel.c_str(), BTN_ACCENT, TRUE, 0);
         } else {
             drawButton(ID_DLG_OK, ok, L"关闭", BTN_ACCENT, TRUE, 0);
         }
@@ -1339,10 +1818,10 @@ void modalOpen(int type)
 {
     g_modal.type = type;
     g_modal.scroll = 0;
-    g_modal.twoButtons = FALSE;
     g_dlgT = 0;
     g_dialogAnim = TRUE;
-    SetTimer(g_hwnd, 5, 16, NULL);
+    /* 动画统一由 2 号定时器推进（空闲时它已自杀），这里重新拉起；twoButtons 由调用方自行设置 */
+    SetTimer(g_hwnd, 2, 16, NULL);
     InvalidateRect(g_hwnd, NULL, FALSE);
 }
 

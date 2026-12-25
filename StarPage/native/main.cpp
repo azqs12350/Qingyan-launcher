@@ -7,10 +7,13 @@
 #include <ole2.h>
 #include <shellapi.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cwctype>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -35,6 +38,7 @@ const UINT WM_APP_ATTACH_CHILD = WM_APP + 4;
 const UINT WM_APP_SYNC_STATUS = WM_APP + 5;
 const UINT WM_APP_QUIT_NOW = WM_APP + 6;
 const UINT WM_APP_STORE_REMOTE = WM_APP + 7;
+const UINT WM_APP_RESTART_WEBVIEW = WM_APP + 8;
 
 const UINT TRAY_UID = 1;
 const UINT ID_TRAY_SHOW = 1;
@@ -62,6 +66,7 @@ bool g_pendingMaximized = false;  // 上次退出时是最大化状态，建窗�
 bool g_closeToTray = false;
 bool g_quickNoteFocus = true;
 bool g_trayVisible = false;
+bool g_quickRegistered = false;
 std::wstring g_quickKey;
 std::string g_sysAppearance = "dark";
 COLORREF g_fallbackBg = RGB(0x14, 0x16, 0x1C);
@@ -97,6 +102,50 @@ void waitTasks(int timeoutMs) {
   std::unique_lock<std::mutex> lock(g_taskMutex);
   g_taskCv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
                     []() { return g_taskCount == 0; });
+}
+
+/* ------------------------------------------------------- 保存串行队列
+   每次保存都新开线程的话，线程抢锁顺序不受控：连点两下置顶、Ctrl+S 撞上防抖时，
+   先发的旧状态可能后落盘，把新内容覆盖回旧内容。保存请求统一按到达顺序进这条
+   单线程队列，保证后发的保存一定后执行。 */
+std::mutex g_saveQueueMutex;
+std::condition_variable g_saveQueueCv;
+std::deque<std::function<void()>> g_saveQueue;
+bool g_saveQueueStop = false;
+std::thread g_saveWorker;
+
+void saveWorkerLoop() {
+  for (;;) {
+    std::function<void()> job;
+    {
+      std::unique_lock<std::mutex> lock(g_saveQueueMutex);
+      g_saveQueueCv.wait(lock, []() { return g_saveQueueStop || !g_saveQueue.empty(); });
+      if (g_saveQueue.empty()) {
+        if (g_saveQueueStop) return;
+        continue;
+      }
+      job = std::move(g_saveQueue.front());
+      g_saveQueue.pop_front();
+    }
+    job();
+  }
+}
+
+void enqueueSaveJob(std::function<void()> job) {
+  {
+    std::lock_guard<std::mutex> lock(g_saveQueueMutex);
+    g_saveQueue.push_back(std::move(job));
+  }
+  g_saveQueueCv.notify_one();
+}
+
+void stopSaveWorker() {
+  {
+    std::lock_guard<std::mutex> lock(g_saveQueueMutex);
+    g_saveQueueStop = true;
+  }
+  g_saveQueueCv.notify_one();
+  if (g_saveWorker.joinable()) g_saveWorker.join();
 }
 
 /* ------------------------------------------------------------- 系统材质 */
@@ -136,6 +185,11 @@ void applyBackdrop(HWND window) {
   // 深色页面上看着像一圈白边，这里显式关掉（DWMWA_COLOR_NONE = 0xFFFFFFFE）。
   DWORD borderNone = 0xFFFFFFFEu;
   DwmSetWindowAttribute(window, 34, &borderNone, sizeof(borderNone));
+
+  // 关键：把 DWM 玻璃框延伸满整个窗口。否则系统只在 WS_THICKFRAME 的 6~8px 边框带里
+  // 画云母背板，页面内容被这圈灰蒙蒙的宽边包住，四角也接不上（就是界面上那圈丑边）。
+  MARGINS glassFrame = {-1, -1, -1, -1};
+  DwmExtendFrameIntoClientArea(window, &glassFrame);
 
   HRESULT result = E_FAIL;
   if (systemBuild() >= 22000) {
@@ -216,8 +270,9 @@ HICON trayIconHandle() {
   return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-void addTrayIcon() {
-  if (g_trayAdded || !g_window) return;
+bool addTrayIcon() {
+  if (g_trayAdded) return true;
+  if (!g_window) return false;
   g_trayIcon = trayIconHandle();
   NOTIFYICONDATAW data{};
   data.cbSize = sizeof(data);
@@ -228,6 +283,7 @@ void addTrayIcon() {
   data.hIcon = g_trayIcon;
   wcsncpy_s(data.szTip, L"星页 · 本地笔记", _TRUNCATE);
   g_trayAdded = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+  return g_trayAdded;
 }
 
 void removeTrayIcon() {
@@ -442,33 +498,93 @@ bool parseAccelerator(const std::wstring& accelerator, UINT* mods, UINT* vk) {
   else if (lower == L"enter" || lower == L"return") *vk = VK_RETURN;
   else if (lower == L"tab") *vk = VK_TAB;
   else if (lower == L"esc" || lower == L"escape") *vk = VK_ESCAPE;
+  else if (lower == L"up") *vk = VK_UP;
+  else if (lower == L"down") *vk = VK_DOWN;
+  else if (lower == L"left") *vk = VK_LEFT;
+  else if (lower == L"right") *vk = VK_RIGHT;
+  else if (lower == L"home") *vk = VK_HOME;
+  else if (lower == L"end") *vk = VK_END;
+  else if (lower == L"pageup") *vk = VK_PRIOR;
+  else if (lower == L"pagedown") *vk = VK_NEXT;
+  else if (lower == L"delete" || lower == L"del") *vk = VK_DELETE;
+  else if (lower == L"insert" || lower == L"ins") *vk = VK_INSERT;
+  else if (lower == L"backspace") *vk = VK_BACK;
   else return false;
   return *vk != 0;
 }
 
+/**
+ * 注册（或替换）全局快捷键。
+ * 先用临时 id 试注册新键，成功后才注销旧键并写入 g_quickKey：
+ * 新键被别的程序占用时返回 false，旧快捷键保持原样有效，不会出现「旧键已注销、新键没注册上」。
+ */
 bool registerQuickKey(const std::wstring& accelerator) {
-  UnregisterHotKey(g_window, kHotkeyId);
-  g_quickKey = accelerator;
-  if (accelerator.empty()) return true;
+  if (accelerator.empty()) {
+    if (g_quickRegistered) {
+      UnregisterHotKey(g_window, kHotkeyId);
+      g_quickRegistered = false;
+    }
+    g_quickKey.clear();
+    return true;
+  }
   UINT mods = 0;
   UINT vk = 0;
   if (!parseAccelerator(accelerator, &mods, &vk)) return false;
-  return RegisterHotKey(g_window, kHotkeyId, mods, vk) != FALSE;
+  if (g_quickRegistered && accelerator == g_quickKey) return true;
+
+  const UINT tempId = kHotkeyId + 1;
+  if (!RegisterHotKey(g_window, tempId, mods, vk)) return false;
+  UnregisterHotKey(g_window, tempId);
+
+  if (g_quickRegistered) {
+    UnregisterHotKey(g_window, kHotkeyId);
+    g_quickRegistered = false;
+  }
+  if (!RegisterHotKey(g_window, kHotkeyId, mods, vk)) {
+    // 理论上走不到（临时 id 刚试成功），万一是时序问题也把旧键还原
+    UINT oldMods = 0;
+    UINT oldVk = 0;
+    if (!g_quickKey.empty() && parseAccelerator(g_quickKey, &oldMods, &oldVk)) {
+      g_quickRegistered = RegisterHotKey(g_window, kHotkeyId, oldMods, oldVk) != FALSE;
+    }
+    return false;
+  }
+  g_quickKey = accelerator;
+  g_quickRegistered = true;
+  return true;
 }
 
-void syncTrayIcon(bool enabled) {
+/** 返回托盘图标是否真的可见：Shell_NotifyIcon 失败时如实返回 false，供页面回滚开关 */
+bool syncTrayIcon(bool enabled) {
   if (enabled) {
-    addTrayIcon();
-  } else {
-    removeTrayIcon();
+    if (!addTrayIcon()) {
+      g_trayVisible = false;
+      return false;
+    }
+    g_trayVisible = true;
+    return true;
   }
-  g_trayVisible = enabled;
+  removeTrayIcon();
+  g_trayVisible = false;
+  return true;
 }
 
 /* --------------------------------------------------------------- 请求分发 */
 
 void postResult(long long id, const qy::Json& result) {
   if (g_view) g_view->postReply(id, result);
+}
+
+/** 工作线程回执：打包成 JSON 投递到 UI 线程，由窗口过程转交给页面 */
+void postReplyMessage(HWND window, long long id, const qy::Json& result) {
+  qy::Json message = qy::Json::object();
+  message.set("id", static_cast<double>(id));
+  message.set("ok", true);
+  message.set("result", result);
+  std::string text = message.dump(0);
+  if (!PostMessageW(window, WM_APP_REPLY, 0, reinterpret_cast<LPARAM>(new std::string(text)))) {
+    return;  // 窗口已销毁，没人接收了
+  }
 }
 
 void handleRequest(long long id, const std::string& method, const qy::Json& args) {
@@ -533,8 +649,11 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
   if (method == "settings:sync") {
     g_closeToTray = args.boolAt("closeToTray", false);
     g_quickNoteFocus = args.boolAt("quickNoteFocus", true);
-    bool wantTray = args.boolAt("tray", false);
-    if (wantTray != g_trayVisible) syncTrayIcon(wantTray);
+    // 「关闭到托盘」依赖托盘图标：任一为真都要保证图标在
+    bool wantTray = args.boolAt("tray", false) || g_closeToTray;
+    if (wantTray != g_trayVisible) {
+      if (!syncTrayIcon(wantTray)) g_closeToTray = false;  // 图标建不起来就不能允许隐藏窗口
+    }
     std::string key = args.strAt("quickKey");
     if (!key.empty() && qy::toWide(key) != g_quickKey) {
       bool ok = registerQuickKey(qy::toWide(key));
@@ -551,7 +670,8 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
     qy::Json result = qy::Json::object();
     result.set("ok", true);
     result.set("registered", registered);
-    result.set("accelerator", key);
+    // 返回实际生效的快捷键：失败时仍是原来的旧键，页面据此回滚显示
+    result.set("accelerator", qy::toUtf8(g_quickKey));
     postResult(id, result);
     return;
   }
@@ -566,8 +686,22 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
     syncTrayIcon(on);
     qy::Json result = qy::Json::object();
     result.set("ok", true);
-    result.set("tray", on);
+    // tray 是托盘图标的真实状态：建图标失败时为 false，页面据此回滚开关
+    result.set("tray", g_trayVisible);
     postResult(id, result);
+    return;
+  }
+
+  // 保存类请求进单线程串行队列：必须严格按到达顺序执行，不能并发抢锁
+  if (method == "store:save" || method == "store:save-sync" || method == "store:save-delta") {
+    sp::App* app = g_app.get();
+    HWND window = g_window;
+    taskBegin();
+    enqueueSaveJob([app, window, id, method, args]() {
+      TaskGuard guard;
+      qy::Json result = (method == "store:save-delta") ? app->saveDelta(args) : app->saveStore(args);
+      postReplyMessage(window, id, result);
+    });
     return;
   }
 
@@ -580,10 +714,6 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
     qy::Json result;
     if (method == "store:load") {
       result = app->loadStore();
-    } else if (method == "store:save" || method == "store:save-sync") {
-      result = app->saveStore(args);
-    } else if (method == "store:save-delta") {
-      result = app->saveDelta(args);
     } else if (method == "attach:save") {
       result = app->attachSave(args);
     } else if (method == "attach:base") {
@@ -610,13 +740,7 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
       result.set("ok", false);
       result.set("message", "未知指令：" + method);
     }
-
-    qy::Json message = qy::Json::object();
-    message.set("id", static_cast<double>(id));
-    message.set("ok", true);
-    message.set("result", result);
-    std::string text = message.dump(0);
-    PostMessageW(window, WM_APP_REPLY, 0, reinterpret_cast<LPARAM>(new std::string(text)));
+    postReplyMessage(window, id, result);
   }).detach();
 }
 
@@ -667,6 +791,24 @@ void attachChildSubclass() {
         return TRUE;
       },
       0);
+}
+
+// 延迟挂接边框命中测试用的受控线程：退出前先置 g_viewAlive=false 再 join，
+// 保证线程不会在主线程 g_view.reset() 之后再去碰 g_view / g_window
+std::thread g_attachThread;
+std::atomic<bool> g_viewAlive{false};
+
+void scheduleAttachChild() {
+  if (g_attachThread.joinable()) g_attachThread.join();
+  g_viewAlive.store(true);
+  g_attachThread = std::thread([]() {
+    for (int i = 0; i < 60; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (!g_viewAlive.load()) return;
+      if (g_view && g_view->childWindow()) break;
+    }
+    if (g_viewAlive.load() && g_window) PostMessageW(g_window, WM_APP_ATTACH_CHILD, 0, 0);
+  });
 }
 
 LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -826,6 +968,14 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       attachChildSubclass();
       return 0;
 
+    case WM_APP_RESTART_WEBVIEW:
+      // WebView2 浏览器进程整体退出后 Reload 无效，由宿主重建整个 WebView
+      if (g_view && !g_quitting) {
+        g_view->restart();
+        scheduleAttachChild();
+      }
+      return 0;
+
     case WM_APP_TRAY:
       if (LOWORD(lParam) == WM_LBUTTONUP || LOWORD(lParam) == WM_LBUTTONDBLCLK) {
         showMainWindow();
@@ -973,7 +1123,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   qy::Json settings = g_app->settingsMirror();
   g_closeToTray = settings.boolAt("closeToTray", false);
   g_quickNoteFocus = settings.boolAt("quickNoteFocus", true);
-  g_trayVisible = settings.boolAt("tray", false);
+  // 旧配置可能只有 closeToTray=true 而没有 tray 字段：只要会隐藏到托盘就必须有图标
+  g_trayVisible = settings.boolAt("tray", false) || g_closeToTray;
   g_quickKey = qy::toWide(settings.strAt("quickKey", "Control+Alt+N"));
 
   g_window = createMainWindow(instance);
@@ -992,14 +1143,25 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     toggleFitToScreen();
   }
 
-  if (g_trayVisible) addTrayIcon();
+  if (g_trayVisible) {
+    if (!addTrayIcon()) {
+      // 托盘图标建不起来时禁止「关闭到托盘」，否则窗口一隐藏就再也找不回
+      g_trayVisible = false;
+      g_closeToTray = false;
+    }
+  }
+  g_quickRegistered = false;
   registerQuickKey(g_quickKey);
 
   g_app->setStatusCallback([]() { PostMessageW(g_window, WM_APP_SYNC_STATUS, 0, 0); });
   g_app->setStoreChangedCallback([]() { PostMessageW(g_window, WM_APP_STORE_REMOTE, 0, 0); });
   g_app->requestHealthCheck();
 
+  // 保存串行队列常驻工作线程（保证后发的保存一定后执行）
+  g_saveWorker = std::thread(saveWorkerLoop);
+
   g_view = std::make_unique<sp::WebViewHost>();
+  g_view->setLogDir(g_app->logsDir());
   g_view->setRequestHandler(handleRequest);
   g_view->setAttachDir(g_app->attachDir());
   std::wstring cacheDir = qy::joinPath(g_app->dataDir(), L"WebView2");
@@ -1013,13 +1175,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   g_view->setBounds(client.right - client.left, client.bottom - client.top);
 
   // WebView2 子窗口要等控制器创建完成后才存在，延迟挂接边框命中测试
-  std::thread([]() {
-    for (int i = 0; i < 60; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      if (g_view && g_view->childWindow()) break;
-    }
-    PostMessageW(g_window, WM_APP_ATTACH_CHILD, 0, 0);
-  }).detach();
+  scheduleAttachChild();
 
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0)) {
@@ -1027,10 +1183,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     DispatchMessageW(&message);
   }
 
+  // 先停掉受控的挂接线程，再释放 WebView / App
+  g_viewAlive.store(false);
+  if (g_attachThread.joinable()) g_attachThread.join();
+  stopSaveWorker();  // 队列里剩余的保存先执行完再退出
   UnregisterHotKey(g_window, kHotkeyId);
+  g_quickRegistered = false;
   if (g_view) g_view->stop();
   g_view.reset();
-  // 等临时线程全部退出（最多 5 秒）再析构 App，避免关闭瞬间的保存/上传访问已释放对象
+  // 等其余临时线程全部退出（最多 5 秒）再析构 App，避免关闭瞬间的保存/上传访问已释放对象
   waitTasks(5000);
   g_app->shutdown();
   g_app.reset();

@@ -3,7 +3,9 @@
 #pragma once
 
 #include <windows.h>
+#include <eventtoken.h>
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -27,8 +29,16 @@ class WebViewHost {
   bool start(HWND window, const std::wstring& pageDir, const std::wstring& userDataDir,
              const std::wstring& bootScript, std::wstring* error);
   void stop();
+  // WebView2 浏览器进程整体退出后客户端已不可用，停掉旧实例并按原参数重建
+  void restart();
 
   void setRequestHandler(RequestHandler handler) { requestHandler_ = std::move(handler); }
+  void setLogDir(const std::wstring& dir) {
+    std::lock_guard<std::mutex> lock(logMutex_);
+    logDir_ = dir;
+  }
+  bool isAlive() const { return alive_.load(); }
+  void logLine(const std::string& text);
 
   void setBounds(int width, int height);
   void postJson(const std::string& json);
@@ -45,15 +55,18 @@ class WebViewHost {
 
   // 供 COM 回调使用
   bool onEnvironment(ICoreWebView2Environment* environment);
+  void onEnvironmentFailed(long long hr);
   bool onController(ICoreWebView2Controller* controller);
+  void onControllerFailed(long long hr);
   void onWebMessage(const std::string& payload);
-  void onProcessFailed();  // 渲染进程退出后自动重载，别留白窗
+  void onProcessFailed(int kind);  // 渲染进程退出自动重载；浏览器进程退出走重建
 
   // 供附件资源处理器使用
   bool createAttachResponse(const std::wstring& uri, void** response);
 
  private:
   bool attachWebView(ICoreWebView2Controller* controller);
+  void detachAndRelease();
   void logFailure(const char* stage, HRESULT hr);
 
   HWND window_ = nullptr;
@@ -62,8 +75,22 @@ class WebViewHost {
   ICoreWebView2Controller* controller_ = nullptr;
   ICoreWebView2* webview_ = nullptr;
   std::wstring pageDir_;
-  std::wstring bootScript_;
+  std::wstring userDataDir_;
+  std::wstring bootScript_;      // 页面引导脚本（重建 WebView 时还要再注入一次）
   RequestHandler requestHandler_;
+  std::atomic<bool> alive_{false};  // stop 之后异步回调一律忽略，不再碰已释放对象
+  ULONGLONG lastRestartTick_ = 0;
+
+  // 已注册事件的 token：stop 时逐条摘掉，WebView2 不会再回调到本对象
+  EventRegistrationToken resourceToken_{};
+  EventRegistrationToken messageToken_{};
+  EventRegistrationToken navStartToken_{};
+  EventRegistrationToken newWindowToken_{};
+  EventRegistrationToken navigationToken_{};
+  EventRegistrationToken failedToken_{};
+
+  std::mutex logMutex_;
+  std::wstring logDir_;
 
   mutable std::mutex attachMutex_;
   std::wstring attachDir_;
