@@ -24,12 +24,8 @@ bool readJson(const std::wstring& path, Json* out, bool* ok) {
 }
 
 bool writeJson(const std::wstring& path, const Json& data) {
-  std::wstring folder = qy::parentDir(path);
-  if (!folder.empty()) qy::ensureDir(folder);
-  std::wstring temp = path + L".tmp";
-  if (!qy::writeTextFile(temp, data.dump(2) + "\n")) return false;
-  return MoveFileExW(temp.c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+  // writeTextFile 内部是「写 temp → MoveFileEx 原子替换」，失败时原文件保持不动
+  return qy::writeTextFile(path, data.dump(2) + "\n");
 }
 
 std::string localIsoNow() {
@@ -110,6 +106,8 @@ Json loadConfig() {
     minutes = static_cast<int>(rawMinutes->num());
   }
   if (minutes < 1) minutes = 0;
+  // 超过 SetTimer 的毫秒上限（约 71582 分钟）会让间隔溢出成短定时，读入时就钳住
+  if (minutes > 70000) minutes = 70000;
 
   std::string depth = raw.strAt("depth");
   if (depth != "light" && depth != "deep") depth = "light";
@@ -141,7 +139,9 @@ Json saveConfig(const Json& patch) {
   payload.set("intervalMinutes", static_cast<int>(config.numAt("intervalMinutes", kDefaultInterval)));
   payload.set("paused", config.boolAt("paused", false));
   payload.set("depth", depthRank(config.strAt("depth")) ? "deep" : "light");
-  writeJson(gPaths.configFile, payload);
+  if (!writeJson(gPaths.configFile, payload)) {
+    qy::appendLog(gPaths.logsDir, "app", "save config failed: " + qy::toUtf8(gPaths.configFile));
+  }
 
   Json saved = loadConfig();
   saved.set("configured", true);
@@ -154,7 +154,9 @@ Json saveResult(const Json& result, const std::string& mode) {
   Json data = result.isObject() ? result : Json::object();
   data.set("at", localIsoNow());
   data.set("mode", mode);
-  writeJson(gPaths.resultFile, data);
+  if (!writeJson(gPaths.resultFile, data)) {
+    qy::appendLog(gPaths.logsDir, "app", "save result failed: " + qy::toUtf8(gPaths.resultFile));
+  }
   return data;
 }
 
@@ -204,13 +206,10 @@ std::string formatMinutes(int minutes) {
 }
 
 std::string summaryText(const Json& result) {
-  int delta = static_cast<int>(result.numAt("delta", 0));
-  std::string text = delta > 0 ? "释放 " + formatBytes(delta) : "可用内存无明显变化";
-  const Json* metrics = result.find("metrics");
-  if (metrics && metrics->isObject()) {
-    double trimmed = metrics->numAt("trimmed_bytes", -1);
-    if (trimmed > 0) text += " · 工作集 " + formatBytes(trimmed);
-  }
+  // 必须用 double：一次释放超过 2 GB 时转 int 会溢出成负数，被误判为「无明显变化」
+  // 用「可用内存 +X」如实描述：delta 是清理前后系统可用内存的差值，不是凭空多出的物理内存
+  double delta = result.numAt("delta", 0);
+  std::string text = delta > 0 ? "可用内存 +" + formatBytes(delta) : "可用内存无明显变化";
   const Json* counts = result.find("counts");
   if (counts && counts->isObject()) {
     int partial = static_cast<int>(counts->numAt("partial", 0));

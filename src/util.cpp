@@ -178,17 +178,18 @@ bool writeTextFile(const std::wstring& path, const std::string& content) {
   {
     std::ofstream stream(fs::path(temp), std::ios::binary | std::ios::trunc);
     if (!stream) return false;
+    // 写完先 flush 并确认流状态，再原子替换目标；失败时目标文件保持原样
     stream.write(content.data(), static_cast<std::streamsize>(content.size()));
+    stream.flush();
     if (!stream) return false;
   }
-  fs::rename(fs::path(temp), fs::path(path), code);
-  if (code) {
-    std::error_code removeCode;
-    fs::remove(fs::path(path), removeCode);
-    code.clear();
-    fs::rename(fs::path(temp), fs::path(path), code);
+  // MoveFileExW 的 REPLACE_EXISTING 在同一卷上是原子替换，不会出现「先删目标再改名」的空窗
+  if (MoveFileExW(temp.c_str(), path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+    return true;
   }
-  return !code;
+  DeleteFileW(temp.c_str());
+  return false;
 }
 
 std::vector<std::wstring> listSubDirectories(const std::wstring& dir) {

@@ -108,14 +108,14 @@
     return depth === 'deep' ? '深度' : '轻度';
   }
 
-  // 分项度量：工作集交还量 / 待机缓存变化 / 文件缓存变化（未测到的项不显示）
+  // 分项度量：修剪前后可用内存增量 / 待机缓存变化 / 文件缓存变化（未测到的项不显示）
   function metricsText(data) {
     const metrics = data && data.metrics;
     if (!metrics) return '';
     const parts = [];
     const trimmed = Number(metrics.trimmed_bytes);
     if (Number.isFinite(trimmed) && trimmed > 0) {
-      parts.push(`工作集 -${formatBytes(trimmed)}`);
+      parts.push(`可用内存 +${formatBytes(trimmed)}`);
     }
     const standbyBefore = Number(metrics.standby_before);
     const standbyAfter = Number(metrics.standby_after);
@@ -166,10 +166,11 @@
 
     if (deep) {
       dom.depthHint.textContent =
-        '深度：包含进程工作集、系统工作集、文件缓存、已修改页面、待机列表共 5 项，清理后短时间内系统可能变慢，建议手动触发。';
+        '深度：包含进程工作集、系统工作集、文件缓存、已修改页面、待机列表共 5 项，清理后短时间内系统可能变慢，仅建议手动触发；定时与自动触发始终只用轻度。';
       dom.depthHint.classList.add('is-warning');
     } else {
-      dom.depthHint.textContent = '轻度：只修剪各进程工作集，不执行系统级清理，清理后不易卡顿。';
+      dom.depthHint.textContent =
+        '轻度：修剪各进程工作集，管理员权限下顺带回收低优先级待机缓存；不执行深度项（系统工作集、文件缓存等），清理后不易卡顿。';
       dom.depthHint.classList.remove('is-warning');
     }
 
@@ -307,7 +308,7 @@
     const depth = data.depth;
     const prefix = depth === 'deep' ? '上次深度清理' : depth === 'light' ? '上次轻度清理' : '上次清理';
     dom.resultTitle.textContent =
-      delta > 0 ? `${prefix} · 释放 ${formatBytes(delta)}` : `${prefix} · 可用内存无明显变化`;
+      delta > 0 ? `${prefix} · 可用内存 +${formatBytes(delta)}` : `${prefix} · 可用内存无明显变化`;
 
     const counts = data.counts || {};
     dom.resultSub.textContent = `${timeText(data.at)} · 清理前 ${formatBytes(data.before)} → ${formatBytes(
@@ -339,8 +340,12 @@
       .clean({ mode: mode || 'manual' })
       .then(function (response) {
         if (!response || !response.started) {
-          // 宿主侧已经在清理，交给 clean:started 事件推进界面
+          // 宿主侧已经在清理，交给 clean:started 事件推进界面；
+          // 原因是清理锁被另一个进程（--clean 无头清理）占着时给出明确提示
           state.cleaning = false;
+          if (response && response.reason === 'locked') {
+            dom.progressLabel.textContent = '另一个内存清理进程正在执行，请稍后再试';
+          }
         }
       })
       .catch(function (error) {
@@ -393,7 +398,7 @@
     });
 
     dom.resultTitle.textContent =
-      delta > 0 ? `已释放 ${formatBytes(delta)}` : '可用内存无明显变化';
+      delta > 0 ? `可用内存 +${formatBytes(delta)}` : '可用内存无明显变化';
     dom.resultSub.textContent = `${depthText(depth)}清理 · 清理前 ${formatBytes(
       result.before
     )} · 清理后 ${formatBytes(result.after)} · 用时 ${(Number(result.elapsed) || 0).toFixed(1)} 秒`;
@@ -408,7 +413,8 @@
     dom.progressLabel.textContent = `${summary}（详见下方每项状态）`;
 
     dom.cleanBtn.disabled = false;
-    dom.cleanBtn.textContent = depth === 'deep' ? '再次深度清理' : '再次清理';
+    // 按当前配置的力度恢复按钮文案：后台可能是定时的轻度清理，不能覆盖掉用户选的深度文案
+    renderDepth();
 
     renderSchedule();
     refreshMemory();

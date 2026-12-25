@@ -36,7 +36,7 @@ CreateEnvironmentFn createEnvironmentFunction() {
 
 class EnvironmentHandler : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
  public:
-  explicit EnvironmentHandler(WebViewHost* host) : host_(host) {}
+  EnvironmentHandler(WebViewHost* host, std::weak_ptr<int> alive) : host_(host), alive_(std::move(alive)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
@@ -60,6 +60,7 @@ class EnvironmentHandler : public ICoreWebView2CreateCoreWebView2EnvironmentComp
 
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT result,
                                    ICoreWebView2Environment* environment) override {
+    if (alive_.expired()) return S_OK;  // 宿主已销毁，放弃回调
     if (FAILED(result) || !environment) {
       char buffer[128];
       std::snprintf(buffer, sizeof(buffer), "create environment failed hr=0x%08lX",
@@ -73,12 +74,13 @@ class EnvironmentHandler : public ICoreWebView2CreateCoreWebView2EnvironmentComp
 
  private:
   WebViewHost* host_;
+  std::weak_ptr<int> alive_;
   LONG ref_ = 1;
 };
 
 class ControllerHandler : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
  public:
-  explicit ControllerHandler(WebViewHost* host) : host_(host) {}
+  ControllerHandler(WebViewHost* host, std::weak_ptr<int> alive) : host_(host), alive_(std::move(alive)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
@@ -101,6 +103,7 @@ class ControllerHandler : public ICoreWebView2CreateCoreWebView2ControllerComple
   }
 
   HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Controller* controller) override {
+    if (alive_.expired()) return S_OK;  // 宿主已销毁，放弃回调
     if (FAILED(result) || !controller) {
       char buffer[128];
       std::snprintf(buffer, sizeof(buffer), "create controller failed hr=0x%08lX",
@@ -114,6 +117,7 @@ class ControllerHandler : public ICoreWebView2CreateCoreWebView2ControllerComple
 
  private:
   WebViewHost* host_;
+  std::weak_ptr<int> alive_;
   LONG ref_ = 1;
 };
 
@@ -249,7 +253,10 @@ class TrySuspendHandler : public ICoreWebView2TrySuspendCompletedHandler {
 
 }  // namespace
 
-WebViewHost::~WebViewHost() { stop(); }
+WebViewHost::~WebViewHost() {
+  stop();
+  alive_.reset();  // 令牌过期：之后任何晚到的异步回调都不会再碰 this
+}
 
 void WebViewHost::logFailure(const char* stage, HRESULT hr) {
   char buffer[160];
@@ -272,7 +279,10 @@ bool WebViewHost::start(HWND window, const std::wstring& pageDir,
 
   qy::ensureDir(userDataDir);
   ICoreWebView2EnvironmentOptions* options = nullptr;
-  HRESULT hr = create(L"", userDataDir.c_str(), options, new EnvironmentHandler(this));
+  // 回调对象初始引用计数为 1：交给 API（内部会 AddRef）后立刻 Release 掉自己那份，避免泄漏
+  auto* handler = new EnvironmentHandler(this, alive_);
+  HRESULT hr = create(L"", userDataDir.c_str(), options, handler);
+  handler->Release();
   if (FAILED(hr)) {
     logFailure("CreateCoreWebView2EnvironmentWithOptions", hr);
     if (error) *error = L"WebView2 环境创建失败";
@@ -287,7 +297,9 @@ bool WebViewHost::start(HWND window, const std::wstring& pageDir,
 bool WebViewHost::onEnvironment(ICoreWebView2Environment* environment) {
   environment->AddRef();
   environment_ = environment;
-  HRESULT hr = environment->CreateCoreWebView2Controller(window_, new ControllerHandler(this));
+  auto* handler = new ControllerHandler(this, alive_);
+  HRESULT hr = environment->CreateCoreWebView2Controller(window_, handler);
+  handler->Release();
   if (FAILED(hr)) logFailure("CreateCoreWebView2Controller", hr);
   return SUCCEEDED(hr);
 }
@@ -325,7 +337,8 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
     settings->put_IsWebMessageEnabled(TRUE);
     settings->put_AreDefaultScriptDialogsEnabled(TRUE);
     settings->put_IsStatusBarEnabled(FALSE);
-    settings->put_AreDevToolsEnabled(TRUE);
+    // 发布版不开调试器：否则按 F12 就能直接向宿主发指令
+    settings->put_AreDevToolsEnabled(FALSE);
     settings->put_AreDefaultContextMenusEnabled(FALSE);
     settings->put_AreHostObjectsAllowed(FALSE);
     settings->put_IsZoomControlEnabled(FALSE);
@@ -357,11 +370,22 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
     qy::appendLog(gPaths.logsDir, "webview2", "bridge.js missing, renderer has no api");
   }
 
+  // 事件处理器：add_* 会自己 AddRef，这里交出去后释放自己那份；关闭时按 token 移除
+  auto* messageHandler = new MessageHandler(this);
   EventRegistrationToken messageToken{};
-  webview_->add_WebMessageReceived(new MessageHandler(this), &messageToken);
+  if (SUCCEEDED(webview_->add_WebMessageReceived(messageHandler, &messageToken))) {
+    messageTokenValue_ = static_cast<long long>(messageToken.value);
+    messageHandlerAttached_ = true;
+  }
+  messageHandler->Release();
 
+  auto* navigationHandler = new NavigationHandler();
   EventRegistrationToken navigationToken{};
-  webview_->add_NavigationCompleted(new NavigationHandler(), &navigationToken);
+  if (SUCCEEDED(webview_->add_NavigationCompleted(navigationHandler, &navigationToken))) {
+    navigationTokenValue_ = static_cast<long long>(navigationToken.value);
+    navigationHandlerAttached_ = true;
+  }
+  navigationHandler->Release();
 
   webview_->Navigate(std::wstring(L"https://").append(kPageHost).append(L"/index.html").c_str());
 
@@ -387,8 +411,27 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
   return true;
 }
 
+void WebViewHost::detachEventHandlers() {
+  if (!webview_) return;
+  if (messageHandlerAttached_) {
+    EventRegistrationToken token{};
+    token.value = messageTokenValue_;
+    webview_->remove_WebMessageReceived(token);
+    messageHandlerAttached_ = false;
+    messageTokenValue_ = 0;
+  }
+  if (navigationHandlerAttached_) {
+    EventRegistrationToken token{};
+    token.value = navigationTokenValue_;
+    webview_->remove_NavigationCompleted(token);
+    navigationHandlerAttached_ = false;
+    navigationTokenValue_ = 0;
+  }
+}
+
 void WebViewHost::closeView() {
   if (webview_) {
+    detachEventHandlers();
     webview_->Stop();
     webview_->Release();
     webview_ = nullptr;
@@ -411,7 +454,9 @@ bool WebViewHost::reopen(HWND window, std::wstring* error) {
   if (controller_ || webview_) return true;
 
   window_ = window;
-  HRESULT hr = environment_->CreateCoreWebView2Controller(window_, new ControllerHandler(this));
+  auto* handler = new ControllerHandler(this, alive_);
+  HRESULT hr = environment_->CreateCoreWebView2Controller(window_, handler);
+  handler->Release();
   if (FAILED(hr)) {
     char buffer[128];
     std::snprintf(buffer, sizeof(buffer), "reopen controller failed hr=0x%08lX",
@@ -426,6 +471,7 @@ bool WebViewHost::reopen(HWND window, std::wstring* error) {
 
 void WebViewHost::stop() {
   if (webview_) {
+    detachEventHandlers();
     webview_->Stop();
     webview_->Release();
     webview_ = nullptr;

@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 
 #include "json.h"
@@ -50,8 +51,10 @@ class WebViewHost {
   bool onController(ICoreWebView2Controller* controller);
   void onWebMessage(const std::string& payload);
 
+ // 私有实现
  private:
   bool attachWebView(ICoreWebView2Controller* controller);
+  void detachEventHandlers();
   void logFailure(const char* stage, HRESULT hr);
 
   HWND window_ = nullptr;
@@ -59,11 +62,17 @@ class WebViewHost {
   ICoreWebView2Environment* environment_ = nullptr;
   ICoreWebView2Controller* controller_ = nullptr;
   ICoreWebView2* webview_ = nullptr;
+  long long messageTokenValue_ = 0;
+  long long navigationTokenValue_ = 0;
+  bool messageHandlerAttached_ = false;
+  bool navigationHandlerAttached_ = false;
   std::wstring pageDir_;
   std::wstring bootScript_;
   RequestHandler requestHandler_;
   bool suspended_ = false;
   bool suspendUnsupported_ = false;
+  // 存活性令牌：异步 COM 回调先检查它是否过期，宿主销毁后晚到的回调直接放弃
+  std::shared_ptr<int> alive_ = std::make_shared<int>(1);
 };
 
 }  // namespace mc

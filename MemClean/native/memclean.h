@@ -67,8 +67,9 @@ struct MemoryStatus {
 bool isAdmin();
 bool memoryStatus(MemoryStatus* out);
 
-// 一次清理的量化分项：工作集交还量、待机列表占用、文件缓存占用。
+// 一次清理的量化分项：修剪步骤前后可用内存的实际增量、待机列表占用、文件缓存占用。
 // -1 表示这一项本次没有测到（跳过 / 未执行 / 系统不提供），界面据此决定是否展示
+// trimmedBytes 取的是系统可用内存的前后差值，不是各进程工作集之和（后者会重复计算共享页）
 struct CleanMetrics {
   double trimmedBytes = -1;
   double standbyBefore = -1;

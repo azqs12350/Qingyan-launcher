@@ -81,6 +81,7 @@ struct MemoryListInfo {
 
 const DWORD kProcessQueryInformation = 0x0400;
 const DWORD kProcessSetQuota = 0x0100;
+const DWORD kSynchronize = 0x00100000;  // WaitForSingleObject 校验进程是否还活着需要它
 const DWORD kTokenAdjustPrivileges = 0x0020;
 const DWORD kTokenQuery = 0x0008;
 const DWORD kSePrivilegeEnabled = 0x0002;
@@ -293,6 +294,9 @@ bool isGuardedImage(const std::wstring& imagePath) {
       "textinputhost.exe", "everything.exe",   "searchindexer.exe",
       "searchapp.exe",     "searchhost.exe",   "shellexperiencehost.exe",
       "startmenuexperiencehost.exe",
+      // 安全软件被修剪只会让查杀/防护重新缺页变慢，收益为零
+      "msmpeng.exe",       "nissrv.exe",       "mpdefendercoreservice.exe",
+      "securityhealthservice.exe",
   };
   if (imagePath.empty()) return false;
   std::string name = qy::toUtf8(qy::fileName(imagePath));
@@ -319,6 +323,12 @@ std::string trimProcessWorkingSets(const CleanContext& context, std::string* mes
     return "skipped";
   }
 
+  // 交还量用「本步前后系统可用内存的实际增量」衡量。
+  // 不能把各进程 WorkingSetSize 相加：共享 DLL / 共享内存会被每个进程各算一次，
+  // 16 GB 的机器也能加出十几 GB，属于重复计数。
+  MemoryStatus beforeStatus{};
+  if (!memoryStatus(&beforeStatus)) beforeStatus.available = 0;
+
   std::vector<DWORD> ownTree = selfProcessTree();
 
   int trimmed = 0;
@@ -327,7 +337,6 @@ std::string trimProcessWorkingSets(const CleanContext& context, std::string* mes
   int protectedCount = 0;
   int excluded = 0;
   int failed = 0;
-  double handedBack = 0;
 
   for (DWORD pid : enumeratePids()) {
     if (pid == 0 || pid == 4) continue;
@@ -340,17 +349,28 @@ std::string trimProcessWorkingSets(const CleanContext& context, std::string* mes
       continue;
     }
 
-    HANDLE process = OpenProcess(kProcessQueryInformation | kProcessSetQuota, FALSE, pid);
+    HANDLE process = OpenProcess(kProcessQueryInformation | kProcessSetQuota | kSynchronize, FALSE, pid);
     if (!process) {
       // 受保护进程 / 其他用户进程 / 已退出进程，都归入跳过
       ++protectedCount;
       continue;
     }
 
+    // EnumProcesses 与 OpenProcess 之间进程可能已退出、PID 可能被复用：
+    // 只处理仍存活、且能确认映像路径的进程，确认不了的一律不碰
+    if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+      ++protectedCount;
+      CloseHandle(process);
+      continue;
+    }
     wchar_t imagePath[512] = {0};
     DWORD imageLength = static_cast<DWORD>(sizeof(imagePath) / sizeof(imagePath[0]));
-    if (QueryFullProcessImageNameW(process, 0, imagePath, &imageLength) &&
-        isGuardedImage(imagePath)) {
+    if (!QueryFullProcessImageNameW(process, 0, imagePath, &imageLength)) {
+      ++protectedCount;
+      CloseHandle(process);
+      continue;
+    }
+    if (isGuardedImage(imagePath)) {
       ++guarded;
       CloseHandle(process);
       continue;
@@ -365,56 +385,79 @@ std::string trimProcessWorkingSets(const CleanContext& context, std::string* mes
 
     if (empty(process)) {
       ++trimmed;
-      handedBack += static_cast<double>(workingSet);
     } else {
       ++failed;
     }
     CloseHandle(process);
   }
 
-  std::string text;
+  // 轻度模式在管理员下顺带回收低优先级待机列表；深度模式由 standby-list 步骤统一处理
+  bool purgedLow = false;
+  double standbyBefore = -1;
+  double standbyAfter = -1;
+  std::string purgeError;
+  if (trimmed > 0 && !isDeep(context) && context.admin) {
+    standbyBefore = standbyBytes();
+    purgedLow = setMemoryList(kMemoryPurgeLowPriorityStandbyList, profilePrivilege(), &purgeError);
+    standbyAfter = purgedLow ? standbyBytes() : -1;
+    if (context.metrics) {
+      context.metrics->standbyBefore = standbyBefore;
+      context.metrics->standbyAfter = standbyAfter;
+    }
+  }
+
+  MemoryStatus afterStatus{};
+  double handedBack = 0;
+  if (memoryStatus(&afterStatus) && afterStatus.available > beforeStatus.available) {
+    handedBack = afterStatus.available - beforeStatus.available;
+  }
   if (context.metrics) context.metrics->trimmedBytes = handedBack;
+
+  std::string text;
+  std::string status;
   if (trimmed == 0) {
     text = "没有符合条件可修剪的进程（跳过 " + std::to_string(excluded) + " 个自身/前台进程、" +
            std::to_string(guarded) + " 个系统关键进程、" + std::to_string(small) +
            " 个小工作集进程、" + std::to_string(protectedCount) + " 个受保护进程";
     if (failed) text += "，" + std::to_string(failed) + " 个失败";
     text += "）";
-    *message = text;
-    return "skipped";
+    status = "skipped";
+  } else {
+    text = "已修剪 " + std::to_string(trimmed) + " 个进程";
+    text += handedBack >= 1024.0 * 1024.0 ? "（可用内存 +" + formatBytes(handedBack) + "）"
+                                          : "（可用内存无明显变化）";
+    if (excluded) text += "，跳过 " + std::to_string(excluded) + " 个自身/前台进程";
+    if (guarded) text += "，" + std::to_string(guarded) + " 个系统关键进程";
+    if (small) text += "，" + std::to_string(small) + " 个小工作集进程";
+    if (protectedCount) text += "，" + std::to_string(protectedCount) + " 个受保护进程";
+    if (failed) text += "，" + std::to_string(failed) + " 个失败";
+    status = failed == 0 ? "done" : "partial";
   }
 
-  text = "已修剪 " + std::to_string(trimmed) + " 个进程（交还约 " + formatBytes(handedBack) +
-         " 工作集）";
-  if (excluded) text += "，跳过 " + std::to_string(excluded) + " 个自身/前台进程";
-  if (guarded) text += "，" + std::to_string(guarded) + " 个系统关键进程";
-  if (small) text += "，" + std::to_string(small) + " 个小工作集进程";
-  if (protectedCount) text += "，" + std::to_string(protectedCount) + " 个受保护进程";
-  if (failed) text += "，" + std::to_string(failed) + " 个失败";
-
-  // 轻度模式只把页挪进待机列表，再回收一次低优先级待机缓存才算真正交还；
-  // 深度模式由 standby-list 步骤统一处理，这里不重复
+  // 待机回收结果如实描述：测到没变化就不说「已回收」
   if (!isDeep(context) && context.admin) {
-    double standbyBefore = standbyBytes();
-    std::string purgeError;
-    bool purged = setMemoryList(kMemoryPurgeLowPriorityStandbyList, profilePrivilege(), &purgeError);
-    double standbyAfter = purged ? standbyBytes() : -1;
-    if (purged) {
-      text += "；已回收低优先级待机缓存";
-      if (standbyBefore >= 0 && standbyAfter >= 0 && standbyBefore > standbyAfter) {
-        text += "（" + formatBytes(standbyBefore) + " → " + formatBytes(standbyAfter) + "）";
+    if (trimmed > 0 && purgedLow) {
+      if (standbyBefore >= 0 && standbyAfter >= 0) {
+        double dropped = standbyBefore - standbyAfter;
+        if (dropped > 16.0 * 1024 * 1024) {
+          text += "；已回收低优先级待机缓存（" + formatBytes(standbyBefore) + " → " +
+                  formatBytes(standbyAfter) + "）";
+        } else {
+          text += "；已尝试回收低优先级待机缓存，待机内存基本未变（" +
+                  formatBytes(standbyBefore) + " → " + formatBytes(standbyAfter) + "）";
+        }
+      } else {
+        text += "；已请求回收低优先级待机缓存（系统未提供占用，无法核对效果）";
       }
-    }
-    if (context.metrics) {
-      context.metrics->standbyBefore = standbyBefore;
-      context.metrics->standbyAfter = standbyAfter;
+    } else if (trimmed > 0) {
+      text += "（低优先级待机缓存未回收：" + (purgeError.empty() ? "未知原因" : purgeError) + "）";
     }
   } else if (!context.admin) {
     text += "（管理员权限下可进一步回收待机缓存）";
   }
 
   *message = text;
-  return failed == 0 ? "done" : "partial";
+  return status;
 }
 
 std::string emptySystemWorkingSets(const CleanContext&, std::string* message) {
