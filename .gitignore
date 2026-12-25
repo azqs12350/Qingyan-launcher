@@ -94,3 +94,7 @@ package/payload.zip
 # ========== 完整便携版打包暂存 ==========
 package/stage-full/
 package/*.log
+
+# ========== 设计素材 / 旧版参考源码包（体积大，仅本地保留，不入库） ==========
+assets/icons-design/
+video/清砚视频下载器_源码包*
