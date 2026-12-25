@@ -156,7 +156,8 @@ std::wstring withLongPath(const std::wstring& raw) {
 #endif
 
 struct WalkStats {
-  int skippedDirs = 0;  // 没进/进不去的目录：重解析点、系统目录、无权限
+  int skippedDirs = 0;   // 没进/进不去的目录：重解析点、系统目录、无权限
+  int skippedLinks = 0;  // 被跳过的重解析点条目：符号链接 / junction / 云端占位文件
   int visitedDirs = 0;
 };
 
@@ -197,10 +198,13 @@ bool fillFromFind(const std::wstring& path, const WIN32_FIND_DATAW& data, FileRe
 struct WalkCallbacks {
   std::function<void(const std::wstring&)> onDir;
   std::function<void(const std::wstring&, const WIN32_FIND_DATAW&)> onFile;
+  // 这个目录里存在没被枚举到的东西（打不开、被跳过的链接/云文件/系统目录）。
+  // 「空文件夹」判断必须据此把该目录及其所有祖先排除，否则会把仍有内容的目录当成空目录删掉
+  std::function<void(const std::wstring&)> onDirIncomplete;
 };
 
-// 显式栈遍历：不跟随重解析点（junction / 符号链接）——跟随的话同一份文件会以两条路径出现，
-// 顺着链接绕圈还会扫出成百上千条幽灵记录，删「副本」时可能把保留那份一起删掉。
+// 显式栈遍历：不跟随重解析点（junction / 符号链接 / 云盘占位文件）——跟随的话同一份文件会以两条路径出现，
+// 顺着链接绕圈还会扫出成百上千条幽灵记录，删「副本」时可能把保留那份一起删掉；读取云占位文件还会触发下载。
 // 单个目录枚举失败只跳过它自己，不中断整棵树。
 void walkTree(const std::wstring& root, bool recursive, std::atomic<bool>* cancel,
               const WalkCallbacks& callbacks, WalkStats* stats) {
@@ -217,6 +221,7 @@ void walkTree(const std::wstring& root, bool recursive, std::atomic<bool>* cance
                                      FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (handle == INVALID_HANDLE_VALUE) {
       ++stats->skippedDirs;
+      if (callbacks.onDirIncomplete) callbacks.onDirIncomplete(dir);
       continue;
     }
     do {
@@ -225,11 +230,20 @@ void walkTree(const std::wstring& root, bool recursive, std::atomic<bool>* cance
            (data.cFileName[1] == L'.' && data.cFileName[2] == 0))) {
         continue;
       }
-      if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+      if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        // 符号链接 / junction / 云端占位文件：内容未知或读它就会触发下载，统一跳过并标记目录不完整
+        ++stats->skippedLinks;
+        if (callbacks.onDirIncomplete) callbacks.onDirIncomplete(dir);
+        continue;
+      }
       std::wstring full = dir + L"\\" + data.cFileName;
       if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-        // 系统目录（Windows / $RECYCLE.BIN / System Volume Information）默认不深入
+        // 系统目录（Windows / $RECYCLE.BIN / System Volume Information）默认不深入，
+        // 但里面可能有内容，父目录不能因此被当成空目录
         if (recursive && !(data.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM)) stack.push_back(full);
+        if (recursive && (data.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) && callbacks.onDirIncomplete) {
+          callbacks.onDirIncomplete(dir);
+        }
         continue;
       }
       if (callbacks.onFile) callbacks.onFile(full, data);
@@ -271,24 +285,50 @@ void enumerateFiles(const std::vector<std::wstring>& dirs, bool recursive,
              out->end());
 }
 
-struct UnionFind {
-  std::vector<int> parent;
-  explicit UnionFind(size_t count) : parent(count) {
-    for (size_t i = 0; i < count; ++i) parent[i] = static_cast<int>(i);
-  }
-  int find(int value) {
-    while (parent[value] != value) {
-      parent[value] = parent[parent[value]];
-      value = parent[value];
-    }
-    return value;
-  }
-  void unite(int a, int b) {
-    int rootA = find(a);
-    int rootB = find(b);
-    if (rootA != rootB) parent[rootB] = rootA;
-  }
-};
+// 用户的目录输入可能是相对路径、".."、正斜杠或带引号：统一整理成规范化的绝对路径，
+// 否则 withLongPath 拼出来的 \\?\photos 这类非法长路径会让扫描静默扫出 0 个文件
+std::wstring normalizeDirInput(const std::wstring& raw) {
+  std::wstring path = raw;
+  std::replace(path.begin(), path.end(), L'/', L'\\');
+  while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+  if (path.size() == 2 && path[1] == L':') path.push_back(L'\\');
+  if (path.empty()) return path;
+  DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+  if (needed == 0) return path;
+  std::vector<wchar_t> buffer(static_cast<size_t>(needed) + 1, L'\0');
+  DWORD length = GetFullPathNameW(path.c_str(), static_cast<DWORD>(buffer.size()), buffer.data(),
+                                  nullptr);
+  if (length == 0 || length >= buffer.size()) return path;
+  std::wstring result(buffer.data(), length);
+  while (result.size() > 3 && result.back() == L'\\') result.pop_back();
+  if (result.size() == 2 && result[1] == L':') result.push_back(L'\\');
+  return result;
+}
+
+// 删除前复核：目录整棵子树里没有任何文件、没有被跳过的链接/云文件/系统目录、也没有打不开的目录，
+// 才允许当作空文件夹删除。防止两种情况：
+//  1) 扫描之后、删除之前目录里又写进了文件；
+//  2) 目录里本来就有枚举不到的内容（无权限子目录、junction、OneDrive 在线占位文件、SYSTEM 子目录），
+//     回收站模式下 IFileOperation 会把它们连目录一起整棵移走。
+bool folderProvablyEmpty(const std::wstring& root) {
+  WalkStats stats;
+  WalkCallbacks callbacks;
+  bool hasEntry = false;
+  bool unknown = false;
+  // 一旦发现文件或无法确认的内容就通过 cancel 标志让遍历尽快收手：
+  // 万一误传进来一个很大的非空目录，不必把整棵子树跑完才能给出结论
+  std::atomic<bool> stop{false};
+  callbacks.onFile = [&](const std::wstring&, const WIN32_FIND_DATAW&) {
+    hasEntry = true;
+    stop = true;
+  };
+  callbacks.onDirIncomplete = [&](const std::wstring&) {
+    unknown = true;
+    stop = true;
+  };
+  walkTree(root, true, &stop, callbacks, &stats);
+  return !hasEntry && !unknown;
+}
 
 Json entryJson(const FileRec& rec) {
   Json item = Json::object();
@@ -465,9 +505,14 @@ class HashCache {
     reader.pos = 4;
     if (reader.take<uint16_t>() != kCacheVersion) return;
     uint32_t count = reader.take<uint32_t>();
-    if (!reader.ok || count > 2000000u) return;
+    if (!reader.ok) return;
+    // 条目数上限只是防御损坏的计数：超量或中途损坏都保留已经完整解析出来的前缀条目，
+    // 并标脏让这次扫描结束时重写成一份干净的文件（每条都是校验完整后才插入的，半截数据不会进来）
+    uint32_t limit = count > 2000000u ? 2000000u : count;
+    if (count > 2000000u) dirty_ = true;
+    bool damaged = false;
 
-    for (uint32_t i = 0; i < count && reader.ok; ++i) {
+    for (uint32_t i = 0; i < limit && reader.ok; ++i) {
       uint8_t kind = reader.take<uint8_t>();
       uint32_t pathLength = reader.take<uint32_t>();
       if (pathLength > 32768u) {
@@ -504,8 +549,8 @@ class HashCache {
       if (!reader.ok) break;
       entries_[cacheKey(static_cast<char>(kind), qy::toWide(pathBytes))] = std::move(entry);
     }
-    // 解析到一半损坏时整份丢弃，避免把半截数据当成可信指纹
-    if (!reader.ok) entries_.clear();
+    if (!reader.ok) damaged = true;
+    if (damaged) dirty_ = true;
   }
 
   const CacheEntry* find(const std::wstring& path, char kind, uint64_t size,
@@ -517,7 +562,11 @@ class HashCache {
   }
 
   void put(const std::wstring& path, char kind, const CacheEntry& entry) {
-    entries_[cacheKey(kind, path)] = entry;
+    std::wstring key = cacheKey(kind, path);
+    auto it = entries_.find(key);
+    // 内容没变的条目不算脏：否则每次扫描都会把整份缓存重写一遍
+    if (it != entries_.end() && sameEntry(it->second, entry)) return;
+    entries_[key] = entry;
     dirty_ = true;
   }
 
@@ -588,6 +637,12 @@ class HashCache {
   }
 
  private:
+  static bool sameEntry(const CacheEntry& left, const CacheEntry& right) {
+    return left.size == right.size && left.mtime == right.mtime && left.width == right.width &&
+           left.height == right.height && left.duration == right.duration && left.fps == right.fps &&
+           left.hashes == right.hashes && left.md5 == right.md5 && left.sample == right.sample;
+  }
+
   std::wstring path_;
   bool dirty_ = false;
   std::map<std::wstring, CacheEntry> entries_;
@@ -609,21 +664,47 @@ int imageDistance(const FileRec& left, const FileRec& right) {
 }
 
 // 单向平均最小帧距离。required 用来做严格上界提前退出：
-// 剩余帧即使全部 0 距离也拉不回门槛，直接判为不相似（不会产生漏检）
+// 剩余帧即使全部 0 距离也拉不回门槛，直接判为不相似（不会产生漏检）。
+// closeFrames 统计有多少帧在对方帧里找到了距离 ≤ required 的近邻，供二次校验用。
 double averageMinDistance(const std::vector<uint64_t>& from, const std::vector<uint64_t>& to,
-                          double required) {
-  if (from.empty()) return 64.0;
+                          double required, int* closeFrames) {
+  if (from.empty()) {
+    if (closeFrames) *closeFrames = 0;
+    return 64.0;
+  }
   double sum = 0;
+  int close = 0;
   for (size_t i = 0; i < from.size(); ++i) {
     int minimum = 64;
     for (uint64_t other : to) {
       int distance = hamming64(from[i], other);
       if (distance < minimum) minimum = distance;
     }
+    if (static_cast<double>(minimum) <= required) ++close;
     sum += minimum;
-    if (sum > required * static_cast<double>(from.size())) return 64.0;
+    if (sum > required * static_cast<double>(from.size())) {
+      if (closeFrames) *closeFrames = close;
+      return 64.0;
+    }
   }
+  if (closeFrames) *closeFrames = close;
   return sum / static_cast<double>(from.size());
+}
+
+// 视频二次校验：平均最小帧距离达标后，还要求取平均距离更小的那一侧里
+// 至少一半的帧都能在对方找到够近的帧，避免个别静止/黑屏帧把平均值硬拉下来造成误判
+bool videoPairSimilar(const FileRec& left, const FileRec& right, double required) {
+  int closeAB = 0;
+  int closeBA = 0;
+  double ab = averageMinDistance(left.hashes, right.hashes, required, &closeAB);
+  double ba = averageMinDistance(right.hashes, left.hashes, required, &closeBA);
+  double distance = std::min(ab, ba);
+  if (distance > required) return false;
+  const bool useAB = ab <= ba;
+  const int close = useAB ? closeAB : closeBA;
+  const size_t total = useAB ? left.hashes.size() : right.hashes.size();
+  if (total == 0) return false;
+  return static_cast<size_t>(close) * 2 >= total;
 }
 
 // 时长差超过 10%+1 秒、或宽高比差超过 15% 的视频几乎不可能互为副本，先排掉省掉 25 次汉明
@@ -680,6 +761,27 @@ FileIdentity fileIdentity(const std::wstring& path) {
 bool samePhysicalFile(const FileIdentity& left, const FileIdentity& right) {
   return left.ok && right.ok && left.volume == right.volume && left.indexHigh == right.indexHigh &&
          left.indexLow == right.indexLow;
+}
+
+// 解析到最终路径（把 junction / 8.3 短名 / subst 盘符等别名解开）。
+// 和卷序列号+文件索引不同：同一份数据真正的硬链接最终路径不同，而「同一路径的另一种写法」最终路径相同——
+// 后者删掉任意一条都会删掉唯一那份文件，绝不能当成重复副本建议删除。
+std::wstring finalPathOf(const std::wstring& path) {
+  const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  HANDLE handle = CreateFileW(withLongPath(path).c_str(), FILE_READ_ATTRIBUTES, share, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  // 权限受限时退回 0 访问权限再试一次（查最终路径只需要能打开句柄，不需要读数据）
+  if (handle == INVALID_HANDLE_VALUE) {
+    handle = CreateFileW(withLongPath(path).c_str(), 0, share, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  }
+  if (handle == INVALID_HANDLE_VALUE) return std::wstring();
+  std::vector<wchar_t> buffer(1024, L'\0');
+  DWORD length = GetFinalPathNameByHandleW(handle, buffer.data(),
+                                           static_cast<DWORD>(buffer.size()), FILE_NAME_NORMALIZED);
+  CloseHandle(handle);
+  if (length == 0 || length >= buffer.size()) return std::wstring();
+  return std::wstring(buffer.data(), length);
 }
 
 /* --------------------------------------------------------- 解码并发闸门 */
@@ -754,7 +856,11 @@ RecycleOutcome moveToRecycleBin(const std::vector<std::wstring>& paths) {
 }
 
 bool pathStillExists(const std::wstring& path) {
-  return GetFileAttributesW(withLongPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+  if (GetFileAttributesW(withLongPath(path).c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+  // 只有明确「找不到」才算已删除；无权限等其它错误说明路径还在，按失败上报而不是谎报已删
+  DWORD error = GetLastError();
+  return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND &&
+         error != ERROR_INVALID_NAME && error != ERROR_INVALID_DRIVE;
 }
 
 // 直接删除单个文件/空目录（走长路径形式），失败时把原因写进 message
@@ -910,18 +1016,23 @@ Json Engine::fileInfo(const std::wstring& path) {
 
 Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&)>& progress,
                   std::atomic<bool>* cancel) {
-  const std::string mode = args.strAt("mode", "image");
+  std::string mode = args.strAt("mode", "image");
+  if (mode != "image" && mode != "video" && mode != "file" && mode != "empty_folder") mode = "file";
   const bool recursive = args.boolAt("recursive", config_->current().recursive);
   Config config = config_->current();
-  const int threshold =
-      static_cast<int>(args.numAt("threshold", config.imageThreshold));
-  const int videoThreshold =
-      static_cast<int>(args.numAt("videoThreshold", config.videoThreshold));
+  // 入口再钳一次：图片阈值的分段索引只在 0-15 时保证不漏检，视频阈值上限 10，不能只靠前端滑块
+  const int threshold = std::max(
+      0, std::min(15, static_cast<int>(args.numAt("threshold", config.imageThreshold))));
+  const int videoThreshold = std::max(
+      0, std::min(10, static_cast<int>(args.numAt("videoThreshold", config.videoThreshold))));
 
   std::vector<std::wstring> dirs;
   if (const Json* list = args.find("dirs"); list && list->isArray()) {
     for (const Json& item : list->items()) {
-      if (item.isString() && !item.str().empty()) dirs.push_back(qy::toWide(item.str()));
+      if (item.isString() && !item.str().empty()) {
+        std::wstring dir = normalizeDirInput(qy::toWide(item.str()));
+        if (!dir.empty()) dirs.push_back(dir);
+      }
     }
   }
 
@@ -964,6 +1075,7 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
       // 所以要按“自底向上”推算——目录没有文件、且它的子目录都算空，它才算空。
       std::vector<std::wstring> allDirs;
       std::map<std::wstring, bool> hasFile;
+      std::set<std::wstring> incomplete;  // 打不开 / 含被跳过的链接、云文件、系统目录的目录
       WalkCallbacks callbacks;
       callbacks.onDir = [&](const std::wstring& path) {
         allDirs.push_back(path);
@@ -976,6 +1088,7 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
       callbacks.onFile = [&](const std::wstring& path, const WIN32_FIND_DATAW&) {
         hasFile[qy::parentDir(path)] = true;
       };
+      callbacks.onDirIncomplete = [&](const std::wstring& path) { incomplete.insert(path); };
       // 判断“是否为空”必须看整棵子树，所以递归扫描；列出来时再按用户是否勾选递归过滤
       walkTree(dir, true, cancel, callbacks, &walkStats);
 
@@ -990,7 +1103,8 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
       });
       std::map<std::wstring, bool> isEmpty;
       for (const auto& path : allDirs) {
-        bool empty = !hasFile[path];
+        // 目录本身打不开，或者里面有被跳过的链接/云文件/系统目录：内容未知，不能证明为空
+        bool empty = !hasFile[path] && incomplete.count(path) == 0;
         if (empty) {
           for (const auto& child : children[path]) {
             if (!isEmpty[child]) {
@@ -1025,9 +1139,11 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
       dirsText += qy::toUtf8(dir);
     }
 
+    const bool folderCancelled = cancel && cancel->load();
     std::string entry = "\n" + std::string(60, '=') + "\n扫描时间: " + localStamp() + "\n" +
                         "扫描类型: 空文件夹\n扫描目录: " + dirsText + "\n空文件夹数量: " +
                         std::to_string(folders.size()) + "\n";
+    if (folderCancelled) entry += "（扫描已被用户取消，结果不完整）\n";
     if (folders.empty()) {
       entry += "\n未发现空文件夹\n";
     } else {
@@ -1041,8 +1157,11 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
     appendLogEntry(entry);
 
     result.set("folders", list);
+    result.set("cancelled", folderCancelled);
+    result.set("skippedLinks", walkStats.skippedLinks);
     result.set("totalFiles", static_cast<int>(folders.size()));
-    report(1.0, "发现 " + std::to_string(folders.size()) + " 个空文件夹");
+    report(1.0, folderCancelled ? "已取消扫描（结果不完整）"
+                                : "发现 " + std::to_string(folders.size()) + " 个空文件夹");
     return result;
   }
 
@@ -1063,7 +1182,8 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
 
   std::vector<FileRec> records;
   WalkStats walkStats;
-  const int minSize = static_cast<int>(args.numAt("minSize", config.minFileSize));
+  const int minSize =
+      std::max(0, static_cast<int>(args.numAt("minSize", config.minFileSize)));
   enumerateFiles(dirs, recursive, allowed, excluded, cancel, &records, &walkStats);
   if (minSize > 0) {
     records.erase(std::remove_if(records.begin(), records.end(),
@@ -1073,10 +1193,12 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
                   records.end());
   }
   result.set("skippedDirs", walkStats.skippedDirs);
+  result.set("skippedLinks", walkStats.skippedLinks);
   if (records.empty()) {
     result.set("groups", Json::array());
     result.set("totalFiles", 0);
     result.set("skipped", 0);
+    result.set("cancelled", cancel && cancel->load());
     report(1.0, "没有找到可扫描的文件");
     return result;
   }
@@ -1209,13 +1331,18 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
       // 与图片/视频模式保持一致：保留创建时间最早的那份
       int keep = representativeIndex(group.second, records);
       FileIdentity keepIdentity = fileIdentity(records[keep].path);
-      Json item = Json::object();
-      item.set("keep", entryJson(records[keep]));
+      std::wstring keepFinal = finalPathOf(records[keep].path);
       Json dups = Json::array();
       double reclaim = 0;
       for (int index : group.second) {
         if (index == keep) continue;
         bool hardlink = samePhysicalFile(keepIdentity, fileIdentity(records[index].path));
+        if (hardlink) {
+          // 最终路径相同 = 同一目录项的另一条写法（junction / 8.3 短名 / subst 盘符）；
+          // 删任意一条都会删掉唯一那份文件，既不是副本也不是真硬链接，直接忽略
+          std::wstring dupFinal = finalPathOf(records[index].path);
+          if (!keepFinal.empty() && _wcsicmp(keepFinal.c_str(), dupFinal.c_str()) == 0) continue;
+        }
         Json dup = entryJson(records[index]);
         if (hardlink) {
           dup.set("hardlink", true);
@@ -1225,6 +1352,10 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
         }
         dups.push(dup);
       }
+      // 过滤完别名后一个副本都不剩：这一组只是同一文件的两种写法，不算重复
+      if (dups.items().empty()) continue;
+      Json item = Json::object();
+      item.set("keep", entryJson(records[keep]));
       item.set("dups", dups);
       item.set("reclaim", reclaim);
       groups.push_back(item);
@@ -1258,10 +1389,12 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
     }
     int duplicateCount = 0;
     for (const auto& group : groups) duplicateCount += static_cast<int>(group.find("dups")->items().size());
+    const bool fileCancelled = cancel && cancel->load();
     std::string entry = "\n" + std::string(60, '=') + "\n扫描时间: " + localStamp() +
             "\n扫描类型: 文件\n扫描目录: " + dirsText + "\n总文件数: " + std::to_string(total) +
             "\n重复组数: " + std::to_string(groups.size()) + "\n重复文件数: " +
             std::to_string(duplicateCount) + "\n可释放空间: " + formatSize(totalSize) + "\n";
+    if (fileCancelled) entry += "（扫描已被用户取消，结果不完整）\n";
     if (groups.empty()) {
       entry += "\n未发现重复文件\n";
     } else {
@@ -1290,10 +1423,13 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
     result.set("totalFiles", total);
     result.set("skipped", unreadable);
     result.set("hardlinkDups", hardlinkDups);
-    report(1.0, "发现 " + std::to_string(groups.size()) + " 组重复文件" +
-                    (hardlinkDups > 0 ? "（其中 " + std::to_string(hardlinkDups) +
-                                            " 个是同一文件的硬链接，删除不释放空间）"
-                                      : ""));
+    result.set("cancelled", fileCancelled);
+    report(1.0, fileCancelled
+                    ? "已取消扫描（结果不完整）"
+                    : "发现 " + std::to_string(groups.size()) + " 组重复文件" +
+                          (hardlinkDups > 0 ? "（其中 " + std::to_string(hardlinkDups) +
+                                                  " 个是同一文件的硬链接，删除不释放空间）"
+                                            : ""));
     return result;
   }
 
@@ -1394,11 +1530,24 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
     if (records[i].hashed) valid.push_back(static_cast<int>(i));
   }
 
-  UnionFind unionFind(records.size());
+  // 聚类规则：先按「指纹完全相同」聚成初始簇（簇代表取创建时间最早的那份），再做相似比较。
+  // 相似比较只允许挂到已有簇的「代表」上——每个副本都必须和保留项本身足够接近，
+  // 避免 A≈B、B≈C 就把与 A 并不相似的 C 链进同一组（单链接链式合并）。
+  auto createdOrder = [&records](int left, int right) {
+    const FileRec& a = records[left];
+    const FileRec& b = records[right];
+    uint64_t ta = a.createdTicks ? a.createdTicks : UINT64_MAX;
+    uint64_t tb = b.createdTicks ? b.createdTicks : UINT64_MAX;
+    if (ta != tb) return ta < tb;
+    return a.path < b.path;
+  };
 
-  // 先把「指纹完全相同」的文件直接聚组，只留一个代表参与后续比较。
+  std::vector<int> rootOf(records.size(), -1);           // 簇代表 → 所属簇的最终代表
+  std::map<int, std::vector<int>> members;               // 簇代表 → 簇内全部记录（含代表自己）
+  std::vector<int> reps;                                 // 所有簇代表，按创建时间升序
+
+  // 先把「指纹完全相同」的文件直接聚成一个簇，只留最早创建的那份当代表参与后续比较。
   // 否则 N 张完全相同的图会白跑 N*(N-1)/2 次距离计算，聚类结果不变。
-  std::vector<int> unique;
   {
     std::map<uint64_t, std::vector<int>> exactSingle;
     std::map<std::string, std::vector<int>> exactMulti;
@@ -1416,90 +1565,118 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
         exactMulti[signature].push_back(index);
       }
     }
-    auto finishBucket = [&](const std::vector<int>& bucket) {
-      for (size_t i = 1; i < bucket.size(); ++i) unionFind.unite(bucket.front(), bucket[i]);
-      unique.push_back(bucket.front());
+    auto finishBucket = [&](std::vector<int>& bucket) {
+      std::sort(bucket.begin(), bucket.end(), createdOrder);
+      int rep = bucket.front();
+      rootOf[rep] = rep;
+      members[rep] = bucket;
+      reps.push_back(rep);
     };
     for (auto& bucket : exactSingle) finishBucket(bucket.second);
     for (auto& bucket : exactMulti) finishBucket(bucket.second);
+    std::sort(reps.begin(), reps.end(), createdOrder);
   }
 
-  int pairs = 0;
   if (imageMode) {
     // 阈值 0 时只认指纹全等，上面已经聚完，无需再比
-    if (threshold > 0 && unique.size() > 1) {
+    if (threshold > 0 && reps.size() > 1) {
+      // 只把簇代表放进索引：候选返回的是代表，再按创建时间顺序决定挂到哪个簇
       SegmentIndex index;
-      for (int id : unique) index.add(id, records[id].hashes);
+      for (int id : reps) index.add(id, records[id].hashes);
 
       std::vector<uint32_t> marks(records.size(), 0);
       std::vector<int> candidates;
       uint32_t stamp = 0;
-      size_t totalUnique = unique.size();
+      const size_t totalReps = reps.size();
       size_t examined = 0;
-      for (int indexA : unique) {
+      for (size_t ai = 0; ai < reps.size(); ++ai) {
         if (cancel && cancel->load()) break;
-        candidates.clear();
+        int indexA = reps[ai];
         ++stamp;
+        candidates.clear();
         for (uint64_t hash : records[indexA].hashes) {
           index.collect(hash, &candidates, &marks, stamp);
         }
+        // 只与创建时间更早（排在前面）的代表比较：簇代表因此始终是最早创建的那份，与旧版保留规则一致
+        int attachTo = -1;
         for (int indexB : candidates) {
           if (indexB == indexA) continue;
-          if (imageDistance(records[indexA], records[indexB]) <= threshold) {
-            unionFind.unite(indexA, indexB);
-          }
+          if (createdOrder(indexA, indexB)) continue;  // B 比 A 晚，不能当保留项
+          int root = rootOf[indexB];
+          if (root < 0 || root == indexA || members[root].empty()) continue;
+          if (attachTo >= 0 && !createdOrder(root, attachTo)) continue;  // 已有更早的候选
+          if (imageDistance(records[indexA], records[root]) <= threshold) attachTo = root;
         }
-        ++pairs;
+        if (attachTo >= 0) {
+          rootOf[indexA] = attachTo;
+          auto& target = members[attachTo];
+          auto& source = members[indexA];
+          target.insert(target.end(), source.begin(), source.end());
+          std::vector<int>().swap(source);
+        }
         ++examined;
         if (examined % 1024 == 0) {
-          double value = hashWeight + (1.0 - hashWeight - 0.05) * examined / totalUnique;
+          double value = hashWeight + (1.0 - hashWeight - 0.05) * examined / totalReps;
           report(value, "正在比较图片: " + std::to_string(examined) + "/" +
-                            std::to_string(totalUnique));
+                            std::to_string(totalReps));
         }
       }
     }
   } else {
-    // 视频没有可用的分段剪枝（平均帧距离门槛太大），改用时长/比例预筛
-    const double required = videoThreshold * 6.4;  // 0-10 映射到 0-64 位的平均帧距离
-    size_t totalPairs = unique.size() * (unique.size() - 1) / 2;
-    for (size_t a = 0; a < unique.size(); ++a) {
+    // 视频没有可用的分段剪枝（平均帧距离门槛太大），改用时长/比例预筛。
+    // 0-10 的滑块映射到平均帧距离（位），并封顶 26：距离上限是 63，
+    // 不封顶的话阈值拉满时 required 会 ≥ 64，任何通过属性预筛的视频都会被判成重复。
+    const double required = std::min(static_cast<double>(videoThreshold) * 6.4, 26.0);
+    const size_t totalPairs = reps.size() > 1 ? reps.size() * (reps.size() - 1) / 2 : 1;
+    size_t examined = 0;
+    // 只让簇代表两两比较：代表按创建时间升序，A 只会挂到更早的代表上
+    for (size_t a = 1; a < reps.size(); ++a) {
       if (cancel && cancel->load()) break;
-      FileRec& left = records[unique[a]];
-      for (size_t b = a + 1; b < unique.size(); ++b) {
-        FileRec& right = records[unique[b]];
-        if (!videoAttributesCompatible(left, right)) continue;
-        // 双向取更宽松的一侧，保证 A→B 与 B→A 结果一致
-        double distance = std::min(averageMinDistance(left.hashes, right.hashes, required),
-                                   averageMinDistance(right.hashes, left.hashes, required));
-        if (distance <= required) unionFind.unite(unique[a], unique[b]);
-        ++pairs;
-        if (totalPairs && (pairs & 0xFFF) == 0) {
-          // 内层比较也要响应取消，否则大集合下点取消会一直卡到循环跑完
+      int indexA = reps[a];
+      for (size_t b = 0; b < a; ++b) {
+        ++examined;
+        if ((examined & 0x3FF) == 0) {
+          // 响应取消，否则大集合下点取消会一直卡到循环跑完
           if (cancel && cancel->load()) break;
-          double value = hashWeight + (1.0 - hashWeight - 0.05) * pairs / totalPairs;
-          report(value, "正在比较视频: " + std::to_string(pairs) + "/" +
+          double value = hashWeight + (1.0 - hashWeight - 0.05) * examined / totalPairs;
+          report(value, "正在比较视频: " + std::to_string(examined) + "/" +
                             std::to_string(totalPairs));
         }
+        int indexB = reps[b];
+        if (rootOf[indexB] != indexB) continue;  // 已经不是簇代表（已并入更早的簇）
+        const FileRec& left = records[indexA];
+        const FileRec& right = records[indexB];
+        if (!videoAttributesCompatible(left, right)) continue;
+        if (!videoPairSimilar(left, right, required)) continue;
+        rootOf[indexA] = indexB;
+        auto& target = members[indexB];
+        auto& source = members[indexA];
+        target.insert(target.end(), source.begin(), source.end());
+        std::vector<int>().swap(source);
+        break;
       }
     }
   }
 
-  std::map<int, std::vector<int>> buckets;
-  for (int index : valid) buckets[unionFind.find(index)].push_back(index);
-
   std::vector<Json> groups;
   int hardlinkDups = 0;
-  for (auto& bucket : buckets) {
+  for (auto& bucket : members) {
     if (bucket.second.size() < 2) continue;
-    int keep = representativeIndex(bucket.second, records);
+    // 簇代表就是最早创建的那份，直接当保留项
+    int keep = bucket.first;
     FileIdentity keepIdentity = fileIdentity(records[keep].path);
-    Json item = Json::object();
-    item.set("keep", entryJson(records[keep]));
+    std::wstring keepFinal = finalPathOf(records[keep].path);
     Json dups = Json::array();
     double reclaim = 0;
     for (int index : bucket.second) {
       if (index == keep) continue;
       bool hardlink = samePhysicalFile(keepIdentity, fileIdentity(records[index].path));
+      if (hardlink) {
+        // 最终路径相同 = 同一目录项的另一条写法（junction / 8.3 短名 / subst 盘符），
+        // 删任意一条都会删掉唯一那份文件，直接忽略
+        std::wstring dupFinal = finalPathOf(records[index].path);
+        if (!keepFinal.empty() && _wcsicmp(keepFinal.c_str(), dupFinal.c_str()) == 0) continue;
+      }
       Json dup = entryJson(records[index]);
       if (hardlink) {
         dup.set("hardlink", true);
@@ -1509,6 +1686,9 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
       }
       dups.push(dup);
     }
+    if (dups.items().empty()) continue;  // 只剩别名：实际只有一份文件，不算重复组
+    Json item = Json::object();
+    item.set("keep", entryJson(records[keep]));
     item.set("dups", dups);
     item.set("reclaim", reclaim);
     groups.push_back(item);
@@ -1529,11 +1709,13 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
   int duplicateCount = 0;
   for (const auto& group : groups) duplicateCount += static_cast<int>(group.find("dups")->items().size());
 
+  const bool mediaCancelled = cancel && cancel->load();
   std::string entry = "\n" + std::string(60, '=') + "\n扫描时间: " + localStamp() +
                       "\n扫描类型: " + typeText + "\n扫描目录: " + dirsText + "\n总文件数: " +
                       std::to_string(total) + "\n重复组数: " + std::to_string(groups.size()) +
                       "\n重复文件数: " + std::to_string(duplicateCount) + "\n可释放空间: " +
                       formatSize(totalSize) + "\n";
+  if (mediaCancelled) entry += "（扫描已被用户取消，结果不完整）\n";
   if (groups.empty()) {
     entry += "\n未发现重复文件\n";
   } else {
@@ -1559,12 +1741,155 @@ Json Engine::scan(const Json& args, const std::function<void(const ScanProgress&
   result.set("totalFiles", total);
   result.set("skipped", static_cast<int>(records.size() - valid.size()));
   result.set("hardlinkDups", hardlinkDups);
-  report(1.0, "发现 " + std::to_string(groups.size()) + " 组重复" + typeText + "，共 " +
-                  std::to_string(duplicateCount) + " 个重复文件");
+  result.set("cancelled", mediaCancelled);
+  report(1.0, mediaCancelled
+                  ? "已取消扫描（结果不完整）"
+                  : "发现 " + std::to_string(groups.size()) + " 组重复" + typeText + "，共 " +
+                        std::to_string(duplicateCount) + " 个重复文件");
   return result;
 }
 
 /* ------------------------------------------------------------------ 删除 */
+
+namespace {
+std::wstring volumeRootOf(const std::wstring& path) {
+  wchar_t root[MAX_PATH] = {0};
+  if (GetVolumePathNameW(path.c_str(), root, MAX_PATH)) return root;
+  if (path.size() >= 3 && path[1] == L':') return path.substr(0, 3);
+  return std::wstring();
+}
+
+// 注册表里该卷的回收站设置：NukeOnDelete=1 表示这个磁盘不使用回收站（删除即永久），
+// MaxCapacity 是回收站容量上限（单位 MB）。没配置时退回 Windows 默认：卷容量的 5%
+std::wstring volumeGuidKey(const std::wstring& volumeRoot) {
+  wchar_t buffer[128] = {0};
+  if (!GetVolumeNameForVolumeMountPointW(volumeRoot.c_str(), buffer, 128)) return std::wstring();
+  std::wstring text = buffer;
+  while (!text.empty() && text.back() == L'\\') text.pop_back();
+  size_t pos = text.rfind(L"Volume{");
+  if (pos == std::wstring::npos) return std::wstring();
+  return text.substr(pos + 6);  // 从 '{' 开始：注册表键名是 Volume\{GUID}，不带 "Volume" 字样
+}
+
+bool readRecycleDword(const std::wstring& subKey, const wchar_t* name, DWORD* value) {
+  DWORD data = 0;
+  DWORD size = sizeof(data);
+  DWORD type = 0;
+  LONG result = RegGetValueW(HKEY_CURRENT_USER, subKey.c_str(), name, RRF_RT_REG_DWORD, &type,
+                             &data, &size);
+  if (result != ERROR_SUCCESS) return false;
+  if (value) *value = data;
+  return true;
+}
+
+struct RecycleSettings {
+  bool nukeOnDelete = false;  // 该磁盘禁用回收站：删除直接永久
+  double quotaBytes = 0;      // 该卷回收站容量上限（字节），0 表示未知
+};
+
+RecycleSettings queryRecycleSettings(const std::wstring& volumeRoot) {
+  RecycleSettings settings;
+  if (volumeRoot.empty()) return settings;
+  const std::wstring base = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket";
+
+  DWORD value = 0;
+  // 组策略：整个系统禁用回收站
+  if (readRecycleDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
+                       L"NoRecycleFiles", &value) && value != 0) {
+    settings.nukeOnDelete = true;
+  }
+  // 全局设置
+  if (readRecycleDword(base, L"NukeOnDelete", &value)) settings.nukeOnDelete = value != 0;
+
+  // 单卷设置优先
+  std::wstring guid = volumeGuidKey(volumeRoot);
+  if (!guid.empty()) {
+    std::wstring volumeKey = base + L"\\Volume\\" + guid;
+    if (readRecycleDword(volumeKey, L"NukeOnDelete", &value)) settings.nukeOnDelete = value != 0;
+    if (readRecycleDword(volumeKey, L"MaxCapacity", &value) && value > 0) {
+      settings.quotaBytes = static_cast<double>(value) * 1024.0 * 1024.0;
+    }
+  }
+  return settings;
+}
+
+// 回收站配额兜底估算：每卷默认是卷总容量的 5%（注册表没有配置 MaxCapacity 时用）
+double recycleQuotaBytes(const std::wstring& volumeRoot) {
+  ULARGE_INTEGER total{}, freeBytes{}, available{};
+  if (volumeRoot.empty() ||
+      !GetDiskFreeSpaceExW(volumeRoot.c_str(), &available, &total, &freeBytes)) {
+    return 0;
+  }
+  return static_cast<double>(total.QuadPart) / 20.0;
+}
+}  // namespace
+
+// 删除前预检：告诉界面哪些条目就算开着「删除到回收站」也进不了回收站（或被系统静默永久删除），
+// 让用户在确认框里明确知情。只做估算与提示，真正的删除仍由 deletePaths 执行。
+Json Engine::deletePlan(const std::vector<std::wstring>& paths, const std::wstring& kind) const {
+  const bool recycle = config_->current().useRecycleBin;
+  Json result = Json::object();
+  result.set("ok", true);
+  result.set("recycle", recycle);
+  Json permanent = Json::array();  // 确定无法进回收站，将永久删除
+  Json risky = Json::array();      // 很可能进不了回收站（非固定磁盘、超过回收站配额）
+  double totalSize = 0;
+  int count = 0;
+  for (const auto& path : paths) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    uint64_t size = 0;
+    if (GetFileAttributesExW(withLongPath(path).c_str(), GetFileExInfoStandard, &info)) {
+      if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+      }
+      ++count;
+      totalSize += static_cast<double>(size);
+    }
+    if (!recycle) continue;
+
+    auto pushRisk = [&path](Json& list, const char* reason, const std::string& text) {
+      Json item = Json::object();
+      item.set("path", qy::toUtf8(path));
+      item.set("name", qy::toUtf8(qy::fileName(path)));
+      item.set("reason", reason);
+      item.set("text", text);
+      list.push(item);
+    };
+
+    if (path.size() >= MAX_PATH - 12) {
+      pushRisk(permanent, "long_path", "路径超过 248 字符，无法进回收站，将永久删除");
+      continue;
+    }
+    std::wstring root = volumeRootOf(path);
+    UINT type = root.empty() ? DRIVE_NO_ROOT_DIR : GetDriveTypeW(root.c_str());
+    if (type != DRIVE_FIXED) {
+      std::string kindText = type == DRIVE_REMOTE ? "网络驱动器" : "可移动磁盘或虚拟盘";
+      pushRisk(risky, "non_fixed_drive",
+               "位于" + kindText + "，如果没有启用回收站将被直接永久删除");
+      continue;
+    }
+    // 查该卷真实配置：禁用回收站（NukeOnDelete）→ 必然直接永久删除；容量上限以注册表 MaxCapacity 为准，
+    // 没配置时退回卷容量 5% 的默认估算
+    RecycleSettings settings = queryRecycleSettings(root);
+    if (settings.nukeOnDelete) {
+      pushRisk(permanent, "nuke_on_delete", "所在磁盘已设置为不使用回收站，将直接永久删除");
+      continue;
+    }
+    if (size > 0 && kind != L"folder") {
+      double quota = settings.quotaBytes > 0 ? settings.quotaBytes : recycleQuotaBytes(root);
+      if (quota > 0 && static_cast<double>(size) > quota) {
+        pushRisk(risky, "oversize",
+                 "体积 " + formatSize(static_cast<double>(size)) + " 超过回收站容量（约 " +
+                     formatSize(quota) + "），会被直接永久删除");
+      }
+    }
+  }
+  result.set("count", count);
+  result.set("totalSize", totalSize);
+  result.set("permanent", permanent);
+  result.set("risky", risky);
+  return result;
+}
 
 Json Engine::deletePaths(const std::vector<std::wstring>& paths, const std::wstring& kind) {
   Json result = Json::object();
@@ -1582,6 +1907,24 @@ Json Engine::deletePaths(const std::vector<std::wstring>& paths, const std::wstr
     };
     return depth(left) > depth(right);
   });
+
+  // 文件夹删除前逐个复核：扫描到删除之间目录里可能新进了文件；或者目录里本来就有枚举不到的
+  // 内容（无权限子目录、junction、OneDrive 在线占位文件、SYSTEM 子目录）——
+  // 回收站模式下 IFileOperation 会把整棵目录连内容一起移走，这类目录必须拒绝删除
+  if (kind == L"folder") {
+    std::vector<std::wstring> verified;
+    for (const auto& path : ordered) {
+      WIN32_FILE_ATTRIBUTE_DATA info{};
+      if (GetFileAttributesExW(withLongPath(path).c_str(), GetFileExInfoStandard, &info) &&
+          (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !folderProvablyEmpty(path)) {
+        failedPaths.push_back(path);
+        failedDetails.emplace_back(path, "文件夹不为空或含有无法确认的内容，已跳过");
+        continue;
+      }
+      verified.push_back(path);
+    }
+    ordered.swap(verified);
+  }
 
   bool recycle = config_->current().useRecycleBin;
   std::vector<std::wstring> permanentPaths;  // 回收站模式下因路径过长降级为永久删除的条目
@@ -1655,7 +1998,7 @@ Json Engine::deletePaths(const std::vector<std::wstring>& paths, const std::wstr
                       std::to_string(deletedPaths.size()) + "\n";
   if (!permanentPaths.empty()) {
     entry += "其中 " + std::to_string(permanentPaths.size()) +
-             " 个路径超过 260 字符，无法进回收站，已改为永久删除:\n";
+             " 个路径超过 248 字符，无法进回收站，已改为永久删除:\n";
     for (const auto& path : permanentPaths) {
       entry += "  - " + qy::toUtf8(path) + "\n";
     }

@@ -71,6 +71,9 @@ class Engine {
   Json scan(const Json& args, const std::function<void(const ScanProgress&)>& progress,
             std::atomic<bool>* cancel);
 
+  // 删除前预检：统计哪些条目在回收站模式下也进不了回收站（路径过长、非固定磁盘、超过配额）
+  Json deletePlan(const std::vector<std::wstring>& paths, const std::wstring& kind) const;
+
   // paths + kind("file"|"folder")，逐个删除并写日志
   Json deletePaths(const std::vector<std::wstring>& paths, const std::wstring& kind);
   Json fileInfo(const std::wstring& path);

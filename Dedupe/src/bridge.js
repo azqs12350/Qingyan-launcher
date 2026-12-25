@@ -66,6 +66,7 @@
     scan: function (options) { return invoke('scan:start', options || {}); },
     cancelScan: function () { return invoke('scan:cancel', {}); },
     deletePaths: function (paths, kind) { return invoke('delete:paths', { paths: paths, kind: kind }); },
+    deletePlan: function (paths, kind) { return invoke('delete:plan', { paths: paths, kind: kind }); },
     fileInfo: function (path) { return invoke('file:info', { path: path }); },
     logRead: function () { return invoke('log:read'); },
     logClear: function () { return invoke('log:clear'); },

@@ -37,6 +37,12 @@ const UINT WM_APP_REPLY = WM_APP + 1;
 const UINT WM_APP_PROGRESS = WM_APP + 2;
 const UINT WM_APP_ATTACH_CHILD = WM_APP + 3;
 const UINT WM_APP_SHOW = WM_APP + 4;
+const UINT WM_APP_EVENT = WM_APP + 5;  // 后台线程 → UI 线程转发事件（事件名 + JSON）
+
+struct PostedEvent {
+  std::string name;
+  std::string json;
+};
 
 const int kMinWidth = 1000;
 const int kMinHeight = 600;
@@ -62,6 +68,8 @@ std::unique_ptr<dd::WebViewHost> g_view;
 std::atomic<bool> g_scanning{false};
 std::atomic<bool> g_cancelScan{false};
 std::thread g_scanThread;
+std::atomic<bool> g_childAttached{false};  // WebView2 子窗口已挂上子类化
+std::atomic<int> g_activeWorkers{0};       // 正在执行的删除/信息查询工作线程数（退出前要等它们收尾）
 
 /* ------------------------------------------------------------- 系统材质 */
 
@@ -105,6 +113,11 @@ void applyBackdrop(HWND window) {
   DWORD borderNone = 0xFFFFFFFEu;
   DwmSetWindowAttribute(window, 34, &borderNone, sizeof(borderNone));
 
+  // 把 DWM 玻璃框延伸满整个窗口：否则云母只在 WS_THICKFRAME 的 6~8px 边框带里绘制，
+  // 窗口四周会多出一圈灰蒙蒙的粗边，圆角也接不上（星页/内存清理同款修复）。
+  MARGINS glassFrame = {-1, -1, -1, -1};
+  DwmExtendFrameIntoClientArea(window, &glassFrame);
+
   HRESULT result = E_FAIL;
   if (systemBuild() >= 22000) {
     int backdrop = 2;  // DWMSBT_MAINWINDOW
@@ -133,7 +146,18 @@ void applyBackdrop(HWND window) {
 
 std::wstring formatGeometry(HWND window) {
   RECT rect{};
-  GetWindowRect(window, &rect);
+  if (IsZoomed(window)) {
+    // 最大化时存还原后的尺寸：否则下次启动会变成一个占满屏幕的普通窗口
+    WINDOWPLACEMENT placement{};
+    placement.length = sizeof(placement);
+    if (GetWindowPlacement(window, &placement)) {
+      rect = placement.rcNormalPosition;
+    } else {
+      GetWindowRect(window, &rect);
+    }
+  } else {
+    GetWindowRect(window, &rect);
+  }
   char buffer[64];
   std::snprintf(buffer, sizeof(buffer), "%dx%d+%d+%d", static_cast<int>(rect.right - rect.left),
                 static_cast<int>(rect.bottom - rect.top), static_cast<int>(rect.left),
@@ -243,6 +267,12 @@ void postResult(long long id, const qy::Json& result) {
   if (g_view) g_view->postReply(id, result);
 }
 
+// 任何线程都可以调用：WebView2 对象只能在 UI 线程访问，所以统一 PostMessage 回来再转发
+void postEventToUi(HWND window, const std::string& name, const qy::Json& payload) {
+  PostedEvent* event = new PostedEvent{name, payload.dump(0)};
+  if (!PostMessageW(window, WM_APP_EVENT, 0, reinterpret_cast<LPARAM>(event))) delete event;
+}
+
 qy::Json messageResult(long long id, const qy::Json& result) {
   qy::Json message = qy::Json::object();
   message.set("id", static_cast<double>(id));
@@ -252,6 +282,7 @@ qy::Json messageResult(long long id, const qy::Json& result) {
 }
 
 void runInWorker(HWND window, long long id, std::function<qy::Json()> task) {
+  g_activeWorkers.fetch_add(1);
   std::thread([window, id, task]() {
     // 删除走 IFileOperation（回收站）需要这个线程有 COM 环境
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -266,6 +297,7 @@ void runInWorker(HWND window, long long id, std::function<qy::Json()> task) {
     std::string text = messageResult(id, result).dump(0);
     PostMessageW(window, WM_APP_REPLY, 0, reinterpret_cast<LPARAM>(new std::string(text)));
     CoUninitialize();
+    g_activeWorkers.fetch_sub(1);
   }).detach();
 }
 
@@ -277,10 +309,10 @@ void startScan(HWND window, long long id, const qy::Json& args) {
   if (g_scanThread.joinable()) g_scanThread.join();
   g_cancelScan = false;
 
-  if (g_view) {
+  {
     qy::Json state = qy::Json::object();
     state.set("scanning", true);
-    g_view->postEvent("scan:state", state);
+    postEventToUi(window, "scan:state", state);
   }
 
   g_scanThread = std::thread([window, id, args]() {
@@ -314,10 +346,10 @@ void startScan(HWND window, long long id, const qy::Json& args) {
     }
     g_scanning = false;
 
-    if (g_view) {
+    {
       qy::Json state = qy::Json::object();
       state.set("scanning", false);
-      g_view->postEvent("scan:state", state);
+      postEventToUi(window, "scan:state", state);
     }
 
     std::string text = messageResult(id, result).dump(0);
@@ -431,16 +463,21 @@ void handleRequest(long long id, const std::string& method, const qy::Json& args
     PostMessageW(g_window, WM_CLOSE, 0, 0);
     return;
   }
-  if (method == "delete:paths") {
+  if (method == "delete:paths" || method == "delete:plan") {
     std::vector<std::wstring> paths;
     if (const qy::Json* list = args.find("paths"); list && list->isArray()) {
       for (const qy::Json& item : list->items()) {
-        if (item.isString()) paths.push_back(qy::toWide(item.str()));
+        if (item.isString() && !item.str().empty()) paths.push_back(qy::toWide(item.str()));
       }
     }
-    std::wstring kind = qy::toWide(args.strAt("kind", "file"));
+    // 只认这两种 kind，防止前端传错值让目录当文件删 / 文件当目录删
+    std::wstring kind = args.strAt("kind", "file") == "folder" ? L"folder" : L"file";
     dd::Engine* engine = g_engine.get();
-    runInWorker(g_window, id, [engine, paths, kind]() { return engine->deletePaths(paths, kind); });
+    if (method == "delete:plan") {
+      runInWorker(g_window, id, [engine, paths, kind]() { return engine->deletePlan(paths, kind); });
+    } else {
+      runInWorker(g_window, id, [engine, paths, kind]() { return engine->deletePaths(paths, kind); });
+    }
     return;
   }
   if (method == "file:info") {
@@ -488,6 +525,7 @@ void attachChildSubclass() {
   if (g_webviewChild && visited.insert(g_webviewChild).second) {
     SetWindowSubclass(g_webviewChild, webViewChildProc, 1, 0);
   }
+  if (g_webviewChild) g_childAttached = true;
   EnumChildWindows(
       g_window,
       [](HWND child, LPARAM) -> BOOL {
@@ -561,6 +599,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (g_config) g_config->setGeometry(formatGeometry(window));
         g_cancelScan = true;
         if (g_scanThread.joinable()) g_scanThread.join();
+        // 删除/预检工作在独立线程里跑：等它们收尾再销毁窗口，避免进程半途退出留下
+        // 删了一半的批次和没落盘的日志。等待期间把标题改成提示，最多等 3 分钟；
+        // 前端在删除进行中也会挡住关闭按钮（app.js 的 S.deleting），这里是兜底
+        if (g_activeWorkers.load() > 0) SetWindowTextW(window, L"正在完成删除，请稍候…");
+        for (int waited = 0; g_activeWorkers.load() > 0 && waited < 180000; waited += 20) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
         if (g_view) g_view->stop();
         g_view.reset();
         DestroyWindow(window);
@@ -589,6 +634,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         bool ok = false;
         qy::Json payload = qy::Json::parse(*text, &ok);
         if (ok) g_view->postEvent("scan:progress", payload);
+      }
+      return 0;
+    }
+
+    case WM_APP_EVENT: {
+      std::unique_ptr<PostedEvent> event(reinterpret_cast<PostedEvent*>(lParam));
+      if (event && g_view) {
+        bool ok = false;
+        qy::Json payload = qy::Json::parse(event->json, &ok);
+        if (ok) g_view->postEvent(event->name, payload);
       }
       return 0;
     }
@@ -715,12 +770,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   GetClientRect(g_window, &client);
   g_view->setBounds(client.right - client.left, client.bottom - client.top);
 
+  // WebView2 子窗口是异步创建的：定时把 attach 消息投递给 UI 线程自己检查，工作线程不碰 g_view
   std::thread([]() {
-    for (int i = 0; i < 60; ++i) {
+    for (int i = 0; i < 60 && !g_childAttached.load(); ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      if (g_view && g_view->childWindow()) break;
+      if (g_childAttached.load() || !IsWindow(g_window)) break;
+      PostMessageW(g_window, WM_APP_ATTACH_CHILD, 0, 0);
     }
-    PostMessageW(g_window, WM_APP_ATTACH_CHILD, 0, 0);
   }).detach();
 
   MSG message{};

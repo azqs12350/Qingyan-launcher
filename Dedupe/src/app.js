@@ -12,6 +12,7 @@
     folders: [],
     selected: new Set(),
     scanning: false,
+    deleting: false,
     shown: 0,
     threshold: 5,
     videoThreshold: 3,
@@ -113,9 +114,10 @@
   /* ---------------------------------------------------------- 配置与目录 */
 
   // 阈值 0 是合法取值，不能用 || 兜底
-  function normalizeThreshold(value, max) {
+  function normalizeThreshold(value, max, fallback) {
     var number = Number(value);
-    if (value === null || value === undefined || value === '' || isNaN(number)) return 5;
+    var fallbackValue = fallback === undefined ? 5 : fallback;
+    if (value === null || value === undefined || value === '' || isNaN(number)) return fallbackValue;
     return Math.min(max || 10, Math.max(0, Math.round(number)));
   }
 
@@ -253,7 +255,7 @@
     var checked = S.selected.has(item.path) ? ' checked' : '';
     var glyph = mode === 'video' ? '🎬' : '📄';
     var thumb = mode === 'image'
-      ? '<img loading="lazy" src="' + esc(fileUrl(item.path)) + '" alt="" onerror="this.parentNode.innerHTML=\'<span class=&quot;glyph&quot;>🖼</span>\'">'
+      ? '<img loading="lazy" src="' + esc(fileUrl(item.path)) + '" alt="">'
       : '<span class="glyph">' + glyph + '</span>';
     var keep = isKeep ? '<span class="keep-badge">默认保留</span>' : '';
     // 硬链接：同一份文件多一个名字，删掉不释放空间，删之前得让用户知道
@@ -389,8 +391,9 @@
   function addGroupToSelection(index) {
     var group = S.groups[index];
     if (!group) return;
-    // 只勾副本：代表文件是「默认保留」那一份，一起勾上很容易把原图也删掉
-    (group.dups || []).forEach(function (item) { S.selected.add(item.path); });
+    // 只勾副本：代表文件是「默认保留」那一份，一起勾上很容易把原图也删掉；
+    // 硬链接删除不释放空间，也不默认勾选
+    (group.dups || []).forEach(function (item) { if (!item.hardlink) S.selected.add(item.path); });
   }
 
   function removeGroupFromSelection(index) {
@@ -427,6 +430,7 @@
   }
 
   async function deletePaths(paths, kind) {
+    if (S.deleting) { toast('正在删除，请稍候', true); return; }
     if (!paths.length) {
       toast('请先选择要删除的项目', true);
       return;
@@ -439,24 +443,53 @@
         if (paths.indexOf(item.path) >= 0) size += Number(item.size) || 0;
       });
     }
-    var body = kind === 'folder'
-      ? (S.recycle
-          ? ('即将把 ' + paths.length + ' 个空文件夹移到回收站，之后可从回收站还原。')
-          : ('即将永久删除 ' + paths.length + ' 个空文件夹。\n删除后不可恢复，确认继续？'))
-      : (S.recycle
-          ? ('即将把 ' + paths.length + ' 个文件' + (size ? '（共 ' + fmtSize(size) + '）' : '') +
-             '移到回收站，之后可从回收站还原。')
-          : ('即将永久删除 ' + paths.length + ' 个文件' + (size ? '，共 ' + fmtSize(size) : '') +
-             '。\n此操作不可恢复，确认继续？'));
+    var lines = [];
+    if (kind === 'folder') {
+      lines.push(S.recycle
+        ? ('即将把 ' + paths.length + ' 个空文件夹移到回收站，之后可从回收站还原。')
+        : ('即将永久删除 ' + paths.length + ' 个空文件夹。\n删除后不可恢复，确认继续？'));
+    } else {
+      lines.push(S.recycle
+        ? ('即将把 ' + paths.length + ' 个文件' + (size ? '（共 ' + fmtSize(size) + '）' : '') +
+           '移到回收站，之后可从回收站还原。')
+        : ('即将永久删除 ' + paths.length + ' 个文件' + (size ? '，共 ' + fmtSize(size) : '') +
+           '。\n此操作不可恢复，确认继续？'));
+    }
+
+    // 删除前预检：回收站模式下也有条目根本进不了回收站（路径过长、非固定磁盘、超过配额），
+    // 会被系统直接永久删除——必须在确认框里明确告知，而不是删完才说
+    if (S.recycle) {
+      var plan = null;
+      try { plan = await api.deletePlan(paths, kind); } catch (error) { plan = null; }
+      if (plan && plan.ok) {
+        var permanent = plan.permanent || [];
+        var risky = plan.risky || [];
+        if (permanent.length) {
+          lines.push('');
+          lines.push('⚠ 其中 ' + permanent.length + ' 个无法进回收站，将被永久删除（不可还原）：');
+          permanent.slice(0, 5).forEach(function (item) { lines.push('  · ' + item.name); });
+          if (permanent.length > 5) lines.push('  · …其余 ' + (permanent.length - 5) + ' 个');
+        }
+        if (risky.length) {
+          lines.push('');
+          lines.push('⚠ 其中 ' + risky.length + ' 个可能无法进回收站，会被直接永久删除：');
+          risky.slice(0, 3).forEach(function (item) {
+            lines.push('  · ' + item.name + '：' + item.text);
+          });
+          if (risky.length > 3) lines.push('  · …其余 ' + (risky.length - 3) + ' 个');
+        }
+      }
+    }
 
     var ok = await confirmDialog({
       title: kind === 'folder' ? '确认删除空文件夹' : '确认删除文件',
-      body: body,
+      body: lines.join('\n'),
       confirmText: '删除',
       danger: true
     });
     if (!ok) return;
 
+    S.deleting = true;
     try {
       var result = await api.deletePaths(paths, kind);
       var deleted = new Set(result.deleted || []);
@@ -488,6 +521,8 @@
       toast(tip, failed.length > 0 || fallback > 0);
     } catch (error) {
       toast('删除失败: ' + error.message, true);
+    } finally {
+      S.deleting = false;
     }
   }
 
@@ -579,18 +614,27 @@
     }
 
     var elapsed = ((Date.now() - S.startedAt) / 1000).toFixed(1);
+    var cancelled = !!result.cancelled;
+    var cancelledNote = cancelled ? '已取消扫描，以下为不完整结果' : '';
+    var linkNote = result.skippedLinks > 0
+      ? '，另有 ' + result.skippedLinks + ' 个链接/云端占位项未扫描' : '';
     if (S.mode === 'empty_folder') {
       S.folders = result.folders || [];
       S.folders.forEach(function (item) { S.selected.add(item.path); });
       el.listEmpty.classList.add('hidden');
       renderList();
-      setStatus('发现 ' + S.folders.length + ' 个空文件夹（用时 ' + elapsed + ' 秒）');
+      setStatus((cancelled ? cancelledNote + '：' : '') + '发现 ' + S.folders.length +
+        ' 个空文件夹（用时 ' + elapsed + ' 秒）' + linkNote);
+      if (cancelled) toast('扫描已取消，结果不完整', true);
     } else {
       S.groups = result.groups || [];
       S.shown = Math.min(S.groups.length, S.batch);
-      // 与旧版一致：扫描完成后自动勾选「副本」，默认保留的那份不动
+      // 与旧版一致：扫描完成后自动勾选「副本」，默认保留的那份不动；
+      // 硬链接不默认勾选（删除不释放空间）
       S.groups.forEach(function (group) {
-        (group.dups || []).forEach(function (item) { S.selected.add(item.path); });
+        (group.dups || []).forEach(function (item) {
+          if (!item.hardlink) S.selected.add(item.path);
+        });
       });
       el.listEmpty.classList.add('hidden');
       renderList();
@@ -599,9 +643,11 @@
       var suffix = '';
       if (result.hardlinkDups > 0) suffix += '，其中 ' + result.hardlinkDups + ' 个是硬链接（删除不省空间）';
       if (result.skipped > 0) suffix += '，另有 ' + result.skipped + ' 个文件读不了已跳过';
-      setStatus('发现 ' + S.groups.length + ' 组重复，共 ' + duplicateCount + ' 个副本（用时 ' +
-        elapsed + ' 秒）' + suffix);
-      if (result.skipped > 0) toast(result.skipped + ' 个文件被占用或无权限，已跳过', true);
+      suffix += linkNote;
+      setStatus((cancelled ? cancelledNote + '：' : '') + '发现 ' + S.groups.length + ' 组重复，共 ' +
+        duplicateCount + ' 个副本（用时 ' + elapsed + ' 秒）' + suffix);
+      if (cancelled) toast('扫描已取消，结果不完整', true);
+      else if (result.skipped > 0) toast(result.skipped + ' 个文件被占用或无权限，已跳过', true);
     }
 
     updateSelectionInfo();
@@ -656,7 +702,11 @@
         var act = button.getAttribute('data-act');
         if (act === 'minimize') api.minimize();
         if (act === 'maximize') api.toggleMaximize();
-        if (act === 'close') api.close();
+        if (act === 'close') {
+          // 删除进行中不允许关窗口：进程被杀会让删了一半的批次和日志停在半途
+          if (S.deleting) { toast('正在删除文件，请稍候再关闭窗口', true); return; }
+          api.close();
+        }
       };
     });
 
@@ -689,7 +739,7 @@
     };
 
     el.videoThreshold.oninput = function () {
-      S.videoThreshold = normalizeThreshold(el.videoThreshold.value, 10);
+      S.videoThreshold = normalizeThreshold(el.videoThreshold.value, 10, 3);
       el.videoThresholdValue.textContent = String(S.videoThreshold);
       updateThresholdHint();
       clearTimeout(el.videoThreshold._timer);
@@ -744,6 +794,15 @@
     el.deleteSelectedBtn.onclick = function () {
       deletePaths(Array.from(S.selected), S.mode === 'empty_folder' ? 'folder' : 'file');
     };
+
+    // 缩略图加载失败（WIC/浏览器解不了的格式）：CSP 禁用了内联 onerror，这里在捕获阶段统一兜底
+    el.groupList.addEventListener('error', function (event) {
+      var target = event.target;
+      if (target && target.tagName === 'IMG' && target.parentNode &&
+          target.parentNode.classList && target.parentNode.classList.contains('thumb')) {
+        target.parentNode.innerHTML = '<span class="glyph">🖼</span>';
+      }
+    }, true);
 
     el.groupList.addEventListener('change', function (event) {
       var target = event.target;
@@ -889,7 +948,7 @@
     S.threshold = normalizeThreshold(
       config.imageThreshold !== undefined ? config.imageThreshold : config.threshold, 15);
     S.videoThreshold = normalizeThreshold(
-      config.videoThreshold !== undefined ? config.videoThreshold : 3, 10);
+      config.videoThreshold !== undefined ? config.videoThreshold : 3, 10, 3);
     S.recycle = config.useRecycleBin !== false;
     S.recursive = config.recursive !== false;
     S.minSize = Number(config.minFileSize) > 0 ? Number(config.minFileSize) : 0;

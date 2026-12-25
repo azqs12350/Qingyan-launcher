@@ -256,15 +256,20 @@ class MessageHandler : public ICoreWebView2WebMessageReceivedEventHandler {
                                    ICoreWebView2WebMessageReceivedEventArgs* args) override {
     (void)sender;
     if (!args) return S_OK;
+    // 消息来源必须是本应用页面：防止被拖入的外部页面调用 chrome.webview.postMessage 操作宿主
+    LPWSTR source = nullptr;
+    args->get_Source(&source);
+    std::wstring origin = source ? std::wstring(source) : std::wstring();
+    if (source) CoTaskMemFree(source);
     LPWSTR text = nullptr;
     if (SUCCEEDED(args->TryGetWebMessageAsString(&text)) && text) {
-      host_->onWebMessage(qy::toUtf8(text));
+      host_->onWebMessage(qy::toUtf8(text), origin);
       CoTaskMemFree(text);
       return S_OK;
     }
     LPWSTR payload = nullptr;
     if (SUCCEEDED(args->get_WebMessageAsJson(&payload)) && payload) {
-      host_->onWebMessage(qy::toUtf8(payload));
+      host_->onWebMessage(qy::toUtf8(payload), origin);
       CoTaskMemFree(payload);
     }
     return S_OK;
@@ -305,6 +310,89 @@ class NavigationHandler : public ICoreWebView2NavigationCompletedEventHandler {
  private:
   LONG ref_ = 1;
 };
+
+// 只允许停留在本应用页面：拖入的链接 / 文件若触发跳转到外部页面一律拦下
+class NavigationStartingHandler : public ICoreWebView2NavigationStartingEventHandler {
+ public:
+  explicit NavigationStartingHandler(const std::wstring& allowedPrefix)
+      : allowedPrefix_(allowedPrefix) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2NavigationStartingEventHandler)) {
+      *ppv = static_cast<ICoreWebView2NavigationStartingEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                   ICoreWebView2NavigationStartingEventArgs* args) override {
+    (void)sender;
+    if (!args) return S_OK;
+    LPWSTR uri = nullptr;
+    args->get_Uri(&uri);
+    std::wstring target = uri ? std::wstring(uri) : std::wstring();
+    if (uri) CoTaskMemFree(uri);
+    if (target.compare(0, allowedPrefix_.size(), allowedPrefix_) != 0) {
+      args->put_Cancel(TRUE);
+    }
+    return S_OK;
+  }
+
+ private:
+  std::wstring allowedPrefix_;
+  LONG ref_ = 1;
+};
+
+// 禁止页面弹出新窗口（window.open / target=_blank）：弹窗不受主窗口导航拦截约束
+class NewWindowRequestedHandler : public ICoreWebView2NewWindowRequestedEventHandler {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) ||
+        IsEqualIID(riid, IID_ICoreWebView2NewWindowRequestedEventHandler)) {
+      *ppv = static_cast<ICoreWebView2NewWindowRequestedEventHandler*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG count = InterlockedDecrement(&ref_);
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
+                                   ICoreWebView2NewWindowRequestedEventArgs* args) override {
+    (void)sender;
+    if (!args) return S_OK;
+    args->put_Handled(TRUE);
+    return S_OK;
+  }
+
+ private:
+  LONG ref_ = 1;
+};
+
+// 页面与缩略图资源都挂在虚拟主机上：只信任 https://app.dedupe.local/ 发来的消息
+const wchar_t* const kAllowedPagePrefix = L"https://app.dedupe.local/";
+bool isAllowedPageSource(const std::wstring& source) {
+  size_t length = wcslen(kAllowedPagePrefix);
+  return source.size() >= length && _wcsnicmp(source.c_str(), kAllowedPagePrefix, length) == 0;
+}
 
 // 本地图片：宿主直接把磁盘文件流回页面，避免 https 页面加载 file:// 被 Chromium 拦掉
 class FileResourceHandler : public ICoreWebView2WebResourceRequestedEventHandler {
@@ -408,9 +496,12 @@ bool WebViewHost::start(HWND window, const std::wstring& pageDir,
     debugOptions = new DevToolsOptions();
     debugOptions->arguments = L"--remote-debugging-port=";
     debugOptions->arguments += portBuffer;
+    debugOptions->arguments += L" --remote-debugging-address=127.0.0.1";
     debugOptions->language = L"zh-CN";
     debugOptions->version = installedWebViewVersion();
   }
+  // 调试端口只给自动化测试用：没有这个环境变量就彻底关掉 DevTools 与远程调试
+  devToolsEnabled_ = debugOptions != nullptr;
   HRESULT hr = create(L"", userDataDir.c_str(), debugOptions, new EnvironmentHandler(this));
   if (debugOptions) debugOptions->Release();
   if (FAILED(hr)) {
@@ -457,19 +548,36 @@ bool WebViewHost::attachWebView(ICoreWebView2Controller* controller) {
     controller2->Release();
   }
 
+  // 禁止把外部文件/链接拖进窗口：拖入的页面一旦被加载就能通过 chrome.webview 调宿主指令
+  ICoreWebView2Controller4* controller4 = nullptr;
+  if (SUCCEEDED(controller->QueryInterface(IID_ICoreWebView2Controller4,
+                                           reinterpret_cast<void**>(&controller4))) &&
+      controller4) {
+    controller4->put_AllowExternalDrop(FALSE);
+    controller4->Release();
+  }
+
   ICoreWebView2Settings* settings = nullptr;
   if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) {
     settings->put_IsScriptEnabled(TRUE);
     settings->put_IsWebMessageEnabled(TRUE);
     settings->put_AreDefaultScriptDialogsEnabled(TRUE);
     settings->put_IsStatusBarEnabled(FALSE);
-    settings->put_AreDevToolsEnabled(TRUE);
+    settings->put_AreDevToolsEnabled(devToolsEnabled_ ? TRUE : FALSE);
     settings->put_AreDefaultContextMenusEnabled(FALSE);
     settings->put_AreHostObjectsAllowed(FALSE);
     settings->put_IsZoomControlEnabled(FALSE);
     settings->put_IsBuiltInErrorPageEnabled(TRUE);
     settings->Release();
   }
+
+  // 只允许停留在本应用页面：外部跳转（拖入链接、页面内点击链接）一律拦截
+  EventRegistrationToken navigationStartingToken{};
+  webview_->add_NavigationStarting(
+      new NavigationStartingHandler(kAllowedPagePrefix), &navigationStartingToken);
+  // 弹窗一律拒绝
+  EventRegistrationToken newWindowToken{};
+  webview_->add_NewWindowRequested(new NewWindowRequestedHandler(), &newWindowToken);
 
   ICoreWebView2_3* webview3 = nullptr;
   if (SUCCEEDED(webview_->QueryInterface(IID_ICoreWebView2_3,
@@ -616,7 +724,11 @@ bool WebViewHost::createFileResponse(const std::wstring& uri, void** response) {
   return created != nullptr;
 }
 
-void WebViewHost::onWebMessage(const std::string& payload) {
+void WebViewHost::onWebMessage(const std::string& payload, const std::wstring& source) {
+  if (!isAllowedPageSource(source)) {
+    qy::appendLog(qy::exeDir(), "webview2", "rejected message from untrusted source");
+    return;
+  }
   bool ok = false;
   qy::Json message = qy::Json::parse(payload, &ok);
   if (!ok || !message.isObject()) {

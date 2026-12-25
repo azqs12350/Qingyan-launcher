@@ -41,7 +41,7 @@ class WebViewHost {
   // 供 COM 回调使用
   bool onEnvironment(ICoreWebView2Environment* environment);
   bool onController(ICoreWebView2Controller* controller);
-  void onWebMessage(const std::string& payload);
+  void onWebMessage(const std::string& payload, const std::wstring& source);
 
   // 供图片资源处理器使用
   bool createFileResponse(const std::wstring& uri, void** response);
@@ -57,6 +57,7 @@ class WebViewHost {
   ICoreWebView2* webview_ = nullptr;
   std::wstring pageDir_;
   std::wstring bootScript_;
+  bool devToolsEnabled_ = false;  // 只在设置了 DEDUPE_DEVTOOLS_PORT 时打开（自动化测试用）
   RequestHandler requestHandler_;
 };
 
